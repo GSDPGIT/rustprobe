@@ -79,7 +79,7 @@ fn compress_asset(src: &Path, dest_base: &Path) -> io::Result<String> {
     gz_enc.write_all(&raw)?;
     let gz_bytes = gz_enc.finish()?;
     if gz_bytes.len() >= raw.len() {
-        return Ok(format!("Body::Plain(include_bytes!({src:?}))"));
+        return Ok(format!("Body::Raw(include_bytes!({src:?}))"));
     }
 
     let mut br_enc = brotli::CompressorWriter::new(Vec::new(), 4096, 11, 22);
@@ -94,5 +94,5 @@ fn compress_asset(src: &Path, dest_base: &Path) -> io::Result<String> {
     fs::write(&br_file, br_bytes)?;
     fs::write(&gz_file, gz_bytes)?;
 
-    Ok(format!("Body::Packed {{ br: include_bytes!({br_file:?}), gzip: include_bytes!({gz_file:?}) }}"))
+    Ok(format!("Body::Compressed {{ br: include_bytes!({br_file:?}), gzip: include_bytes!({gz_file:?}) }}"))
 }

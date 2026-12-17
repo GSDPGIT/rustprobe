@@ -36,31 +36,29 @@ const RBL_PROVIDERS: [(&str, &str); 3] = [
 /// - `"ip_blocked"`: agent online to Hub, while all assigned probes (>= 2) experience 100% loss
 /// - `"true_down"`: agent confirmed offline past grace window (`down_since > 0`)
 pub fn diagnose_node(
-    online: bool,
-    last_seen: i64,
+    is_online: bool,
+    seen_at: i64,
     down_since: i64,
     mute_until: i64,
-    now: i64,
+    clock: i64,
     probes: Option<ProbeDiagSummary>,
 ) -> &'static str {
-    if last_seen <= 0 || mute_until > now {
+    if seen_at <= 0 || mute_until > clock {
         return "";
     }
-    if online {
-        let Some(p) = probes else {
-            return "";
-        };
-        if p.icmp_ok > 0 && p.tcp_http_total > 0 && p.tcp_http_dead == p.tcp_http_total {
-            return "port_blocked";
+    match is_online {
+        true => {
+            let Some(p) = probes else { return "" };
+            if p.icmp_ok > 0 && p.tcp_http_total > 0 && p.tcp_http_dead == p.tcp_http_total {
+                return "port_blocked";
+            }
+            if p.total >= 2 && p.dead == p.total {
+                return "ip_blocked";
+            }
+            ""
         }
-        if p.total >= 2 && p.dead == p.total {
-            return "ip_blocked";
-        }
-        ""
-    } else if down_since > 0 {
-        "true_down"
-    } else {
-        ""
+        false if down_since > 0 => "true_down",
+        false => "",
     }
 }
 
@@ -77,18 +75,11 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 pub fn node_public_ipv4(node: &Node) -> Option<Ipv4Addr> {
-    for cand in [&node.ipv4_pin, &node.ipv4, &node.ip, &node.ip_other] {
-        let trimmed = cand.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
-            if is_public_ipv4(v4) {
-                return Some(v4);
-            }
-        }
-    }
-    None
+    [&node.ipv4_pin, &node.ipv4, &node.ip, &node.ip_other]
+        .into_iter()
+        .map(|cand| cand.trim())
+        .filter(|s| !s.is_empty())
+        .find_map(|s| s.parse::<Ipv4Addr>().ok().filter(|&v4| is_public_ipv4(v4)))
 }
 
 // ---- Raw UDP RFC 1035 DNS Codec & Client ----
@@ -126,7 +117,7 @@ pub fn build_dns_query(tx_id: u16, qname: &str, qtype: u16) -> Result<Vec<u8>> {
 
 fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Result<usize> {
     let mut steps = 0usize;
-    loop {
+    'walk: loop {
         if pos >= pkt.len() || steps > 128 {
             bail!("truncated or cyclic DNS name");
         }
@@ -153,7 +144,9 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Result<usize> {
         }
         pos = next;
         steps += 1;
+        if steps == usize::MAX { break 'walk; }
     }
+    bail!("DNS name traversal ended unexpectedly")
 }
 
 pub fn parse_dns_response(pkt: &[u8], expected_tx_id: u16, want_qtype: u16) -> Result<Vec<IpAddr>> {
@@ -188,7 +181,7 @@ pub fn parse_dns_response(pkt: &[u8], expected_tx_id: u16, want_qtype: u16) -> R
         }
         pos += 4;
     }
-    let mut out = Vec::new();
+    let mut answers = Vec::with_capacity(ancount);
     for _ in 0..ancount {
         pos = skip_dns_name(pkt, pos)?;
         if pos + 10 > pkt.len() {
@@ -203,16 +196,16 @@ pub fn parse_dns_response(pkt: &[u8], expected_tx_id: u16, want_qtype: u16) -> R
         }
         if rclass == 1 && rtype == want_qtype {
             if want_qtype == DNS_TYPE_A && rdlen == 4 {
-                out.push(IpAddr::V4(Ipv4Addr::new(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3])));
+                answers.push(IpAddr::V4(Ipv4Addr::new(pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3])));
             } else if want_qtype == DNS_TYPE_AAAA && rdlen == 16 {
                 let mut raw = [0u8; 16];
                 raw.copy_from_slice(&pkt[pos..pos + 16]);
-                out.push(IpAddr::V6(Ipv6Addr::from(raw)));
+                answers.push(IpAddr::V6(Ipv6Addr::from(raw)));
             }
         }
         pos += rdlen;
     }
-    Ok(out)
+    Ok(answers)
 }
 
 pub async fn udp_dns_query(qname: &str, qtype: u16) -> Result<Vec<IpAddr>> {
@@ -221,26 +214,23 @@ pub async fn udp_dns_query(qname: &str, qtype: u16) -> Result<Vec<IpAddr>> {
     let mut last_err = anyhow!("no DNS resolvers configured");
 
     for resolver in DNS_RESOLVERS {
-        let target: SocketAddr = match resolver.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                last_err = e.into();
-                continue;
+        match resolver.parse::<SocketAddr>() {
+            Err(parse_err) => last_err = parse_err.into(),
+            Ok(target) => {
+                let req_fut = tokio::time::timeout(DNS_TIMEOUT, async {
+                    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+                    sock.connect(target).await?;
+                    sock.send(&query).await?;
+                    let mut buf = [0u8; 1500];
+                    let n = sock.recv(&mut buf).await?;
+                    parse_dns_response(&buf[..n], tx_id, qtype)
+                });
+                match req_fut.await {
+                    Ok(Ok(ips)) => return Ok(ips),
+                    Ok(Err(e)) => last_err = e,
+                    Err(_) => last_err = anyhow!("DNS query timeout to {resolver}"),
+                }
             }
-        };
-        let attempt = tokio::time::timeout(DNS_TIMEOUT, async {
-            let sock = UdpSocket::bind("0.0.0.0:0").await?;
-            sock.connect(target).await?;
-            sock.send(&query).await?;
-            let mut buf = [0u8; 1500];
-            let n = sock.recv(&mut buf).await?;
-            parse_dns_response(&buf[..n], tx_id, qtype)
-        })
-        .await;
-        match attempt {
-            Ok(Ok(ips)) => return Ok(ips),
-            Ok(Err(e)) => last_err = e,
-            Err(_) => last_err = anyhow!("DNS query timeout to {resolver}"),
         }
     }
     Err(last_err)
@@ -259,8 +249,8 @@ pub async fn check_ipv4_rbl(ip: Ipv4Addr) -> Vec<String> {
         let qname = format!("{rev}.{zone}");
         if let Ok(ips) = udp_dns_query(&qname, DNS_TYPE_A).await {
             let listed = ips.iter().any(|ans| match ans {
-                IpAddr::V4(v4) => {
-                    let a = v4.octets();
+                IpAddr::V4(addr) => {
+                    let a = addr.octets();
                     a[0] == 127 && a[1] == 0 && a[3] >= 2
                 }
                 IpAddr::V6(_) => false,
@@ -306,16 +296,16 @@ pub async fn run_node_rbl_check(app: &Shared, node: &Node) -> Result<(Option<Ipv
 }
 
 pub async fn sweep_rbl(app: &Shared) {
-    if app.db.get("rbl_enable").as_deref() != Some("on") {
-        return;
-    }
-    let Ok(nodes) = app.db.nodes() else { return };
-    let now = crate::unix_now();
-    let due = nodes.into_iter().filter(|node| {
-        now.saturating_sub(node.rbl_checked_at) >= 6 * 3_600 && node_public_ipv4(node).is_some()
-    });
-    for node in due {
-        let _ = run_node_rbl_check(app, &node).await;
+    if app.db.get("rbl_enable").as_deref() == Some("on") {
+        if let Ok(nodes) = app.db.nodes() {
+            let now = crate::unix_now();
+            let due = nodes.into_iter().filter(|node| {
+                now.saturating_sub(node.rbl_checked_at) >= 6 * 3_600 && node_public_ipv4(node).is_some()
+            });
+            for node in due {
+                let _ = run_node_rbl_check(app, &node).await;
+            }
+        }
     }
 }
 
@@ -327,18 +317,19 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     }
     let tag = input[0];
     let b1 = input[1];
-    let (len, hdr_len) = if (b1 & 0x80) == 0 {
-        (b1 as usize, 2usize)
-    } else {
-        let num_octets = (b1 & 0x7f) as usize;
-        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
-            bail!("invalid DER length");
+    let (len, hdr_len) = match (b1 & 0x80) == 0 {
+        true => (b1 as usize, 2usize),
+        false => {
+            let num_octets = (b1 & 0x7f) as usize;
+            if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
+                bail!("invalid DER length");
+            }
+            let mut l = 0usize;
+            for &b in &input[2..2 + num_octets] {
+                l = (l << 8) | (b as usize);
+            }
+            (l, 2 + num_octets)
         }
-        let mut l = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            l = (l << 8) | (b as usize);
-        }
-        (l, 2 + num_octets)
     };
     let Some(end) = hdr_len.checked_add(len) else {
         bail!("DER length overflow");
@@ -349,21 +340,27 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     Ok((tag, &input[hdr_len..end], &input[end..]))
 }
 
+const ASN1_UTC_TIME: u8 = 0x17;
+const ASN1_GENERALIZED_TIME: u8 = 0x18;
+
 fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<i64> {
     let s = std::str::from_utf8(bytes).map_err(|_| anyhow!("non-ASCII ASN.1 time"))?;
     let trimmed = s.strip_suffix('Z').ok_or_else(|| anyhow!("ASN.1 time missing Z"))?;
     let dt = match tag {
-        0x17 => {
+        ASN1_UTC_TIME => {
             // UTCTime: YYMMDDHHMMSSZ
             if trimmed.len() != 12 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 bail!("malformed UTCTime");
             }
             let yy: i32 = trimmed[0..2].parse()?;
-            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            let year = match yy >= 50 {
+                true => 1900 + yy,
+                false => 2000 + yy,
+            };
             let full = format!("{year:04}{}", &trimmed[2..]);
             NaiveDateTime::parse_from_str(&full, "%Y%m%d%H%M%S")?
         }
-        0x18 => {
+        ASN1_GENERALIZED_TIME => {
             // GeneralizedTime: YYYYMMDDHHMMSSZ
             if trimmed.len() < 14 || !trimmed[..14].bytes().all(|b| b.is_ascii_digit()) {
                 bail!("malformed GeneralizedTime");
@@ -387,15 +384,10 @@ pub fn parse_x509_not_after(cert_der: &[u8]) -> Result<i64> {
     }
     // Optional explicit [0] version
     let (first_tag, _, rest_after_first) = read_der_tlv(tbs)?;
-    if first_tag == 0xa0 {
-        tbs = rest_after_first;
-        // serialNumber
-        let (_, _, r) = read_der_tlv(tbs)?;
-        tbs = r;
-    } else {
-        // first element was serialNumber
-        tbs = rest_after_first;
-    }
+    tbs = match first_tag {
+        0xa0 => read_der_tlv(rest_after_first)?.2, // skip serialNumber after version
+        _ => rest_after_first,                     // first element was serialNumber
+    };
     // signature AlgorithmIdentifier
     let (_, _, r) = read_der_tlv(tbs)?;
     tbs = r;
@@ -413,29 +405,28 @@ pub fn parse_x509_not_after(cert_der: &[u8]) -> Result<i64> {
 }
 
 async fn inspect_verified_certificate(addr: SocketAddr, domain: &str) -> Result<i64> {
-    use std::sync::{Arc, OnceLock};
+    use std::sync;
     use tokio_rustls::rustls::{self, pki_types::ServerName, ClientConfig, RootCertStore};
 
-    static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static TLS_CONFIG: sync::OnceLock<sync::Arc<ClientConfig>> = sync::OnceLock::new();
     let config = TLS_CONFIG.get_or_init(|| {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
+        sync::Arc::new(
             ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
     });
     let server_name = ServerName::try_from(domain.to_owned())?;
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let handshake = tokio::time::timeout(Duration::from_secs(8), async {
         let stream = TcpStream::connect(addr).await?;
         let verified = tokio_rustls::TlsConnector::from(config.clone()).connect(server_name, stream).await?;
         let (_, session) = verified.get_ref();
         let chain = session.peer_certificates().unwrap_or_default();
         let leaf = chain.first().ok_or_else(|| anyhow!("TLS server did not present a certificate"))?;
         parse_x509_not_after(leaf.as_ref())
-    })
-    .await
-    .map_err(|_| anyhow!("TLS handshake timed out"))?
+    });
+    handshake.await.map_err(|_| anyhow!("TLS handshake timed out"))?
 }
 
 pub fn parse_rdap_expiration_ts(json: &serde_json::Value) -> Option<i64> {
@@ -550,7 +541,7 @@ pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult 
         ips if !expected.is_empty() && ips.iter().any(|ip| !expected.contains(ip)) => {
             Some(format!("DNS 解析结果 ({resolved_ips}) 与预期白名单不符"))
         }
-        _ => None,
+        _other => Option::None,
     };
     let dns_ok = dns_error.is_none();
     errors.extend(dns_error);
@@ -560,25 +551,25 @@ pub async fn execute_domain_check(w: &DomainWatchRow) -> DomainWatchCheckResult 
 
     // Verify the same public address selected by the DNS check. The domain is
     // used for SNI and certificate validation without another DNS lookup.
-    let cert_days = if resolved.iter().any(|&ip| !is_public_ip(ip)) {
-        errors.push("DNS 解析包含非公网地址，已拦截连接".into());
-        None
-    } else if let Some(target_ip) = resolved.first().copied() {
-        match inspect_verified_certificate(SocketAddr::new(target_ip, w.port), &w.domain).await {
+    let tls_days = match (resolved.iter().any(|&ip| !is_public_ip(ip)), resolved.first().copied()) {
+        (true, _) => {
+            errors.push("DNS 解析包含非公网地址，已拦截连接".into());
+            Option::None
+        }
+        (false, Some(target_ip)) => match inspect_verified_certificate(SocketAddr::new(target_ip, w.port), &w.domain).await {
             Ok(not_after) => Some((not_after - now).div_euclid(86_400)),
             Err(error) => {
                 errors.push(format!("TLS 证书校验失败：{error}"));
-                None
+                Option::None
             }
-        }
-    } else {
-        None
+        },
+        (false, None) => Option::None,
     };
-    let chain_ok = cert_days.is_some();
+    let chain_ok = tls_days.is_some();
 
     DomainWatchCheckResult {
         domain_days,
-        cert_days,
+        cert_days: tls_days,
         chain_ok,
         dns_ok,
         resolved_ips,
@@ -644,15 +635,17 @@ fn watch_due(last: i64, interval: i64, now: i64) -> bool {
 // Watches can run every minute. Keep them independent of hourly DB maintenance,
 // without overlapping sweeps or replaying missed ticks after a slow lookup.
 pub(crate) async fn watch_domains(app: Shared) {
-    crate::runtime::poll_while(Duration::from_secs(15), || async {
+    let poller = crate::runtime::poll_while(Duration::from_secs(15), || async {
         if let Ok(watches) = app.db.domain_watches() {
-            let due = watches.into_iter().filter(|w| watch_due(w.last_check_at, w.interval_secs, crate::unix_now()));
-            for watch in due {
-                let _ = check_and_record_watch(&app, &watch).await;
+            for watch in watches {
+                if watch_due(watch.last_check_at, watch.interval_secs, crate::unix_now()) {
+                    let _ = check_and_record_watch(&app, &watch).await;
+                }
             }
         }
         true
-    }).await
+    });
+    poller.await
 }
 
 // ---- HTTP Handlers ----
@@ -701,7 +694,7 @@ pub async fn save_domain_watch(
     }
     Ok(reply::inserted(app.db.create_domain_watch(&input), |id| app.db.domain_watch(id), |id| {
         let owner = app.clone();
-        tokio::spawn(async move {
+        tokio::task::spawn(async move {
             if let Ok(Some(watch)) = owner.db.domain_watch(id) {
                 let _ = check_and_record_watch(&owner, &watch).await;
             }
@@ -729,13 +722,15 @@ pub async fn check_node_rbl_now((Admin(app), Path(id)): AdminPath) -> Response {
         Err(e) => return err(e),
     };
     match run_node_rbl_check(&app, &node).await {
-        Ok((ip, hits, checked_at)) => Json(serde_json::json!({
-            "ok": true,
-            "ip": ip.map(|v| v.to_string()),
-            "rbl_hits": hits,
-            "checked_at": checked_at,
-        }))
-        .into_response(),
+        Ok((ip, hits, checked_at)) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "ip": ip.map(|v| v.to_string()),
+                "rbl_hits": hits,
+                "checked_at": checked_at,
+            });
+            Json(payload).into_response()
+        }
         Err(e) => err(e),
     }
 }
@@ -753,23 +748,23 @@ scenarios! {
         }
 
         three_state_diagnosis_distinguishes_port_block_ip_block_and_true_down {
-            let now = 1_700_000_000;
-            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, None), "");
+            let ts = 1_700_000_000_i64;
+            assert_eq!(diagnose_node(true, ts - 5, 0, 0, ts, None), "");
 
             let port_blocked =
                 ProbeDiagSummary { icmp_ok: 1, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 2 };
-            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(port_blocked)), "port_blocked");
+            assert_eq!(diagnose_node(true, ts - 5, 0, 0, ts, Some(port_blocked)), "port_blocked");
 
             let ip_blocked =
                 ProbeDiagSummary { icmp_ok: 0, tcp_http_total: 2, tcp_http_dead: 2, total: 3, dead: 3 };
-            assert_eq!(diagnose_node(true, now - 5, 0, 0, now, Some(ip_blocked)), "ip_blocked");
+            assert_eq!(diagnose_node(true, ts - 5, 0, 0, ts, Some(ip_blocked)), "ip_blocked");
 
             // Offline within grace window (down_since == 0) stays empty to avoid false flicker.
-            assert_eq!(diagnose_node(false, now - 30, 0, 0, now, None), "");
+            assert_eq!(diagnose_node(false, ts - 30, 0, 0, ts, None), "");
             // Confirmed down past grace window -> true_down.
-            assert_eq!(diagnose_node(false, now - 300, now - 300, 0, now, None), "true_down");
+            assert_eq!(diagnose_node(false, ts - 300, ts - 300, 0, ts, None), "true_down");
             // Muted node suppresses diagnosis badge.
-            assert_eq!(diagnose_node(false, now - 300, now - 300, now + 600, now, None), "");
+            assert_eq!(diagnose_node(false, ts - 300, ts - 300, ts + 600, ts, None), "");
         }
 
         rfc1035_dns_packet_builder_and_compressed_response_parser_work {

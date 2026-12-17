@@ -10,11 +10,11 @@ use crate::api::{accepts, answer, endpoint::*};
 
 // A dev build can have empty tables; the payload type and generated
 // indexes are private to the lookup. Even a plain asset borrows its bytes.
-mod packed {
+mod packed_assets {
     #[allow(dead_code)]
     pub(super) enum Body {
-        Plain(&'static [u8]),
-        Packed { br: &'static [u8], gzip: &'static [u8] },
+        Raw(&'static [u8]),
+        Compressed { br: &'static [u8], gzip: &'static [u8] },
     }
 
     pub(super) type Table = &'static [(&'static str, Body)];
@@ -25,7 +25,7 @@ mod packed {
     }
 }
 
-use packed::Body;
+use packed_assets::Body;
 
 const SANDBOX_SHIM: &str = concat!("<script>", include_str!("sandbox.js"), "</script>");
 
@@ -80,8 +80,9 @@ pub fn site_icon(raw: &str) -> Result<(&'static str, Vec<u8>), &'static str> {
     let decoded = STANDARD
         .decode(b64)
         .map_err(|_| BAD_FORMAT)?;
+    const TOO_LARGE: &str = "站点图标不能超过 20 KiB";
     if decoded.len() > MAX_ICON_BYTES {
-        return Err("站点图标不能超过 20 KiB");
+        return Err(TOO_LARGE);
     }
     let mime = sniff_icon_mime(&decoded).ok_or(BAD_FORMAT)?;
     Ok((mime, decoded))
@@ -95,7 +96,7 @@ fn sniff_icon_mime(buf: &[u8]) -> Option<&'static str> {
         [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
         _ if std::str::from_utf8(buf).is_ok_and(|s| s.contains("<svg")) => Some("image/svg+xml"),
-        _ => None,
+        _other => Option::None,
     }
 }
 
@@ -145,7 +146,7 @@ fn attach_status_slug(slug: &str, html: Vec<u8>) -> Vec<u8> {
 }
 
 enum AssetPolicy {
-    Admin,
+    Panel,
     Public,
     Sandbox { document: bool },
     Icon,
@@ -155,14 +156,14 @@ fn asset_headers(mut res: Response, policy: AssetPolicy) -> Response {
     let hdrs = res.headers_mut();
     hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     hdrs.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    if !matches!(policy, AssetPolicy::Admin) {
+    if !matches!(policy, AssetPolicy::Panel) {
         hdrs.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     }
     let csp = match policy {
         AssetPolicy::Sandbox { document: true } => CSP_SANDBOX_DOC,
         AssetPolicy::Sandbox { document: false } => CSP_SANDBOX_SUB,
         AssetPolicy::Icon => CSP_ICON,
-        AssetPolicy::Admin | AssetPolicy::Public => {
+        AssetPolicy::Panel | AssetPolicy::Public => {
             if hdrs.contains_key(header::CONTENT_SECURITY_POLICY) {
                 return res;
             }
@@ -222,8 +223,8 @@ struct AssetRequest<'a> {
 
 impl<'a> AssetRequest<'a> {
     fn new(headers: &'a HeaderMap) -> Self {
-        let known = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
-        Self { headers, known }
+        let etag = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+        Self { headers, known: etag }
     }
 
     fn dispatch(&self, app: &App, path: &str, query: Option<&str>, rewrite: HtmlRewriter) -> Response {
@@ -235,9 +236,9 @@ impl<'a> AssetRequest<'a> {
             }
             "admin" | "admin/" => {
                 let dest = query.map_or_else(|| "/admin/nodes".into(), |q| format!("/admin/nodes?{q}"));
-                return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Admin);
+                return asset_headers(Redirect::to(&dest).into_response(), AssetPolicy::Panel);
             }
-            _ => {}
+            _other => {}
         }
         let custom_icon = || {
             let key = icon_key(path)?;
@@ -269,7 +270,7 @@ impl<'a> AssetRequest<'a> {
     }
 }
 
-fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
+fn stamp_icons(hub: &App, html: Vec<u8>) -> Vec<u8> {
     let mut doc = match String::from_utf8(html) {
         Ok(s) => s,
         Err(err) => return err.into_bytes(),
@@ -279,7 +280,7 @@ fn stamp_icons(app: &App, html: Vec<u8>) -> Vec<u8> {
     for target in ICONS.into_iter().flat_map(|(_, paths, _)| paths) {
         let needle = format!("\"/{target}\"");
         if doc.contains(&needle) {
-            let probe = local.dispatch(app, target, None, &|b| b);
+            let probe = local.dispatch(hub, target, None, &|b| b);
             if let Some(etag) = probe.headers().get(header::ETAG).and_then(|v| v.to_str().ok()) {
                 let tag = etag.trim_matches('"');
                 let ver = tag.get(..8).unwrap_or(tag);
@@ -296,8 +297,8 @@ fn icon_response(path: &str, mime: &'static str, data: Vec<u8>, known: Option<&s
     asset_headers(res, AssetPolicy::Icon)
 }
 
-fn is_hashed_asset(path: &str) -> bool {
-    path.starts_with("assets/")
+fn is_hashed_asset(rel: &str) -> bool {
+    rel.starts_with("assets/")
 }
 
 fn is_html_doc(path: &str) -> bool {
@@ -309,7 +310,10 @@ fn is_html_doc(path: &str) -> bool {
 const INDEX: &str = "index.html";
 
 fn asset_path(requested: &str) -> &str {
-    if requested.is_empty() { INDEX } else { requested }
+    match requested.is_empty() {
+        true => INDEX,
+        false => requested,
+    }
 }
 
 // Only navigations fall back to the SPA. Missing icons on disk must pass
@@ -322,13 +326,13 @@ fn resolve_asset<T>(
     read(path).map(|asset| (path, asset)).or_else(|| {
         match (is_hashed_asset(path), external && icon_key(path).is_some()) {
             (false, false) => read(INDEX).map(|index| (INDEX, index)),
-            _ => None,
+            _other => Option::None,
         }
     })
 }
 
 trait Bundle: rust_embed::RustEmbed {
-    const TABLE: packed::Table;
+    const TABLE: packed_assets::Table;
     const MISSING: &'static str;
     const POLICY: AssetPolicy;
 }
@@ -342,20 +346,20 @@ macro_rules! bundle {
         struct $name;
 
         impl Bundle for $name {
-            const TABLE: packed::Table = packed::$table;
+            const TABLE: packed_assets::Table = packed_assets::$table;
             const MISSING: &'static str = $missing;
             const POLICY: AssetPolicy = AssetPolicy::$policy;
         }
     };
 }
 
-bundle!(AdminBundle, "../web-admin/dist", ADMIN, Admin, "面板没有构建，在 web-admin/ 下运行 npm run build");
+bundle!(AdminBundle, "../web-admin/dist", ADMIN, Panel, "面板没有构建，在 web-admin/ 下运行 npm run build");
 bundle!(ThemeBundle, "../web-theme/dist", THEME, Public, "默认主题没有构建，在 web-theme/ 下运行 npm run build");
 
 impl AssetRequest<'_> {
     fn embedded<B: Bundle>(&self, requested: &str, rewrite: HtmlRewriter) -> Response {
         let path = asset_path(requested);
-        let response = serve_precompressed(B::TABLE, path, self.headers).unwrap_or_else(|| {
+        let resp = serve_precompressed(B::TABLE, path, self.headers).unwrap_or_else(|| {
             match resolve_asset(path, false, B::get) {
                 Some((name, file)) => {
                     let body = match name {
@@ -368,7 +372,7 @@ impl AssetRequest<'_> {
                 None => answer(StatusCode::NOT_FOUND, B::MISSING),
             }
         });
-        asset_headers(response, B::POLICY)
+        asset_headers(resp, B::POLICY)
     }
 
     fn disk_theme(&self, dist: &ThemeDir, requested: &str, rewrite: HtmlRewriter) -> Option<Response> {
@@ -377,7 +381,8 @@ impl AssetRequest<'_> {
             // A sidecar never stands in for a missing or out-of-root original.
             let raw = dist.file(path)?;
             let sidecar = dist.file(&format!("{path}.gz"));
-            let gzip = sidecar.as_ref()
+            let gzip = sidecar
+                .as_ref()
                 .filter(|_| accepts(self.headers, "gzip"))
                 .and_then(|file| std::fs::read(file).ok());
             let res = match gzip {
@@ -404,9 +409,9 @@ fn serve_precompressed(
     path: &str,
     req_headers: &HeaderMap,
 ) -> Option<Response> {
-    let (br, gzip) = match *packed::lookup(table, path)? {
-        Body::Plain(bytes) => return Some(build_file_response(path, Bytes::from_static(bytes), None)),
-        Body::Packed { br, gzip } => (br, gzip),
+    let (br, gzip) = match *packed_assets::lookup(table, path)? {
+        Body::Raw(bytes) => return Some(build_file_response(path, Bytes::from_static(bytes), None)),
+        Body::Compressed { br, gzip } => (br, gzip),
     };
     for (coding, payload) in [("br", br), ("gzip", gzip)] {
         if accepts(req_headers, coding) {
@@ -429,11 +434,11 @@ fn negotiated_response(path: &str, payload: impl Into<Bytes>, encoding: Option<&
     res
 }
 
-fn build_file_response(path: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
+fn build_file_response(rel: &str, data: impl Into<Bytes>, known: Option<&str>) -> Response {
     let body: Bytes = data.into();
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let content = (header::CONTENT_TYPE, mime.as_ref());
-    if is_hashed_asset(path) {
+    let guessed = mime_guess::from_path(rel).first_or_octet_stream();
+    let content = (header::CONTENT_TYPE, guessed.as_ref());
+    if is_hashed_asset(rel) {
         let immutable = (header::CACHE_CONTROL, "public, max-age=31536000, immutable");
         return ([content, immutable], body).into_response();
     }
@@ -452,12 +457,12 @@ scenarios! {
         use crate::frontend::fixture::{app_at, manifest, Package};
         use crate::frontend::theme_pkg::{install, themes};
 
-        fn accept(offer: &'static str) -> HeaderMap {
-            let mut request = HeaderMap::new();
-            if !offer.is_empty() {
-                request.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(offer));
+        fn accept(encoding: &'static str) -> HeaderMap {
+            let mut hdrs = HeaderMap::new();
+            if !encoding.is_empty() {
+                hdrs.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encoding));
             }
-            request
+            hdrs
         }
 
         fn header_value(res: &Response, key: header::HeaderName) -> Option<String> {
@@ -476,8 +481,8 @@ scenarios! {
             let gzip = SCRIPT.get_or_init(|| crate::api::gzip_bytes(&plain_js).expect("gzip fixture")).as_ref();
             let br = b"brotli bytes".as_slice();
             let tbl = &[
-                ("assets/a.js", Body::Packed { br, gzip }),
-                ("assets/b.png", Body::Plain(b"png bytes")),
+                ("assets/a.js", Body::Compressed { br, gzip }),
+                ("assets/b.png", Body::Raw(b"png bytes")),
             ];
 
             for (offer, encoding, payload) in [
@@ -542,12 +547,10 @@ scenarios! {
             let before = render();
             assert!(before.contains("href=\"/favicon.svg?v=") && before.contains("href=\"/apple-touch-icon.png?v="));
             app.db.set("favicon", "data:image/png;base64,iVBORw0KGgo=")?;
-            let after = render();
-            assert_ne!(after, before);
-            assert_eq!(
-                after.split("apple-touch-icon.png").nth(1),
-                before.split("apple-touch-icon.png").nth(1)
-            );
+            let stamped = render();
+            assert_ne!(stamped, before);
+            let after_tail = stamped.split("apple-touch-icon.png").nth(1);
+            assert_eq!(after_tail, before.split("apple-touch-icon.png").nth(1));
         }
     }
 
@@ -586,14 +589,14 @@ scenarios! {
             flate2::read::GzDecoder::new(&js_gz[..]).read_to_end(&mut inflated).unwrap();
             assert_eq!(inflated, js);
 
-            let admin_res = get("/admin/nodes", HeaderMap::new()).await;
-            assert_eq!(admin_res.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+            let admin_resp = get("/admin/nodes", HeaderMap::new()).await;
+            assert_eq!(admin_resp.headers()[header::CONTENT_SECURITY_POLICY], CSP_TRUSTED);
         }
     }
 
     @task(tmp = crate::TempDir::new("ext-fallback")) {
         external_theme_fallback_and_symlink_escape_rejection {
-            let base = tmp.0.join("themes");
+            let theme_root = tmp.0.join("themes");
             let mk_manifest = |short: &str| manifest(short, short, "1");
             tmp.write("themes/sample/theme.json", mk_manifest("sample"));
             tmp.write(
@@ -607,20 +610,20 @@ scenarios! {
             tmp.write("outside/escape/dist/index.html", b"<html>escape</html>");
             tmp.write("themes/inner/theme.json", mk_manifest("inner"));
             tmp.write("outside/dist/index.html", b"<html>inner</html>");
-            #[cfg(unix)]
+            #[cfg(target_family = "unix")]
             {
                 for (src, dest) in [("escape", "escape"), ("dist", "inner/dist")] {
-                    std::os::unix::fs::symlink(tmp.0.join("outside").join(src), base.join(dest))?;
+                    std::os::unix::fs::symlink(tmp.0.join("outside").join(src), theme_root.join(dest))?;
                 }
             }
 
-            let shared = app_at(&base);
+            let shared = app_at(&theme_root);
             let fetch = async |path: &str| {
                 let request = (State(shared.clone()), HeaderMap::new());
                 let response = serve(request, path.parse().unwrap()).await;
-                let status = response.status();
+                let code = response.status();
                 let body = response_bytes(response).await;
-                (status, String::from_utf8_lossy(&body).into_owned(), body)
+                (code, String::from_utf8_lossy(&body).into_owned(), body)
             };
             let builtin_html = fetch("/").await.1;
             let builtin_ico = fetch("/favicon.svg").await.2;

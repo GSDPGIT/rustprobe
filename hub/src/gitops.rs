@@ -15,12 +15,12 @@ use crate::auth::Admin;
 use crate::db::{defaults, editor_input, Db, GitOpsPushCheck, Node, NodePatch, PingTask, PushCheckInput, StatusPageRow};
 pub use crate::db::DomainWatchInput as GitOpsDomainWatch;
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
 pub struct GitOpsConfig {
-    #[serde(default = "default_version")]
+    #[serde(default = "default_version", rename = "version")]
     pub version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_config: Option<Map<String, Value>>,
     pub nodes: Vec<GitOpsNode>,
     pub ping_tasks: Vec<GitOpsPingTask>,
@@ -84,17 +84,17 @@ fn valid_theme_wallpaper_url(raw: &str) -> bool {
 }
 
 fn strip_css_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut cleaned = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(open) = rest.find("/*") {
-        out.push_str(&rest[..open]);
+        cleaned.push_str(&rest[..open]);
         match rest[open + 2..].find("*/") {
             Some(close) => rest = &rest[open + 2 + close + 2..],
-            None => return out,
+            None => return cleaned,
         }
     }
-    out.push_str(rest);
-    out
+    cleaned.push_str(rest);
+    cleaned
 }
 
 fn has_unsafe_custom_css(s: &str) -> bool {
@@ -113,34 +113,33 @@ fn has_unsafe_custom_css(s: &str) -> bool {
 // Consume owned values on both export and import. Unknown keys are ignored;
 // invalid known values are skipped only when reading existing configuration.
 pub(crate) fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
-    let mut out = Map::new();
+    let mut clean = Map::new();
     for (key, mut value) in raw {
-        if !ALLOWED_THEME_KEYS.contains(&key.as_str()) {
-            continue;
+        if ALLOWED_THEME_KEYS.contains(&key.as_str()) {
+            let invalid = match &mut value {
+                Value::Bool(_) => None,
+                Value::Number(n) => (!n.as_f64().is_some_and(f64::is_finite))
+                    .then(|| format!("主题配置数值字段 {key} 非法")),
+                Value::String(text) => match key.as_str() {
+                    "wallpaper_url" => {
+                        crate::api::trim(text);
+                        (!valid_theme_wallpaper_url(text)).then(|| "主题壁纸 URL 不合法，仅支持 https:// 或站内相对路径".into())
+                    }
+                    "custom_css" => has_unsafe_custom_css(text).then(|| "自定义 CSS 超出 16 KiB 上限或包含禁用规则".into()),
+                    "notice" => (text.len() > 4096 || text.contains('\0')).then(|| "站点公告长度超出 4 KiB 上限".into()),
+                    _ => (text.len() > 256 || text.chars().any(char::is_control))
+                        .then(|| format!("主题配置字段 {key} 包含非法字符或超长")),
+                },
+                _ => Some(format!("主题配置字段 {key} 仅支持布尔、数值或字符串")),
+            };
+            match invalid {
+                Some(msg) if strict => bail!(msg),
+                Some(_) => {}
+                None => { clean.insert(key, value); }
+            }
         }
-        let invalid = match &mut value {
-            Value::Bool(_) => None,
-            Value::Number(n) => (!n.as_f64().is_some_and(f64::is_finite))
-                .then(|| format!("主题配置数值字段 {key} 非法")),
-            Value::String(text) => match key.as_str() {
-                "wallpaper_url" => {
-                    crate::api::trim(text);
-                    (!valid_theme_wallpaper_url(text)).then(|| "主题壁纸 URL 不合法，仅支持 https:// 或站内相对路径".into())
-                }
-                "custom_css" => has_unsafe_custom_css(text).then(|| "自定义 CSS 超出 16 KiB 上限或包含禁用规则".into()),
-                "notice" => (text.len() > 4096 || text.contains('\0')).then(|| "站点公告长度超出 4 KiB 上限".into()),
-                _ => (text.len() > 256 || text.chars().any(char::is_control))
-                    .then(|| format!("主题配置字段 {key} 包含非法字符或超长")),
-            },
-            _ => Some(format!("主题配置字段 {key} 仅支持布尔、数值或字符串")),
-        };
-        match invalid {
-            Some(msg) if strict => bail!(msg),
-            Some(_) => continue,
-            None => out.insert(key, value),
-        };
     }
-    Ok(out)
+    Ok(clean)
 }
 
 fn default_version() -> String {
@@ -167,24 +166,24 @@ macro_rules! node_settings {
 
         impl From<Node> for GitOpsNode {
             fn from(node: Node) -> Self {
-                Self {
+                let row = Self {
                     name: node.name,
                     group: node.group,
                     public: Some(node.public),
                     $($field: node.$field,)+
-                }
+                };
+                row
             }
         }
 
         impl GitOpsNode {
             fn into_patch(self, name: String) -> NodePatch {
-                NodePatch {
-                    name: Some(name),
-                    group: Some(self.group),
-                    public: self.public,
-                    $($field: Some(self.$field),)+
-                    ..Default::default()
-                }
+                let mut patch = NodePatch::default();
+                patch.name = Some(name);
+                patch.group = Some(self.group);
+                patch.public = self.public;
+                $(patch.$field = Some(self.$field);)+
+                patch
             }
         }
     };
@@ -221,10 +220,11 @@ macro_rules! linked_config {
 
         impl $name {
             fn export($row: $ty, $lookup: impl FnOnce(Vec<i64>) -> Vec<String>) -> Self {
-                Self {
+                let exported = Self {
                     $($key: $row.$key,)+
                     $($field: linked_config!(@value $row.$field $(, $value)?),)+
-                }
+                };
+                exported
             }
         }
     };
@@ -284,26 +284,25 @@ fn yaml_scalar(v: &Value) -> String {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => {
-            if !needs_yaml_quotes(s) {
-                s.clone()
-            } else {
-                let mut out = String::with_capacity(s.len() + 2);
-                out.push('"');
+        Value::String(s) => match needs_yaml_quotes(s) {
+            false => s.clone(),
+            true => {
+                let mut quoted = String::with_capacity(s.len() + 2);
+                quoted.push('"');
                 for ch in s.chars() {
                     match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c => out.push(c),
+                        '"' => quoted.push_str("\\\""),
+                        '\\' => quoted.push_str("\\\\"),
+                        '\n' => quoted.push_str("\\n"),
+                        '\r' => quoted.push_str("\\r"),
+                        '\t' => quoted.push_str("\\t"),
+                        c => quoted.push(c),
                     }
                 }
-                out.push('"');
-                out
+                quoted.push('"');
+                quoted
             }
-        }
+        },
         Value::Array(_) => "[]".into(),
         Value::Object(_) => "{}".into(),
     }
@@ -321,31 +320,33 @@ fn write_fields(out: &mut String, fields: &Map<String, Value>, pad: &str, list: 
         out.push_str(key);
         let nested = value.as_array().is_some_and(|a| !a.is_empty())
             || value.as_object().is_some_and(|m| !m.is_empty());
-        if nested {
-            out.push_str(":\n");
-            write_yaml_value(out, value, indent);
-        } else {
-            out.push_str(": ");
-            out.push_str(&yaml_scalar(value));
-            out.push('\n');
+        match nested {
+            true => {
+                out.push_str(":\n");
+                write_yaml_value(out, value, indent);
+            }
+            false => {
+                out.push_str(": ");
+                out.push_str(&yaml_scalar(value));
+                out.push('\n');
+            }
         }
     }
 }
 
-fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
+fn write_yaml_value(out: &mut String, val: &Value, indent: usize) {
     let pad = " ".repeat(indent);
-    match value {
+    match val {
         Value::Object(fields) if !fields.is_empty() => write_fields(out, fields, &pad, false),
         Value::Array(items) => {
             for item in items {
-                match item.as_object().filter(|m| !m.is_empty()) {
-                    Some(fields) => write_fields(out, fields, &pad, true),
-                    None => {
-                        out.push_str(&pad);
-                        out.push_str("- ");
-                        out.push_str(&yaml_scalar(item));
-                        out.push('\n');
-                    }
+                if let Some(fields) = item.as_object().filter(|m| !m.is_empty()) {
+                    write_fields(out, fields, &pad, true);
+                } else {
+                    out.push_str(&pad);
+                    out.push_str("- ");
+                    out.push_str(&yaml_scalar(item));
+                    out.push('\n');
                 }
             }
         }
@@ -358,9 +359,9 @@ fn write_yaml_value(out: &mut String, value: &Value, indent: usize) {
 
 pub fn to_yaml_string<T: Serialize>(value: &T) -> Result<String> {
     let json_val = serde_json::to_value(value)?;
-    let mut out = String::from("# RustProbe v6.0 Declarative GitOps Configuration\n");
-    write_yaml_value(&mut out, &json_val, 0);
-    Ok(out)
+    let mut doc = String::from("# RustProbe v6.0 Declarative GitOps Configuration\n");
+    write_yaml_value(&mut doc, &json_val, 0);
+    Ok(doc)
 }
 
 #[derive(Clone, Copy)]
@@ -382,7 +383,7 @@ fn separator(line: &str, token: char, accepts: impl Fn(usize) -> bool) -> Option
             Some(end) if ch == end => quote = None,
             None if matches!(ch, '\'' | '"') => quote = Some(ch),
             None if ch == token && accepts(offset) => return Some(offset),
-            _ => {}
+            _other => {}
         }
     }
     None
@@ -417,8 +418,8 @@ fn unquote_yaml_str(s: &str) -> Result<String> {
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
+            match c {
+                '\\' => match chars.next() {
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
                     Some('n') => out.push('\n'),
@@ -429,9 +430,8 @@ fn unquote_yaml_str(s: &str) -> Result<String> {
                         out.push(other);
                     }
                     None => bail!("unterminated escape in YAML string"),
-                }
-            } else {
-                out.push(c);
+                },
+                plain => out.push(plain),
             }
         }
         return Ok(out);
@@ -466,7 +466,7 @@ fn parse_yaml_scalar(raw: &str, depth: usize) -> Result<Value> {
                         items.push(parse_yaml_scalar(&list[start..pos], depth + 1)?);
                         start = pos + 1;
                     }
-                    _ => {}
+                    _other => {}
                 }
             }
             if start < list.len() {
@@ -475,10 +475,10 @@ fn parse_yaml_scalar(raw: &str, depth: usize) -> Result<Value> {
             Ok(Value::Array(items))
         }
         _ if s.starts_with(['"', '\'']) => unquote_yaml_str(s).map(Value::String),
-        _ => {
-            let number = s.parse::<i64>().ok().map(serde_json::Number::from)
-                .or_else(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64));
-            Ok(number.map_or_else(|| Value::String(s.to_owned()), Value::Number))
+        plain => {
+            let number = plain.parse::<i64>().ok().map(serde_json::Number::from)
+                .or_else(|| plain.parse::<f64>().ok().and_then(serde_json::Number::from_f64));
+            Ok(number.map_or_else(|| Value::String(plain.to_owned()), Value::Number))
         }
     }
 }
@@ -530,14 +530,15 @@ impl YamlCursor<'_> {
         while let Some(&line) = self.0.first().filter(|l| l.indent == first.indent && is_item(l.text) == list)
         {
             self.0 = &self.0[1..];
-            if list {
-                items.push(self.item(line.text, line.indent, depth)?);
-                continue;
+            match list {
+                true => items.push(self.item(line.text, line.indent, depth)?),
+                false => {
+                    let pair =
+                        split_key_value(line.text).ok_or_else(|| anyhow!("YAML 键值对格式错误: {}", line.text))?;
+                    let (key, value) = self.field(pair, line.indent + 1, depth)?;
+                    fields.insert(key, value);
+                }
             }
-            let pair =
-                split_key_value(line.text).ok_or_else(|| anyhow!("YAML 键值对格式错误: {}", line.text))?;
-            let (key, value) = self.field(pair, line.indent + 1, depth)?;
-            fields.insert(key, value);
         }
         Ok(if list { Value::Array(items) } else { Value::Object(fields) })
     }
@@ -629,16 +630,19 @@ fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
         ping_tasks.push(GitOpsPingTask::export(task, linked));
     }
     let domain_watches = db.domain_watches()?.into_iter().map(GitOpsDomainWatch::from).collect();
-    let push_checks = checks.into_iter().map(|row| {
-        let crate::db::PushCheckRow {
-            name, group_name, interval_secs, grace_secs, notify, public, node_id, chain, alert_after, ..
-        } = row;
-        GitOpsPushCheck {
-            name, group_name, interval_secs, grace_secs, notify, public,
-            node_name: node_id.and_then(lookup).unwrap_or_default(),
-            chain, alert_after,
-        }
-    }).collect();
+    let push_checks: Vec<_> = checks
+        .into_iter()
+        .map(|row| {
+            let crate::db::PushCheckRow {
+                name, group_name, interval_secs, grace_secs, notify, public, node_id: linked_node, chain, alert_after, ..
+            } = row;
+            GitOpsPushCheck {
+                name, group_name, interval_secs, grace_secs, notify, public,
+                node_name: linked_node.and_then(lookup).unwrap_or_default(),
+                chain, alert_after,
+            }
+        })
+        .collect::<Vec<_>>();
     let pages = db.status_pages()?;
     let status_pages = pages.into_iter().map(|page| GitOpsStatusPage::export(page, linked)).collect();
     drop(names);
@@ -719,7 +723,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
             let name = import_name(&pm.name, "被动心跳监控", 80)?;
             anyhow::ensure!(seen_pms.insert(name.clone()), "GitOps 配置中存在重复的被动心跳监控名称：{name}");
             let chain = import_chain(&pm.chain, "被动心跳监控", &name)?;
-            let node_id = (!pm.node_name.trim().is_empty())
+            let linked_node = (!pm.node_name.trim().is_empty())
                 .then(|| resolve_node(&pm.node_name))
                 .transpose()?;
             let input = PushCheckInput {
@@ -729,7 +733,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 grace_secs: pm.grace_secs,
                 notify: pm.notify,
                 public: pm.public,
-                node_id,
+                node_id: linked_node,
                 chain,
                 alert_after: pm.alert_after,
             }.bounded();
@@ -750,33 +754,32 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
                 bail!("探测任务 {name} 目标地址不合法或指向非公网地址: {}", pt.target);
             }
             let raw_chain = import_chain(&pt.chain, "探测任务", &name)?;
-            let chain = if let Some(target_name) = raw_chain.strip_prefix("push-name:") {
-                let target_name = target_name.trim();
-                let pm_id = existing_pms.get(target_name).copied()
-                    .ok_or_else(|| anyhow!("探测任务 {name} 引用了未知被动心跳监控：{target_name}"))?;
-                format!("push:{pm_id}")
-            } else {
-                raw_chain
+            let chain = match raw_chain.strip_prefix("push-name:") {
+                Some(target_name) => {
+                    let target_name = target_name.trim();
+                    let pm_id = existing_pms.get(target_name).copied()
+                        .ok_or_else(|| anyhow!("探测任务 {name} 引用了未知被动心跳监控：{target_name}"))?;
+                    format!("push:{pm_id}")
+                }
+                None => raw_chain,
             };
             let node_ids = resolve_all(&pt.nodes)?;
             let existing_id = existing_tasks.get(&name).copied().unwrap_or(0);
-            let assigned = Db::save_ping_task_in(
-                tx,
-                &PingTask {
-                    id: existing_id,
-                    name: name.clone(),
-                    target: pt.target.trim().to_owned(),
-                    interval: pt.interval.clamp(5, 3600),
-                    nodes: node_ids,
-                    auto_join: pt.auto_join,
-                    kind,
-                    expect_code: pt.expect_code.clamp(0, 599),
-                    expect_keyword: pt.expect_keyword,
-                    card_pin: pt.card_pin,
-                    chain,
-                    ..Default::default()
-                },
-            )?;
+            let task_row = PingTask {
+                id: existing_id,
+                name: name.clone(),
+                target: pt.target.trim().to_owned(),
+                interval: pt.interval.clamp(5, 3600),
+                nodes: node_ids,
+                auto_join: pt.auto_join,
+                kind,
+                expect_code: pt.expect_code.clamp(0, 599),
+                expect_keyword: pt.expect_keyword,
+                card_pin: pt.card_pin,
+                chain,
+                ..PingTask::default()
+            };
+            let assigned = Db::save_ping_task_in(tx, &task_row)?;
             existing_tasks.insert(name, assigned);
         }
 
@@ -840,8 +843,9 @@ fn import_name(raw: &str, kind: &str, max_len: usize) -> Result<String> {
 
 fn import_chain(raw: &str, kind: &str, name: &str) -> Result<String> {
     let chain = raw.trim();
-    anyhow::ensure!(chain.chars().count() <= 200 && !chain.chars().any(char::is_control),
-        "{kind} {name} 链路说明不合法");
+    if chain.chars().count() > 200 || chain.chars().any(char::is_control) {
+        bail!("{kind} {name} 链路说明不合法");
+    }
     Ok(chain.to_owned())
 }
 
@@ -852,7 +856,7 @@ fn upsert(
     key: &str,
     update: impl FnOnce(i64) -> Result<bool>,
     insert: impl FnOnce() -> Result<i64>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     match index.get(key) {
         Some(&id) => update(id).map(drop),
         None => insert().map(|id| { index.insert(key.to_owned(), id); }),
@@ -865,8 +869,8 @@ fn config_ids(tx: &rusqlite::Transaction<'_>, table: &str, key: &str) -> Result<
     let mut query = tx.prepare(&format!("SELECT {key}, id FROM {table} ORDER BY id"))?;
     let mut rows = query.query([])?;
     let mut ids = HashMap::new();
-    while let Some(row) = rows.next()? {
-        let (name, id) = (row.get::<_, String>(0)?, row.get(1)?);
+    while let Some(rec) = rows.next()? {
+        let (name, id) = (rec.get::<_, String>(0)?, rec.get(1)?);
         match ids.entry(name) {
             Entry::Vacant(slot) => { slot.insert(id); }
             Entry::Occupied(slot) => bail!("现有配置名称不唯一，无法安全匹配 {table}：{}", slot.key()),
@@ -1025,10 +1029,8 @@ scenarios! {
             let tc = decoded.theme_config.expect("theme_config should round-trip in YAML");
             assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
             assert_eq!(tc.get("show_billing"), Some(&Value::Bool(true)));
-            assert_eq!(
-                tc.get("custom_css"),
-                Some(&Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into()))
-            );
+            let css_expected = Value::String(".surface { border-radius: 12px; }\n.card { opacity: 0.95; }".into());
+            assert_eq!(tc.get("custom_css"), Some(&css_expected));
         }
 
         yaml_parser_rejects_deeply_nested_inline_arrays {
@@ -1056,11 +1058,8 @@ scenarios! {
         gitops_theme_config_sanitizes_secrets_and_rejects_xss {
 
             // Unknown / secret keys are stripped on export & import
-            app.db
-                .set(
-                    "theme_config:default",
-                    r#"{"layout":"s317","card_opacity":0.88,"api_token":"leaked","password":"secret"}"#,
-                )?;
+            let raw_theme = r#"{"layout":"s317","card_opacity":0.88,"api_token":"leaked","password":"secret"}"#;
+            app.db.set("theme_config:default", raw_theme)?;
             let exported = build_export_config(&app.db)?;
             let tc = exported.theme_config.expect("sanitized theme_config present");
             assert_eq!(tc.get("layout"), Some(&Value::String("s317".into())));
@@ -1068,13 +1067,14 @@ scenarios! {
             assert!(tc.get("password").is_none());
 
             // Reject dangerous wallpaper URLs & unsafe custom_css rules
-            for bad in [
+            let bad_cases = [
                 serde_json::json!({ "theme_config": { "wallpaper_url": "javascript:alert(1)" } }),
                 serde_json::json!({ "theme_config": { "wallpaper_url": "https://good.example@evil.example/bg.jpg" } }),
                 serde_json::json!({ "theme_config": { "wallpaper_url": "//evil.example.com/bg.jpg" } }),
                 serde_json::json!({ "theme_config": { "custom_css": "</style><script>alert(1)</script>" } }),
                 serde_json::json!({ "theme_config": { "custom_css": "@import url('https://evil.example/x.css');" } }),
-            ] {
+            ];
+            for bad in bad_cases {
                 let cfg: GitOpsConfig = serde_json::from_value(bad)?;
                 assert!(apply_gitops_config(&app, cfg).is_err());
             }
@@ -1111,7 +1111,7 @@ scenarios! {
                         show_matrix: true,
                         ..GitOpsStatusPage::default()
                     }],
-                    ..Default::default()
+                    ..GitOpsConfig::default()
                 };
                 assert!(apply_gitops_config(&app, cfg).is_err(), "logo_url should be rejected: {bad_logo}");
             }
@@ -1137,17 +1137,18 @@ scenarios! {
         }
 
         gitops_remaps_push_relay_ids_across_databases {
-            let (pm_id, _) = app.db.create_push_check(&PushCheckInput {
-                name: "relay-target".into(),
-                group_name: "prod".into(),
+            let mk_check = |name: &str, group: &str, notify_flag: bool| PushCheckInput {
+                name: name.into(),
+                group_name: group.into(),
                 interval_secs: 60,
                 grace_secs: 15,
-                notify: true,
+                notify: notify_flag,
                 public: false,
                 node_id: None,
                 chain: String::new(),
                 alert_after: 1,
-            })?;
+            };
+            let (pm_id, _) = app.db.create_push_check(&mk_check("relay-target", "prod", true))?;
             let node_id = app.db.create_node(&Node {
                 name: "relay-node".into(),
                 currency: "USD".into(),
@@ -1156,30 +1157,14 @@ scenarios! {
                 traffic_reset_day: 1,
                 ..Node::default()
             }, "tok-relay")?;
-            app.db.save_ping_task(&PingTask {
-                name: "relay-probe".into(),
-                target: "1.1.1.1:443".into(),
-                kind: "tcp".into(),
-                interval: 60,
-                nodes: vec![node_id],
-                chain: format!("push:{pm_id}"),
-                ..Default::default()
-            })?;
+            let mut probe_spec = PingTask::fixture(node_id, "relay-probe", "1.1.1.1:443", "tcp", 60);
+            probe_spec.chain = format!("push:{pm_id}");
+            app.db.save_ping_task(&probe_spec)?;
             let exported = build_export_config(&app.db)?;
             assert_eq!(exported.ping_tasks[0].chain, "push-name:relay-target");
 
             let dest = config_fixture();
-            let _offset = dest.db.create_push_check(&PushCheckInput {
-                name: "other-check".into(),
-                group_name: "prod".into(),
-                interval_secs: 60,
-                grace_secs: 15,
-                notify: false,
-                public: false,
-                node_id: None,
-                chain: String::new(),
-                alert_after: 1,
-            })?;
+            let _offset = dest.db.create_push_check(&mk_check("other-check", "prod", false))?;
             apply_gitops_config(&dest, exported)?;
             let dest_checks = dest.db.push_checks(false)?;
             let target_id = dest_checks.iter().find(|c| c.name == "relay-target").expect("remapped check").id;
@@ -1191,10 +1176,6 @@ scenarios! {
             let long_name = "p".repeat(80);
             let mut long_cfg = GitOpsConfig {
                 version: default_version(),
-                theme_config: None,
-                nodes: vec![],
-                ping_tasks: vec![],
-                domain_watches: vec![],
                 push_checks: vec![GitOpsPushCheck {
                     name: long_name.clone(),
                     group_name: String::new(),
@@ -1206,7 +1187,7 @@ scenarios! {
                     chain: String::new(),
                     alert_after: 1,
                 }],
-                status_pages: vec![],
+                ..GitOpsConfig::default()
             };
             apply_gitops_config(&dest, long_cfg.clone())?;
             assert!(dest.db.push_checks(false)?.iter().any(|c| c.name == long_name));
@@ -1216,31 +1197,15 @@ scenarios! {
             assert!(apply_gitops_config(&dest, long_cfg).is_err());
 
             // Dangling push:<id> reference is rejected on export
-            app.db.save_ping_task(&PingTask {
-                name: "dangling-relay".into(),
-                target: "1.1.1.1:443".into(),
-                kind: "tcp".into(),
-                interval: 60,
-                nodes: vec![node_id],
-                chain: "push:999999".into(),
-                ..Default::default()
-            })?;
+            let mut dangling = PingTask::fixture(node_id, "dangling-relay", "1.1.1.1:443", "tcp", 60);
+            dangling.chain = "push:999999".into();
+            app.db.save_ping_task(&dangling)?;
             assert!(build_export_config(&app.db).is_err());
 
             // Duplicate push_check names in DB are rejected on export
             let dup_app = config_fixture();
             for _ in 0..2 {
-                dup_app.db.create_push_check(&PushCheckInput {
-                    name: "dup-check".into(),
-                    group_name: String::new(),
-                    interval_secs: 60,
-                    grace_secs: 15,
-                    notify: false,
-                    public: false,
-                    node_id: None,
-                    chain: String::new(),
-                    alert_after: 1,
-                })?;
+                dup_app.db.create_push_check(&mk_check("dup-check", "", false))?;
             }
             assert!(build_export_config(&dup_app.db).is_err());
         }

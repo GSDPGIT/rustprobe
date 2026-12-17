@@ -17,7 +17,7 @@ pub(super) const MAX_PVE_GUESTS: usize = 64;
 pub(super) const MAX_ZFS_POOLS: usize = 16;
 
 // Mount records require every field; all other extensions accept sparse input.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct DiskMount {
     pub(crate) fs: String,
     pub(crate) mount: String,
@@ -28,12 +28,12 @@ pub(crate) struct DiskMount {
 macro_rules! extensions {
     (
         $($(#[$extra:meta])* $kind:ident {
-            $($(#[$attr:meta])* $field:ident: $ty:ty $(= $decoder:literal)?,)+
+            $($(#[$attr:meta])* $field:ident => $ty:ty $(= $decoder:literal)?,)+
         })+
     ) => {
         $(
-            #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-            #[serde(default)]
+            #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+            #[serde(default, rename_all = "snake_case")]
             $(#[$extra])*
             pub struct $kind {
                 $(
@@ -48,80 +48,80 @@ macro_rules! extensions {
 
 extensions! {
     OpsReply {
-        req_id: String,
-        ok: bool,
-        error: String,
-        status: String,
-        data: Value,
+        req_id => String,
+        ok => bool,
+        error => String,
+        status => String,
+        data => Value,
     }
 
     ContainerInfo {
-        cpu: f64 = "de_nonneg_f64",
-        image: String,
-        mem: u64,
-        name: String,
-        state: String,
-        status: String,
+        cpu => f64 = "de_nonneg_f64",
+        image => String,
+        mem => u64,
+        name => String,
+        state => String,
+        status => String,
     }
 
     GpuInfo {
-        mem_total: u64,
-        mem_used: u64,
-        name: String,
-        power_w: f64 = "de_nonneg_f64",
-        temp: f64 = "de_nonneg_f64",
-        util: f64 = "de_nonneg_f64",
+        mem_total => u64,
+        mem_used => u64,
+        name => String,
+        power_w => f64 = "de_nonneg_f64",
+        temp => f64 = "de_nonneg_f64",
+        util => f64 = "de_nonneg_f64",
     }
 
     SmartInfo {
-        device: String,
-        health: String,
-        model: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        power_hours: Option<u64>,
-        temp: f64 = "de_nonneg_f64",
+        device => String,
+        health => String,
+        model => String,
+        #[serde(rename = "power_hours", skip_serializing_if = "Option::is_none")]
+        power_hours => Option<u64>,
+        temp => f64 = "de_nonneg_f64",
         #[serde(deserialize_with = "de_opt_wear", skip_serializing_if = "Option::is_none")]
-        wear_pct: Option<u8>,
+        wear_pct => Option<u8>,
     }
 
     PveGuest {
-        cpu: f64 = "de_nonneg_f64",
-        kind: String,
-        mem: u64,
-        mem_max: u64,
-        name: String,
-        status: String,
-        vmid: u32,
+        cpu => f64 = "de_nonneg_f64",
+        kind => String,
+        mem => u64,
+        mem_max => u64,
+        name => String,
+        status => String,
+        vmid => u32,
     }
 
     PveInfo {
         #[serde(deserialize_with = "de_guests", skip_serializing_if = "Vec::is_empty")]
-        guests: Vec<PveGuest>,
-        lxc_running: u32,
-        lxc_total: u32,
-        qemu_running: u32,
-        qemu_total: u32,
+        guests => Vec<PveGuest>,
+        lxc_running => u32,
+        lxc_total => u32,
+        qemu_running => u32,
+        qemu_total => u32,
     }
 
     UpsInfo {
-        charge_pct: f64 = "de_nonneg_f64",
-        load_pct: f64 = "de_nonneg_f64",
-        #[serde(skip_serializing_if = "Option::is_none")]
-        power_w: Option<f64>,
+        charge_pct => f64 = "de_nonneg_f64",
+        load_pct => f64 = "de_nonneg_f64",
+        #[serde(rename = "power_w", skip_serializing_if = "Option::is_none")]
+        power_w => Option<f64>,
         #[serde(alias = "runtime_s", skip_serializing_if = "Option::is_none")]
-        runtime_secs: Option<u64>,
-        status: String,
+        runtime_secs => Option<u64>,
+        status => String,
     }
 
     #[derive(Eq)]
     ZfsPool {
-        alloc: u64,
-        errors: u64,
-        frag_pct: u8,
-        free: u64,
-        health: String,
-        name: String,
-        size: u64,
+        alloc => u64,
+        errors => u64,
+        frag_pct => u8,
+        free => u64,
+        health => String,
+        name => String,
+        size => u64,
     }
 }
 
@@ -134,8 +134,8 @@ fn de_opt_wear<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::
     Ok(Option::<u64>::deserialize(d)?.map(|v| v.min(100) as u8))
 }
 
-fn de_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
+fn de_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Option::Some)
 }
 
 fn bounded_label<'de, D: serde::Deserializer<'de>>(input: D, limit: usize) -> Result<Option<String>, D::Error> {
@@ -250,8 +250,8 @@ macro_rules! define_report {
         }
         numbers: [$($field:ident),+ $(,)?]
     ) => {
-        #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
-        #[serde(default)]
+        #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+        #[serde(default, rename_all = "snake_case")]
         pub(crate) struct Report {
             #[serde(deserialize_with = "de_present", skip_serializing_if = "Option::is_none")] pub(super) boot_id: Option<Value>,
             $(
@@ -263,7 +263,7 @@ macro_rules! define_report {
             $( #[serde(deserialize_with = "de_present", skip_serializing_if = "Option::is_none")] pub(super) $field: Option<Number>, )*
         }
 
-        impl Report {
+        impl crate::agent_ws::report::Report {
             $(
                 pub(crate) fn $view(&self) -> Option<&$ty> {
                     self.$view.$borrow()
@@ -275,7 +275,7 @@ macro_rules! define_report {
                     "boot_id" => matches!(&self.boot_id, Some(id) if !id.is_null() && *id != ""),
                     $(stringify!($view) => self.$view.is_some(),)+
                     $(stringify!($field) => self.$field.is_some(),)+
-                    _ => false,
+                    _other => false,
                 }
             }
 
@@ -298,8 +298,8 @@ macro_rules! define_report {
                 }
             )+
 
-            pub(crate) fn figure(&self, key: &str) -> Option<&Number> {
-                match key { $(stringify!($field) => self.$field(),)* _ => None }
+            pub(crate) fn figure(&self, field_key: &str) -> Option<&Number> {
+                match field_key { $(stringify!($field) => self.$field(),)* _ => None }
             }
         }
     };
@@ -328,7 +328,7 @@ define_report! {
     ]
 }
 
-impl Report {
+impl crate::agent_ws::report::Report {
     pub(super) fn parse(raw: &str) -> Result<Self> {
         ensure!(raw.trim_start().starts_with('{'), "report must be an object");
         Ok(serde_json::from_str(raw)?)
@@ -356,10 +356,9 @@ impl Report {
     }
 
     pub(super) fn instantaneous_rates(&self) -> (i64, i64) {
-        let [rx, tx] = [self.net_rx(), self.net_tx()].map(|n| n.and_then(Number::as_i64).unwrap_or_default());
-        (rx, tx)
+        let [rx_bps, tx_bps] = [self.net_rx(), self.net_tx()].map(|n| n.and_then(Number::as_i64).unwrap_or_default());
+        (rx_bps, tx_bps)
     }
-
 }
 
 // Advertise exactly the fields a connection remembers. A rejected report
@@ -368,13 +367,13 @@ macro_rules! sticky_fields {
     ($($key:ident: $ty:ty => $decode:literal),+ $(,)?) => {
         pub(super) const STICKY_KEYS: &[&str] = &[$(stringify!($key)),+];
 
-        #[derive(Debug, Default, Deserialize)]
-        #[serde(default)]
+        #[derive(Default, Debug, Deserialize)]
+        #[serde(default, rename_all = "snake_case")]
         pub(super) struct Sticky {
             $(#[serde(deserialize_with = $decode)] $key: Option<$ty>,)+
         }
 
-        impl Sticky {
+        impl crate::agent_ws::report::Sticky {
             pub fn remember(&mut self, raw: &str) {
                 if raw.trim_start().starts_with('{') {
                     if let Ok(update) = serde_json::from_str::<Self>(raw) {
@@ -384,15 +383,15 @@ macro_rules! sticky_fields {
             }
 
             pub fn decode(&mut self, raw: &str) -> Result<Report> {
-                let mut report = Report::parse(raw).inspect_err(|_| self.remember(raw))?;
+                let mut decoded = Report::parse(raw).inspect_err(|_| self.remember(raw))?;
                 $(
-                    match &report.$key {
+                    match &decoded.$key {
                         Some(v) if self.$key.as_ref() != Some(v) => self.$key = Some(v.clone()),
-                        None => report.$key.clone_from(&self.$key),
-                        _ => {}
+                        None => decoded.$key.clone_from(&self.$key),
+                        _other => {}
                     }
                 )+
-                Ok(report)
+                Ok(decoded)
             }
         }
     };
@@ -406,7 +405,7 @@ sticky_fields! {
     disk_total: Number => "de_present",
 }
 
-#[derive(Debug, Default)]
+#[derive(Default, Debug)]
 struct Mean {
     sum: f64,
     count: u32,
@@ -426,14 +425,17 @@ impl Mean {
 
     fn finite(&self) -> f64 {
         // Match the old JSON null -> SQL zero fallback on float overflow.
-        if self.sum.is_finite() { self.value() } else { 0.0 }
+        match self.sum.is_finite() {
+            true => self.value(),
+            false => 0.0,
+        }
     }
 }
 
 // Keep sparse counters independent: a missing sample is not a zero sample.
 macro_rules! minute_fields {
     (float: $($float:ident),+; rounded: $($int:ident),+) => {
-        #[derive(Debug, Default)]
+        #[derive(Default, Debug)]
         pub(super) struct MinuteRollup {
             $($float: Mean,)+
             $($int: Mean,)+

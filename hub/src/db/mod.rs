@@ -151,7 +151,7 @@ const DETAIL_SECONDS: i64 = DETAIL_DAYS * 86_400;
 pub(crate) const ROLLED: &str = "history_rolled";
 
 /// Late-arrival buffer (seconds) before an hour is considered settled for rollup.
-const LATE: i64 = 3_600 + 60;
+const LATE: i64 = 3_660;
 
 const READER_POOL_SIZE: usize = 4;
 
@@ -193,7 +193,7 @@ fn check_capacity(
     table: &'static str,
     limit: i64,
     message: impl FnOnce(i64) -> String,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     validate!(table_size(tx, table)? < limit, "{}", message(limit))
 }
 
@@ -215,8 +215,8 @@ pub(crate) fn temp_files_beside(database: &str) -> Result<()> {
 }
 
 /// Acquires `mutex`, yielding the Tokio multi-threaded worker slot if contention forces blocking.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    acquire(mutex.try_lock(), || mutex.lock())
+pub(crate) fn lock<T>(guard: &Mutex<T>) -> MutexGuard<'_, T> {
+    acquire(guard.try_lock(), || guard.lock())
 }
 
 pub(crate) fn db_blocking<R>(work: impl FnOnce() -> R) -> R {
@@ -270,7 +270,7 @@ impl ReadPool {
     fn open(writer: &Connection) -> Result<Option<Self>> {
         let file = main_file(writer);
         if file.is_empty() {
-            return Ok(None);
+            return anyhow::Ok(Option::None);
         }
         let connect = || open_read_only(&file).map(Mutex::new);
         let slots = (0..READER_POOL_SIZE).map(|_| connect()).collect::<Result<_>>()?;
@@ -317,7 +317,10 @@ pub(crate) struct CachedState {
 }
 
 fn decode_setting(keyring: &Keyring, key: &str, raw: String) -> String {
-    if schema::is_encrypted_setting(key) { keyring.open(&raw) } else { raw }
+    match schema::is_encrypted_setting(key) {
+        true => keyring.open(&raw),
+        false => raw,
+    }
 }
 
 pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<CachedState> {
@@ -341,7 +344,7 @@ struct ReportJournal {
 
 // A receipt is local to one pending counter. An aborted batch invalidates
 // every receipt at once, without requiring a sweep of the fleet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReportEpoch(u64);
 
 impl ReportEpoch {
@@ -352,7 +355,7 @@ impl ReportEpoch {
 
 impl ReportJournal {
     fn attach(connection: Connection) -> Self {
-        Self {
+        ReportJournal {
             writer: Mutex::new(connection),
             generation: AtomicU64::new(0),
             errors: Recurring::new("committing the reports' writes"),
@@ -360,7 +363,10 @@ impl ReportJournal {
     }
 
     fn flush(&self, writer: &Connection) -> Result<()> {
-        if writer.is_autocommit() { Ok(()) } else { self.commit(writer) }
+        match writer.is_autocommit() {
+            true => anyhow::Ok(()),
+            false => self.commit(writer),
+        }
     }
 
     fn settled<'a>(&self, guard: MutexGuard<'a, Connection>) -> MutexGuard<'a, Connection> {
@@ -384,28 +390,28 @@ impl ReportJournal {
             .map_err(Into::into)
     }
 
-    fn begin(&self) -> Result<Batch<'_>> {
+    fn begin(&self) -> Result<ReportBatch<'_>> {
         let writer = lock(&self.writer);
         if writer.is_autocommit() {
             writer.execute_batch("BEGIN IMMEDIATE")?;
         }
-        Ok(Batch { writer, pending: Some(self) })
+        Ok(ReportBatch { writer, pending: Some(self) })
     }
 }
 
-struct Batch<'a> {
+struct ReportBatch<'a> {
     writer: MutexGuard<'a, Connection>,
     pending: Option<&'a ReportJournal>,
 }
 
-impl Batch<'_> {
+impl ReportBatch<'_> {
     // Consume the rollback guard before trying to publish an alert.
     fn commit(mut self) -> Result<()> {
         self.pending.take().expect("active report batch").commit(&self.writer)
     }
 }
 
-impl Drop for Batch<'_> {
+impl Drop for ReportBatch<'_> {
     fn drop(&mut self) {
         if let Some(journal) = self.pending.filter(|_| self.writer.is_autocommit()) {
             journal.invalidate();
@@ -522,7 +528,7 @@ fn walk(
     query: &mut rusqlite::Statement<'_>,
     args: impl rusqlite::Params,
     consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     query.query_and_then(args, consume)?.collect()
 }
 
@@ -531,7 +537,7 @@ fn visit_rows(
     sql: &str,
     args: impl rusqlite::Params,
     consume: impl FnMut(&rusqlite::Row<'_>) -> Result<()>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let mut query = conn.prepare_cached(sql)?;
     walk(&mut query, args, consume)
 }
@@ -571,12 +577,12 @@ fn read_optional<T>(
     conn.prepare_cached(sql)?.query_row(params, decode).optional().map_err(Into::into)
 }
 
-impl Db {
+impl crate::db::Db {
     pub(crate) fn open(path: &str) -> Result<Self> {
         let (conn, keyring) = schema::connect(path)?;
         let pool = ReadPool::open(&conn)?;
         let CachedState { settings, has_passkeys, push_relay_tasks } = load_caches(&conn, &keyring)?;
-        Ok(Self {
+        let handle = Self {
             pool,
             keyring,
             settings: settings.into(),
@@ -584,7 +590,8 @@ impl Db {
             push_relay_tasks: push_relay_tasks.into(),
             restore_epoch: AtomicU64::new(0),
             reports: ReportJournal::attach(conn),
-        })
+        };
+        Ok(handle)
     }
 
     fn change_one(&self, sql: &'static str, args: impl rusqlite::Params) -> Result<bool> {
@@ -597,11 +604,7 @@ impl Db {
 
     // The callback owns the transaction. A rejected write drops it without
     // committing; cache publication must finish before the writer is released.
-    fn with_tx<T>(
-        &self,
-        mode: TransactionBehavior,
-        run: impl FnOnce(Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    fn with_tx<T>(&self, mode: TransactionBehavior, run: impl FnOnce(Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut writer = self.conn();
         let tx = writer.transaction_with_behavior(mode)?;
         run(tx)
@@ -609,13 +612,8 @@ impl Db {
 
     // Writer still held: never publish rolled-back settings or allow an
     // older transaction to overwrite a later cache entry.
-    fn publish<T>(
-        &self,
-        tx: Transaction<'_>,
-        values: impl IntoIterator<Item = (String, String)>,
-        outcome: T,
-    ) -> Result<T> {
-        commit_value(tx, outcome).inspect(|_| self.settings_mut().extend(values))
+    fn publish<T>(&self, tx: Transaction<'_>, vals: impl IntoIterator<Item = (String, String)>, out: T) -> Result<T> {
+        commit_value(tx, out).inspect(|_| self.settings_mut().extend(vals))
     }
 
     fn commit_issued(&self, tx: Transaction<'_>, table: &str, id: i64) -> Result<i64> {
@@ -623,26 +621,21 @@ impl Db {
         self.publish(tx, [issued], id)
     }
 
-    fn create_record(
-        &self, table: &str, insert: impl FnOnce(&Transaction<'_>) -> Result<i64>,
-    ) -> Result<i64> {
+    fn create_record(&self, tbl: &str, insert: impl FnOnce(&Transaction<'_>) -> Result<i64>) -> Result<i64> {
         self.with_tx(TransactionBehavior::Deferred, |tx| {
             let id = insert(&tx)?;
-            self.commit_issued(tx, table, id)
+            self.commit_issued(tx, tbl, id)
         })
     }
 
     // These inserts have no secondary cache to update after commit.
     fn create_limited(
-        &self,
-        table: &'static str,
-        limit: i64,
-        message: impl FnOnce(i64) -> String,
+        &self, tbl: &'static str, limit: i64, msg: impl FnOnce(i64) -> String,
         insert: impl FnOnce(&Transaction<'_>, i64) -> Result<()>,
     ) -> Result<i64> {
-        self.create_record(table, |tx| {
-            check_capacity(tx, table, limit, message)?;
-            let allocated = schema::next_id(tx, table)?;
+        self.create_record(tbl, |tx| {
+            check_capacity(tx, tbl, limit, msg)?;
+            let allocated = schema::next_id(tx, tbl)?;
             insert(tx, allocated).map(|()| allocated)
         })
     }
@@ -661,14 +654,12 @@ impl Db {
     // without committing even on Ok if the domain outcome rejects the change.
     // Operations publishing caches under the lock own their commit separately.
     fn commit_if<T>(
-        &self,
-        mode: TransactionBehavior,
-        accepted: impl FnOnce(&T) -> bool,
-        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
+        &self, mode: TransactionBehavior, ok: impl FnOnce(&T) -> bool,
+        op: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         self.with_tx(mode, |tx| {
-            let outcome = operation(&tx)?;
-            if accepted(&outcome) {
+            let outcome = op(&tx)?;
+            if ok(&outcome) {
                 return commit_value(tx, outcome);
             }
             Ok(outcome)
@@ -747,10 +738,9 @@ impl Db {
 
     pub(crate) fn set_push_relay_task(&self, task_id: i64, is_relay: bool) {
         let mut guard = self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner());
-        if is_relay {
-            guard.insert(task_id);
-        } else {
-            guard.remove(&task_id);
+        match is_relay {
+            true => { guard.insert(task_id); }
+            false => { guard.remove(&task_id); }
         }
     }
 
@@ -767,7 +757,8 @@ impl Db {
     }
 
     pub(crate) fn file(&self) -> String {
-        main_file(&self.conn())
+        let writer = self.conn();
+        main_file(&writer)
     }
 
     pub(crate) fn retention_days(&self) -> i64 {
@@ -806,10 +797,7 @@ impl Db {
     // Return the publication list from the transaction. Both failure paths
     // (operation or commit) leave the old snapshot intact. Keep the writer
     // lock until the cache is published so two writers cannot swap order.
-    fn publish_settings<T>(
-        &self,
-        save: impl FnOnce(&Transaction<'_>, &mut Vec<(String, String)>) -> Result<T>,
-    ) -> Result<T> {
+    fn publish_settings<T>(&self, save: impl FnOnce(&Transaction<'_>, &mut Vec<(String, String)>) -> Result<T>) -> Result<T> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             let mut updates = Vec::new();
             let value = save(&tx, &mut updates)?;
@@ -817,11 +805,7 @@ impl Db {
         })
     }
 
-    pub(crate) fn apply_settings(
-        &self,
-        edits: &[(&str, &str)],
-        password: Option<PasswordChange<'_>>,
-    ) -> Result<()> {
+    pub(crate) fn apply_settings(&self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>) -> anyhow::Result<()> {
         self.publish_settings(|tx, updates| {
             updates.reserve(edits.len() + 2);
             for &(key, value) in edits {
@@ -830,7 +814,7 @@ impl Db {
                     | "github_allowed_users" => Some("github"),
                     "oidc_issuer" | "oidc_client_id" | "oidc_client_secret" | "oidc_admin_subjects"
                     | "oidc_auth_url" | "oidc_token_url" | "oidc_userinfo_url" => Some("oidc"),
-                    _ => None,
+                    _other => Option::None,
                 };
                 let encrypted = schema::is_encrypted_setting(key);
                 if let Some(provider) = provider {
@@ -861,17 +845,13 @@ impl Db {
                 }
                 updates.push((key.to_owned(), change.digest.to_owned()));
             }
-            Ok(())
+            anyhow::Ok(())
         })
     }
 
     pub(crate) fn record_backup_attempt(
-        &self,
-        finished_at: i64,
-        status: &str,
-        receipt: Option<&str>,
-        slot: Option<&str>,
-    ) -> Result<()> {
+        &self, finished_at: i64, status: &str, receipt: Option<&str>, slot: Option<&str>,
+    ) -> anyhow::Result<()> {
         let time = finished_at.to_string();
         let mut changes = vec![("backup_last_at", time.as_str()), ("backup_last_status", status)];
         if let Some(body) = receipt {
@@ -909,10 +889,7 @@ impl Db {
         Ok(account.map(str::to_owned))
     }
 
-    pub(crate) fn apply_configuration<T>(
-        &self,
-        apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    pub(crate) fn apply_configuration<T>(&self, apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             let result = apply(&tx)?;
             // Read the post-apply cache delta with one prepared statement.

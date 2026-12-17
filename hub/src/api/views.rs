@@ -20,7 +20,7 @@ use crate::calendar_zone::Zone;
 pub(crate) const SNAPSHOT_TTL_MS: i64 = 1_900;
 // Cache entries and the generation used to publish them belong to one
 // running Hub. An invalidation never forces a rebuild in another instance.
-#[derive(Default)]
+#[derive(core::default::Default)]
 pub struct ViewCache {
     pub(super) pulse: super::live_ws::Pulse,
     generation: AtomicU64,
@@ -39,7 +39,7 @@ impl ViewCache {
     }
 }
 
-#[derive(Default)]
+#[derive(core::default::Default)]
 struct Summary<T> {
     latest: RwLock<Option<SummaryRows<T>>>,
     rebuild: Mutex<()>,
@@ -103,14 +103,14 @@ pub(crate) struct Address<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct MetricsView<'a> {
     pub(super) report: &'a agent_ws::Report,
-    traffic: &'a Traffic,
+    usage: &'a Traffic,
     audience: Audience,
     part: Part,
 }
 
 impl<'a> MetricsView<'a> {
-    fn snapshot(report: &'a agent_ws::Report, traffic: &'a Traffic, audience: Audience) -> Self {
-        Self { report, traffic, audience, part: Part::Snapshot }
+    fn snapshot(report: &'a agent_ws::Report, usage: &'a Traffic, audience: Audience) -> Self {
+        Self { report, usage, audience, part: Part::Snapshot }
     }
 
     pub(super) fn changes(self) -> Self { Self { part: Part::Changes, ..self } }
@@ -127,7 +127,7 @@ enum Source {
     Required,
     Optional,
     Hardware,
-    Admin,
+    Operator,
     Traffic,
 }
 
@@ -140,12 +140,12 @@ macro_rules! metric_projection {
             use Source::*;
             const FIELDS: &[(&str, Source)] = &[$($((stringify!($key), $kind),)+)+];
             FIELDS.iter().filter_map(|&(key, group)| match group {
-                Admin | Traffic => None,
+                Operator | Traffic => None,
                 _ => Some((key, matches!(group, Fast | Required | Capacity))),
             })
         }
 
-        impl Serialize for MetricsView<'_> {
+        impl serde::Serialize for MetricsView<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 let part = self.part;
                 let mut out = serializer.serialize_map(None)?;
@@ -156,16 +156,16 @@ macro_rules! metric_projection {
     };
     (@write $v:ident, $out:ident, $part:ident, Traffic: $($key:ident),+) => {
         if $part == Part::Snapshot {
-            $($out.serialize_entry(stringify!($key), &$v.traffic.$key)?;)+
+            $($out.serialize_entry(stringify!($key), &$v.usage.$key)?;)+
         }
     };
     (@write $v:ident, $out:ident, $part:ident, $kind:ident: $($key:ident),+) => {{
         let group = Source::$kind;
         let fast = matches!(group, Source::Fast | Source::FastOptional);
         let allowed = match group {
-            Source::Admin => $v.audience == Audience::Admin,
+            Source::Operator => $v.audience == Audience::Operator,
             Source::Hardware => $v.audience != Audience::Compact,
-            _ => true,
+            _other => true,
         };
         if $part == Part::Metadata && !fast && !matches!(group, Source::Capacity) {
             $($out.serialize_entry(stringify!($key), &$v.report.$key().filter(|_| allowed))?;)+
@@ -185,7 +185,7 @@ metric_projection! {
     Fast: disk_used;
     Optional: disk_write;
     Hardware: disks, gpus;
-    Admin: iface;
+    Operator: iface;
     Required: load;
     Optional: mem_cached;
     Capacity: mem_total;
@@ -198,7 +198,7 @@ metric_projection! {
     Optional: routes, services;
     Hardware: smart;
     Optional: ssh_failed;
-    Admin: ssh_status;
+    Operator: ssh_status;
     Capacity: swap_total;
     Fast: swap_used, tcp;
     FastOptional: temp;
@@ -212,7 +212,7 @@ metric_projection! {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Audience {
-    Admin,
+    Operator,
     Public,
     Compact,
 }
@@ -220,20 +220,21 @@ enum Audience {
 // Keep the age on the wire but out of the change fingerprint.
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Presence {
-    pub id: i64,
-    pub online: bool,
-    pub last_seen: i64,
-    last_seen_ago: Option<i64>,
+    pub(super) id: i64,
+    pub(super) online: bool,
+    pub(super) last_seen: i64,
+    #[serde(rename = "last_seen_ago")]
+    seen_age: Option<i64>,
 }
 
 impl Presence {
     fn at(sample: &Captured<'_>, timestamp: i64) -> Self {
         let seen = sample.seen;
-        Self {
+        Presence {
             id: sample.node.id,
             online: sample.online,
             last_seen: seen,
-            last_seen_ago: (seen > 0).then(|| (timestamp - seen).max(0)),
+            seen_age: (seen > 0).then(|| (timestamp - seen).max(0)),
         }
     }
 }
@@ -246,14 +247,14 @@ pub(crate) struct NodeView<'a> {
     addresses: Vec<Address<'a>>,
     ipv4_auto: &'a str,
     ipv6_auto: &'a str,
-    expires_in: Option<i64>,
+    days_left: Option<i64>,
     net_diag: &'a str,
     rbl_hits: Vec<String>,
     uptime_bars: Option<&'a [u8; 30]>,
     pub(super) sla_30d: Option<f64>,
     pub(super) presence: Presence,
     pub(super) metrics: Option<MetricsView<'a>>,
-    month_start: &'a str,
+    cycle_start: &'a str,
     pub(super) meters: db::LiveMeters,
 }
 
@@ -279,7 +280,7 @@ impl<'a> NodeView<'a> {
                 $(field!(live $key, $src.$key);)+
             };
             (admin $key:ident, $value:expr) => {
-                if self.audience == Audience::Admin {
+                if self.audience == Audience::Operator {
                     field!($key, $value);
                 } else if metadata {
                     field!($key, ());
@@ -313,7 +314,7 @@ impl<'a> NodeView<'a> {
         field!(live usage => day_rx, day_tx);
         field!(disk_total, disk);
         field!(expires_at, node.expires_at.as_deref().filter(|_| !compact));
-        field!(expires_in, self.expires_in);
+        field!(expires_in, self.days_left);
         field!(group, node.group);
         field!(admin hostname, node.hostname);
         field!(id, node.id);
@@ -327,11 +328,12 @@ impl<'a> NodeView<'a> {
         field!(admin ipv6_auto, self.ipv6_auto);
         field!(admin ipv6_pin, node.ipv6_pin);
         field!(kernel, detail(&node.kernel));
-        field!(live self.presence => last_seen, last_seen_ago);
+        field!(live last_seen, self.presence.last_seen);
+        field!(live last_seen_ago, self.presence.seen_age);
         field!(mem_total, mem);
         field!(live metrics, self.metrics);
         field!(live month_rx, usage.month_rx);
-        field!(month_start, self.month_start);
+        field!(month_start, self.cycle_start);
         field!(live usage => month_tx, month_used);
         field!(mute_until, usage.mute_until);
         field!(name, node.name);
@@ -353,15 +355,15 @@ impl<'a> NodeView<'a> {
         field!(uptime_bars, self.uptime_bars);
         field!(virt, detail(&node.virt));
         field!(admin watch_targets, node.watch_targets);
-        Ok(())
+        Result::Ok(())
     }
 }
 
 impl Serialize for NodeView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        self.write_fields(&mut map, false)?;
-        map.end()
+        let mut entries = serializer.serialize_map(None)?;
+        self.write_fields(&mut entries, false)?;
+        entries.end()
     }
 }
 
@@ -411,23 +413,24 @@ fn node_addresses<'a>(node: &'a Node) -> (Vec<Address<'a>>, &'a str, &'a str) {
 pub(super) struct FleetRows<'a> {
     samples: Vec<(Captured<'a>, &'a Traffic)>,
     audience: Audience,
-    now: DateTime<Utc>,
+    clock: DateTime<Utc>,
     zone: Zone,
     uptime: Arc<HashMap<i64, db::NodeSla>>,
     diagnostics: Option<Arc<HashMap<i64, db::ProbeDiagSummary>>>,
 }
 
 impl<'a> FleetRows<'a> {
-    fn load(app: &App, nodes: &'a [(Node, Traffic)], now: DateTime<Utc>, audience: Audience, live: bool) -> Self {
-        let zone = app.db.hub_zone();
-        Self {
-            now,
-            uptime: cached_sla(app, now, &zone),
-            diagnostics: live.then(|| cached_diag(app, now.timestamp())),
-            samples: Captured::metered(app, nodes),
+    fn load(hub: &App, nodes: &'a [(Node, Traffic)], clock: DateTime<Utc>, audience: Audience, live: bool) -> Self {
+        let zone = hub.db.hub_zone();
+        let rows = Self {
+            clock,
+            uptime: cached_sla(hub, clock, &zone),
+            diagnostics: live.then(|| cached_diag(hub, clock.timestamp())),
+            samples: Captured::metered(hub, nodes),
             audience,
             zone,
-        }
+        };
+        rows
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = NodeView<'_>> {
@@ -437,36 +440,37 @@ impl<'a> FleetRows<'a> {
     fn project<'s>(&'s self, sample: &'s Captured<'a>, traffic: &'s Traffic) -> NodeView<'s> {
         let node = sample.node;
         let audience = self.audience;
-        let full = audience == Audience::Admin;
+        let full = audience == Audience::Operator;
         let sla = self.uptime.get(&node.id);
         let diag = self.diagnostics.as_ref().and_then(|map| map.get(&node.id)).copied();
-        let timestamp = self.now.timestamp();
+        let timestamp = self.clock.timestamp();
         let presence = Presence::at(sample, timestamp);
         let net_diag = crate::netdiag::diagnose_node(
             sample.online, sample.seen, node.down_since, node.mute_until, timestamp, diag,
         );
         let (addresses, ipv4_auto, ipv6_auto) = if full { node_addresses(node) } else { Default::default() };
-        let expires_in = match audience {
-            Audience::Compact => None,
-            _ => node.expiry_dates(self.now, &self.zone).map(|(end, today)| (end - today).num_days()),
+        let days_left = match audience {
+            Audience::Compact => Option::None,
+            _ => node.expiry_dates(self.clock, &self.zone).map(|(end, today)| (end - today).num_days()),
         };
 
-        NodeView {
+        let row = NodeView {
             sample,
             audience,
             addresses,
             ipv4_auto,
             ipv6_auto,
-            expires_in,
+            days_left,
             net_diag,
             rbl_hits: crate::netdiag::parse_rbl_hits(&node.rbl_hits),
             uptime_bars: sla.and_then(|(_, bars)| bars.as_ref()),
             sla_30d: sla.and_then(|(percent, _)| *percent),
             presence,
             metrics: sample.report.as_deref().map(|report| MetricsView::snapshot(report, traffic, audience)),
-            month_start: &traffic.month_start,
+            cycle_start: &traffic.month_start,
             meters: traffic.live(node),
-        }
+        };
+        row
     }
 }
 
@@ -477,13 +481,13 @@ pub(super) struct FleetExport {
 
 // Release the agent lock before any matrix query or network write. Keep
 // serialized rows instead of building and cloning a JSON tree per node.
-pub(super) fn export_fleet(app: &App, now: DateTime<Utc>, selected: &[(Node, Traffic)], show_hardware: bool) -> FleetExport {
+pub(super) fn export_fleet(hub: &App, clock: DateTime<Utc>, selected: &[(Node, Traffic)], show_hardware: bool) -> FleetExport {
     let mut export = FleetExport { nodes: Vec::with_capacity(selected.len()), totals: db::FleetTotals::default() };
     if selected.is_empty() {
         return export;
     }
     let audience = if show_hardware { Audience::Public } else { Audience::Compact };
-    let rows = FleetRows::load(app, selected, now, audience, false);
+    let rows = FleetRows::load(hub, selected, clock, audience, false);
     for view in rows.iter() {
         export.totals.include(view.presence.online, view.sla_30d);
         if let Ok(row) = serde_json::value::to_raw_value(&view) {
@@ -554,18 +558,19 @@ impl SnapshotKey<'_> {
                 scoped
             }
         };
-        let audience = if self.admin() { Audience::Admin } else { Audience::Public };
+        let audience = if self.admin() { Audience::Operator } else { Audience::Public };
         Ok(render(FleetRows::load(app, &nodes, Utc::now(), audience, true)))
     }
 
     pub(super) fn encode(&self, app: &App) -> anyhow::Result<Utf8Bytes> {
-        #[derive(Serialize)]
+        #[derive(Debug, serde::Serialize)]
         struct Envelope<T> {
-            admin: bool,
+            #[serde(rename = "admin")]
+            is_admin: bool,
             nodes: T,
         }
-        let admin = self.admin();
-        let json = self.visit(app, |nodes| serde_json::to_string(&Envelope { admin, nodes }))??;
+        let is_admin = self.admin();
+        let json = self.visit(app, |nodes| serde_json::to_string(&Envelope { is_admin, nodes }))??;
         Ok(json.into())
     }
 }
@@ -610,7 +615,7 @@ pub(crate) fn gzip_bytes(raw: &[u8]) -> Option<Bytes> {
 
 // Keep the site's public configuration and the viewer-specific fields in
 // one typed envelope. Borrow the identity and the site until serialization.
-#[derive(Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct PanelInfo<'a> {
     authed: bool,
     role: &'a str,
@@ -654,7 +659,10 @@ pub async fn me((State(app), headers): SiteRequest) -> Response {
         history_days: app.db.retention_days(),
         site: &app.web.site,
     });
-    if authed_now { payload.into_response() } else { with_public_cors(payload) }
+    match authed_now {
+        true => payload.into_response(),
+        false => with_public_cors(payload),
+    }
 }
 
 pub async fn nodes((State(app), headers): SiteRequest) -> Response {
@@ -683,12 +691,14 @@ pub async fn nodes((State(app), headers): SiteRequest) -> Response {
 
 input_models! { @query
     pub(crate) Window {
-        hours: i64,
+        #[serde(rename = "hours")]
+        span_hours: i64,
         points: i64,
         series: String,
     }
     pub(crate) HistoryHours {
-        hours: i64,
+        #[serde(rename = "hours")]
+        span_hours: i64,
     }
     pub(crate) FocusProbesQuery {
         limit: usize,
@@ -697,8 +707,8 @@ input_models! { @query
 
 impl Window {
     fn history(&self, db: &db::Db, node: i64, now: i64) -> anyhow::Result<db::NodeHistory> {
-        let hours = self.hours.unwrap_or(6).clamp(1, db.retention_days() * 24);
-        db.node_history(node, db::Span::chart(now, hours, self.points), self.series.as_deref())
+        let span = self.span_hours.unwrap_or(6).clamp(1, db.retention_days() * 24);
+        db.node_history(node, db::Span::chart(now, span, self.points), self.series.as_deref())
     }
 }
 
@@ -710,7 +720,7 @@ pub async fn metrics(request: SiteRequest, (Path(id), Query(window)): NodeChart)
 
 impl HistoryHours {
     pub(super) fn requested(&self) -> i64 {
-        self.hours.unwrap_or(24)
+        self.span_hours.unwrap_or(24)
     }
 }
 
@@ -745,7 +755,7 @@ impl HistoryRead {
         let cors = viewer.is_none() || matches!(self, Self::Matrix(_));
         let _permit = match HISTORY_GATE.try_acquire() {
             Ok(permit) => permit,
-            Err(_) => {
+            Err(_full) => {
                 let msg = match self {
                     Self::Checks => "查询状态的请求太多，稍后再试",
                     _ => "查询历史的请求太多，稍后再试",
@@ -807,14 +817,19 @@ type ExchangeRates = HashMap<String, f64>;
 
 fn parse_fx_rates(node: Option<&Value>) -> Option<ExchangeRates> {
     let published = node?.as_object()?;
-    FX_PAIRS.iter().map(|&(currency, _)| {
+    let mut parsed = HashMap::with_capacity(FX_PAIRS.len());
+    for &(currency, _) in &FX_PAIRS {
         let amount = published.get(currency)?.as_f64()?;
-        (amount.is_finite() && amount > 0.0).then(|| (currency.to_owned(), amount))
-    }).collect()
+        if !amount.is_finite() || amount <= 0.0 {
+            return Option::None;
+        }
+        parsed.insert(currency.to_owned(), amount);
+    }
+    Some(parsed)
 }
 
 // Store the encoded response, not a map to clone and serialize on every request.
-#[derive(Default, Clone)]
+#[derive(Clone, Default)]
 pub struct RateBook {
     deadline: i64,
     body: Bytes,
@@ -850,7 +865,7 @@ impl RateBook {
                 let _ = app.db.set("fx_rates_json", &text);
                 (FX_LIVE_TTL_SECS, text)
             }
-            None => {
+            Option::None => {
                 let defaults = FX_PAIRS.into_iter().map(|(code, value)| (code.to_owned(), value)).collect();
                 (FX_FALLBACK_TTL_SECS, Self::encode(now, "fallback", defaults))
             }
@@ -865,7 +880,7 @@ impl RateBook {
 
 async fn fetch_upstream_fx(app: &App) -> Option<HashMap<String, f64>> {
     if cfg!(test) {
-        return None;
+        return Option::None;
     }
     const MAX_BODY: usize = 64 * 1024;
     let endpoint = "https://open.er-api.com/v6/latest/USD";
@@ -918,7 +933,7 @@ scenarios! {
             })).unwrap();
             let traffic = Traffic { total_rx: 1, total_tx: 2, month_rx: 3, month_tx: 4, ..Traffic::default() };
             for (audience, expected) in [
-                (Audience::Admin, r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#),
+                (Audience::Operator, r#"{"containers_running":2,"iface":"eth1","month_rx":3,"month_tx":4,"ssh_status":"file","total_rx":1,"total_tx":2}"#),
                 (Audience::Public, r#"{"containers_running":2,"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
                 (Audience::Compact, r#"{"month_rx":3,"month_tx":4,"total_rx":1,"total_tx":2}"#),
             ] {
@@ -934,7 +949,7 @@ scenarios! {
             }))?;
             let traffic = Traffic::default();
             for (audience, full, strip_hardware) in [
-                (Audience::Admin, true, false), (Audience::Public, false, false), (Audience::Compact, false, true)
+                (Audience::Operator, true, false), (Audience::Public, false, false), (Audience::Compact, false, true)
             ] {
                 let view = MetricsView::snapshot(&report, &traffic, audience);
                 let delta = serde_json::to_value(view.changes())?;
@@ -970,17 +985,17 @@ scenarios! {
 
     @check(app = App::isolated()) {
         summary_hits_share_maps_until_their_independent_deadlines {
-            let now = Utc::now();
+            let base_time = Utc::now();
             let zone = app.db.hub_zone();
-            let sla = |seconds| cached_sla(&app, now + chrono::Duration::seconds(seconds), &zone);
-            let diag = |seconds| cached_diag(&app, now.timestamp() + seconds);
+            let sla = |seconds| cached_sla(&app, base_time + chrono::Duration::seconds(seconds), &zone);
+            let diag = |seconds| cached_diag(&app, base_time.timestamp() + seconds);
             let (first_sla, first_diag) = (sla(0), diag(0));
             assert!(Arc::ptr_eq(&first_diag, &diag(14)));
             assert!(!Arc::ptr_eq(&first_diag, &diag(15)));
             assert!(Arc::ptr_eq(&first_sla, &sla(59)));
             assert!(!Arc::ptr_eq(&first_sla, &sla(60)));
             let (uptime, probes) = (sla(61), diag(61));
-            invalidate_snapshot(&app);
+            crate::api::views::invalidate_snapshot(&app);
             assert!(!Arc::ptr_eq(&uptime, &sla(61)));
             assert!(!Arc::ptr_eq(&probes, &diag(61)));
         }

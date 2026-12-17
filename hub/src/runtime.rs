@@ -6,29 +6,29 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::Result as AnyResult;
 use axum::{
     extract::ConnectInfo,
     http::{header, Extensions, HeaderMap, StatusCode, Version},
     routing::{delete, get, post, put},
     Router,
 };
-use chrono::{DateTime, Months, NaiveDate, Utc};
+use chrono::{DateTime, Months, NaiveDate, Utc as ChronoUtc};
 use tokio::{net::{TcpListener, TcpStream}, select, signal, spawn, sync::watch, time};
-use tower::ServiceExt;
+use tower::ServiceExt as _;
 use tower_http::{
     compression::{predicate::{DefaultPredicate, NotForContentType}, Predicate},
     limit::RequestBodyLimitLayer,
 };
-use tracing::{info, warn};
+use tracing::{info as log_info, warn as log_warn};
 use crate::failure_log::Recurring;
 
 use crate::{
-    agent_ws, api, auth, backup_remote, db::{self, Db}, ddns, frontend, gitops, mcp, netdiag, notify,
+    agent_ws, api, auth, backup_remote, db::{self, Db}, ddns, gitops, mcp, netdiag, notify,
     path_probe, relay, webpush, App, Shared, WebRoot,
 };
 
-pub(super) fn start(command: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+pub(super) fn start(command: impl std::future::Future<Output = AnyResult<()>>) -> AnyResult<()> {
     platform::prepare_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let filter = tracing_subscriber::EnvFilter::try_from_env("RUSTPROBE_LOG")
@@ -37,11 +37,11 @@ pub(super) fn start(command: impl std::future::Future<Output = Result<()>>) -> R
     runtime.block_on(command)
 }
 
-pub(crate) async fn launch(listen: SocketAddr, database: &str, mut web: WebRoot) -> Result<()> {
+pub(crate) async fn launch(listen: SocketAddr, database: &str, mut web: WebRoot) -> AnyResult<()> {
     platform::raise_open_files();
     std::fs::create_dir_all(&web.themes)?;
     if let Err(err) = db::temp_files_beside(database) {
-        warn!("SQLite keeps its temporary files in its default directory: {err:#}");
+        log_warn!("SQLite keeps its temporary files in its default directory: {err:#}");
     }
     let db = Db::open(database)?;
     web.proxy_secret = auth::proxy_ip_secret_from_env();
@@ -53,20 +53,20 @@ pub(crate) async fn launch(listen: SocketAddr, database: &str, mut web: WebRoot)
     attempt("recording hub restart window", app.db.record_hub_restart(crate::unix_now()));
     warn_exposure(listen, &address);
     if !site.is_empty() && api::https_domain(site).is_none() {
-        warn!("--site {site} is not an https domain entry, so adding and installing nodes will be refused");
+        log_warn!("--site {site} is not an https domain entry, so adding and installing nodes will be refused");
     }
 
     // A failed bind must never start the recurring jobs.
     let listener = TcpListener::bind(listen).await?;
     start_jobs(&app, inbox);
-    info!("listening on {} ({address})", listener.local_addr()?);
+    log_info!("listening on {} ({address})", listener.local_addr()?);
     log_time_zones(&app);
     serve(listener, router(app.clone())).await;
 
     app.flush_traffic(None);
     attempt("recording hub stop timestamp", app.db.record_hub_stop(crate::unix_now()));
     let _ = app.db.commit_batch();
-    Ok(())
+    anyhow::Ok(())
 }
 
 // Poll immediately, skip missed slots, and never overlap two runs of
@@ -97,11 +97,11 @@ fn start_jobs(hub: &Shared, inbox: tokio::sync::mpsc::Receiver<notify::Note>) {
 
 fn log_time_zones(app: &App) {
     let hub_tz = app.db.hub_zone().describe();
-    info!("dates follow {hub_tz}");
-    for (zone, owner) in api::unresolved_zones(app) {
-        match owner {
-            Some(node) => warn!("node {node}: billing zone {zone} missing from host zoneinfo; falling back to {hub_tz}"),
-            None => warn!("time zone {zone} is missing from host zoneinfo; falling back to {hub_tz}"),
+    log_info!("dates follow {hub_tz}");
+    for (zone, host_owner) in api::unresolved_zones(app) {
+        match host_owner {
+            Some(node) => log_warn!("node {node}: billing zone {zone} missing from host zoneinfo; falling back to {hub_tz}"),
+            None => log_warn!("time zone {zone} is missing from host zoneinfo; falling back to {hub_tz}"),
         }
     }
 }
@@ -129,7 +129,10 @@ pub(crate) fn monthly_equivalent(price: f64, cycle: &str) -> f64 {
 }
 
 fn cycle_months(label: &str) -> Option<u32> {
-    TERMS.iter().find(|t| t.1 == label).map(|t| t.0)
+    TERMS
+        .iter()
+        .find(|t| t.1 == label)
+        .map(|t| t.0)
         .or_else(|| label.strip_suffix('m')?.parse().ok().filter(|n| (1..=1_200).contains(n)))
 }
 
@@ -148,9 +151,9 @@ fn roll_expiry(current: NaiveDate, cycle: &str, today: NaiveDate) -> Option<Naiv
     (candidate != current).then_some(candidate)
 }
 
-pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
+pub(crate) fn renew_online_nodes(app: &App) -> AnyResult<()> {
     let hub_zone = app.db.hub_zone();
-    let snapshot = Utc::now();
+    let snapshot = ChronoUtc::now();
     let connected: HashSet<_> = app.agents().keys().copied().collect();
     let nodes = app.db.watch_nodes()?;
     let due = nodes.iter().filter(|node| connected.contains(&node.id)).filter_map(|node| {
@@ -159,40 +162,41 @@ pub(crate) fn renew_online_nodes(app: &App) -> Result<()> {
     });
     let mut renewed = Vec::new();
     for (node, expiry, next) in due {
-        let next_str = next.to_string();
+        let next_date = next.to_string();
         let expected_expiry = node.expires_at.as_deref().unwrap_or("");
-        if app.db.set_expiry_if(node.id, &next_str, expected_expiry, &node.billing_cycle)? {
-            info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
+        if app.db.set_expiry_if(node.id, &next_date, expected_expiry, &node.billing_cycle)? {
+            log_info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
             renewed.push((node.name.as_str(), format!("{expiry} → {next}")));
         }
     }
     notify::renewed(app, renewed);
-    Ok(())
+    anyhow::Ok(())
 }
 
-pub(crate) fn next_quarter_delay(now: DateTime<Utc>) -> Duration {
+pub(crate) fn next_quarter_delay(now: DateTime<ChronoUtc>) -> Duration {
     Duration::from_secs((900 - now.timestamp().rem_euclid(900)) as u64)
 }
 
 // Skip missed ticks and wait for each blocking writer before scheduling another.
 async fn commit_batches(hub: Shared) {
-    poll_while(db::BATCH, || async {
+    let runner = poll_while(db::BATCH, || async {
         let _ = hub.db_task(Db::commit_batch).await;
         true
-    }).await;
+    });
+    runner.await;
 }
 
 // Background maintenance is best-effort. Keep errors independent so one
 // failed step never suppresses a later digest or an hourly prune.
-pub(crate) fn attempt<T>(job: &str, outcome: Result<T>) -> Option<T> {
-    outcome.map_err(|err| warn!("{job} failed: {err:#}")).ok()
+pub(crate) fn attempt<T>(job: &str, outcome: AnyResult<T>) -> Option<T> {
+    outcome.map_err(|err| log_warn!("{job} failed: {err:#}")).ok()
 }
 
-fn maintain_history(db: &Db) -> Result<usize> {
+fn maintain_history(db: &Db) -> AnyResult<usize> {
     let now = crate::unix_now();
     let keep = db.retention_days();
     if let Some(hours) = attempt("folding history", db.roll_up(now, keep)).filter(|&n| n > 1) {
-        info!("folded {hours} hours of history into the hourly tier");
+        log_info!("folded {hours} hours of history into the hourly tier");
     }
     if db.enabled_by_default("tsdb_compact") {
         attempt("compacting gorilla metric chunks", db.compact_chunks(now, 7_200));
@@ -200,19 +204,20 @@ fn maintain_history(db: &Db) -> Result<usize> {
     db.prune(keep)
 }
 
-async fn housekeeping(app: Shared) {
+async fn housekeeping(hub: Shared) {
     let mut last_folded_hour = None;
-    loop {
-        attempt("rolling expiry dates", renew_online_nodes(&app));
-        attempt("expiring sessions", app.db.expire_sessions());
-        attempt("expiry digest", notify::dispatch_expiry_digest(&app, Utc::now()));
-        attempt("fleet digest", notify::dispatch_fleet_digest(&app, Utc::now()));
+    'housekeep: loop {
+        attempt("rolling expiry dates", renew_online_nodes(&hub));
+        attempt("expiring sessions", hub.db.expire_sessions());
+        attempt("expiry digest", notify::dispatch_expiry_digest(&hub, ChronoUtc::now()));
+        attempt("fleet digest", notify::dispatch_fleet_digest(&hub, ChronoUtc::now()));
         let current = crate::unix_now().div_euclid(3_600);
         if last_folded_hour.replace(current) != Some(current) {
-            attempt("maintaining history", app.db_task(maintain_history).await);
-            netdiag::sweep_rbl(&app).await;
+            attempt("maintaining history", hub.db_task(maintain_history).await);
+            netdiag::sweep_rbl(&hub).await;
         }
-        time::sleep(next_quarter_delay(Utc::now())).await;
+        time::sleep(next_quarter_delay(ChronoUtc::now())).await;
+        if false { break 'housekeep; }
     }
 }
 
@@ -336,7 +341,7 @@ pub(crate) fn router(app: Shared) -> Router {
         "/api/db/backup-remote" => post(backup_remote::trigger_backup_remote),
         "/api/db/vacuum" => post(api::db_vacuum),
     )
-    .fallback(frontend::serve)
+    .fallback(crate::frontend::serve)
     .layer(RequestBodyLimitLayer::new(64 * 1024));
 
     let gitops_upload = mount_routes!(Router::new(), "/api/admin/gitops/import" => post(gitops::import_gitops))
@@ -391,8 +396,8 @@ async fn wait_shutdown() {
         _ = signal::ctrl_c() => (),
         () = platform::terminated() => (),
     }
-    info!("shutting down");
-    db::halt();
+    log_info!("shutting down");
+    crate::db::halt();
 }
 
 // Collect every in-flight HTTP connection under the same drain signal.
@@ -408,9 +413,9 @@ impl Connections {
         use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 
         platform::set_timeout(&stream);
-        let service = self.routes.clone().map_request(move |mut request: axum::http::Request<hyper::body::Incoming>| {
-            request.extensions_mut().insert(ConnectInfo(peer));
-            request
+        let service = self.routes.clone().map_request(move |mut req: axum::http::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
         });
         let io = TokioIo::new(stream);
         let connection = self.http.serve_connection(io, TowerToHyperService::new(service));
@@ -433,22 +438,22 @@ async fn serve(listener: TcpListener, routes: Router) {
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(hyper_util::rt::TokioTimer::new());
     let connections = Connections { http, routes, stop };
-    let failures = Recurring::new("accepting a connection");
+    let accept_errs = Recurring::new("accepting a connection");
     let mut shutdown = std::pin::pin!(wait_shutdown());
     use std::io::ErrorKind as Io;
-    loop {
+    'accept: loop {
         let accepted = select! {
-            () = &mut shutdown => break,
+            () = &mut shutdown => break 'accept,
             accepted = listener.accept() => accepted,
         };
         match accepted {
             Ok((stream, peer)) => {
-                failures.succeeded();
+                accept_errs.succeeded();
                 connections.accept(stream, peer);
             }
             Err(err) if matches!(err.kind(), Io::ConnectionAborted | Io::ConnectionRefused | Io::ConnectionReset) => (),
             Err(err) => {
-                failures.failed(err.raw_os_error(), &err);
+                accept_errs.failed(err.raw_os_error(), &err);
                 time::sleep(Duration::from_secs(1)).await;
             }
         }
@@ -458,7 +463,7 @@ async fn serve(listener: TcpListener, routes: Router) {
     let _ = time::timeout(SHUTDOWN_DRAIN, drain.closed()).await;
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_family = "unix"))]
 mod platform {
     pub(super) fn prepare_threads() {}
     pub(super) fn raise_open_files() {}
@@ -466,7 +471,7 @@ mod platform {
     pub(super) async fn terminated() { std::future::pending::<()>().await }
 }
 
-#[cfg(unix)]
+#[cfg(target_family = "unix")]
 mod platform {
     use rustix::{net::sockopt, process::{self, Resource::Nofile}};
     use tokio::{net::TcpStream, signal::unix::{signal, SignalKind}};
@@ -488,13 +493,13 @@ mod platform {
 
     pub(super) fn raise_open_files() {
         const GOAL: u64 = 65_536;
-        let mut limit = process::getrlimit(Nofile);
-        let Some(current) = limit.current else { return };
-        let wanted = limit.maximum.unwrap_or(GOAL).min(GOAL);
+        let mut rlim = process::getrlimit(Nofile);
+        let Some(current) = rlim.current else { return };
+        let wanted = rlim.maximum.unwrap_or(GOAL).min(GOAL);
         let mut effective = current;
         if wanted > current {
-            limit.current = Some(wanted);
-            match process::setrlimit(Nofile, limit) {
+            rlim.current = Some(wanted);
+            match process::setrlimit(Nofile, rlim) {
                 Ok(()) => effective = wanted,
                 Err(err) => tracing::warn!("open-file limit could not be raised from {current}: {err}"),
             }
@@ -508,13 +513,12 @@ mod platform {
 }
 
 pub(crate) fn detect_outbound_ip() -> Option<IpAddr> {
-    [("0.0.0.0:0", "1.1.1.1:80"), ("[::]:0", "[2606:4700:4700::1111]:80")]
-        .into_iter()
-        .find_map(|(bind_addr, remote)| {
-            let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
-            sock.connect(remote).ok()?;
-            sock.local_addr().ok().map(|a| a.ip())
-        })
+    let probes = [("0.0.0.0:0", "1.1.1.1:80"), ("[::]:0", "[2606:4700:4700::1111]:80")];
+    probes.into_iter().find_map(|(bind_addr, remote)| {
+        let sock = std::net::UdpSocket::bind(bind_addr).ok()?;
+        sock.connect(remote).ok()?;
+        sock.local_addr().ok().map(|a| a.ip())
+    })
 }
 
 pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
@@ -532,18 +536,17 @@ pub(crate) fn advertised_url(site: &str, listen: SocketAddr) -> String {
 
 pub(crate) fn warn_exposure(listen: SocketAddr, advertised: &str) {
     let plain_http = is_plain_http_exposed(advertised);
-    if !plain_http && listen.ip().is_loopback() {
-        return;
-    }
-    let port = listen.port();
-    let local = format!("--listen 127.0.0.1:{port}");
-    let bind_hint = match running_in_container() {
-        true => format!("publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when the proxy shares the container's network; under host networking, {local} instead"),
-        false => local,
-    };
-    match plain_http {
-        true => warn!("this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. Put it behind a TLS reverse proxy and close this port: {bind_hint}"),
-        false => warn!("listening on {listen} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}"),
+    if plain_http || !listen.ip().is_loopback() {
+        let port = listen.port();
+        let local = format!("--listen 127.0.0.1:{port}");
+        let bind_hint = match running_in_container() {
+            true => format!("publish it on the host's loopback only (-p 127.0.0.1:HOST_PORT:{port}) or not at all when the proxy shares the container's network; under host networking, {local} instead"),
+            false => local,
+        };
+        match plain_http {
+            true => log_warn!("this hub answers plain HTTP at {advertised}; sessions and agent tokens travel in the clear. Put it behind a TLS reverse proxy and close this port: {bind_hint}"),
+            false => log_warn!("listening on {listen} in the clear. Close it so a TLS proxy is the only way in: {bind_hint}"),
+        }
     }
 }
 
@@ -551,7 +554,7 @@ fn authority_is_loopback(authority: &str) -> bool {
     let head = authority.split('/').next().unwrap_or("");
     let host_port = head.rsplit('@').next().unwrap_or("");
     let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
         None => host_port.split(':').next().unwrap_or(""),
     };
     host.is_empty() || host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
@@ -567,26 +570,26 @@ pub(crate) fn running_in_container() -> bool {
         .any(|marker| std::path::Path::new(marker).exists())
 }
 
-pub(crate) fn rotate_emergency_password(db: &Db) -> Result<String> {
+pub(crate) fn rotate_emergency_password(db: &Db) -> AnyResult<String> {
     let secret = auth::random_token()[..24].to_owned();
     db.replace_password(&auth::hash_password(&secret)?)?;
     Ok(secret)
 }
 
-pub(crate) fn init_first_run_password(app: &App, url: &str) -> Result<()> {
+pub(crate) fn init_first_run_password(app: &App, url: &str) -> AnyResult<()> {
     if !app.db.read_settings(|s| s.contains_key("admin_password_hash")) {
         let secret = rotate_emergency_password(&app.db)?;
         let advice = "This is shown once. Change it, and set up GitHub sign-in, under Security.";
         println!("\n  RustProbe hub is ready.\n\n  Sign in at {url}/admin\n  Emergency password: {secret}\n\n  {advice}\n");
     }
-    Ok(())
+    anyhow::Ok(())
 }
 
 scenarios! {
     shared {
         use axum::{body::Body, http::{Request, Uri}, response::Response};
         use chrono::{FixedOffset, Local, TimeZone};
-        use crate::{agent_ws::Agent, TempDir};
+        use crate::{agent_ws::Agent, frontend, TempDir};
 
         fn mk_app(site: &str) -> App {
             let mut app = App::isolated();
@@ -652,9 +655,9 @@ scenarios! {
                 assert_eq!(response.status().as_u16(), expected);
             }
             assert!(app.db.incidents()?.is_empty());
-            let created = request("POST", collection, "manager", payload).await?;
-            assert_eq!(created.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(created.into_body(), 1024).await?;
+            let created_resp = request("POST", collection, "manager", payload).await?;
+            assert_eq!(created_resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(created_resp.into_body(), 1024).await?;
             let reply: serde_json::Value = serde_json::from_slice(&bytes)?;
             let id = app.db.incidents()?[0].id;
             assert_eq!(reply, serde_json::json!({"ok": true, "id": id}));
@@ -679,10 +682,11 @@ scenarios! {
         router_applies_body_limits_csrf_and_compression_correctly {
             let routes = router(Shared::new(App::isolated()));
             let local = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1)));
-            let make_req = |method: &str, uri: &str, len: usize, site: &str| {
-                json_request(method, uri, site).extension(local)
-                    .header(header::CONTENT_LENGTH, len)
-                    .body(Body::from(vec![b' '; len]))
+            let make_req = |method: &str, uri: &str, size: usize, site: &str| {
+                json_request(method, uri, site)
+                    .extension(local)
+                    .header(header::CONTENT_LENGTH, size)
+                    .body(Body::from(vec![b' '; size]))
             };
             let login = "/api/auth/login";
             let too_large = StatusCode::PAYLOAD_TOO_LARGE;
@@ -743,11 +747,11 @@ scenarios! {
 
             let app = mk_app("");
             let yesterday = Local::now().date_naive().pred_opt().unwrap().to_string();
-            let expired = |name: &str, token| -> Result<_> {
+            let expired = |name: &str, token| -> AnyResult<_> {
                 let node = db::Node { name: name.into(), billing_cycle: "monthly".into(), ..db::Node::default() };
-                let id = app.db.create_node(&node, token)?;
-                app.db.set_expiry(id, &yesterday)?;
-                Ok(id)
+                let nid = app.db.create_node(&node, token)?;
+                app.db.set_expiry(nid, &yesterday)?;
+                Ok(nid)
             };
             let up_id = expired("up", "u")?;
             let dn_id = expired("dn", "d")?;
@@ -757,7 +761,7 @@ scenarios! {
             assert_eq!(app.db.node(dn_id).unwrap().unwrap().expires_at.unwrap(), yesterday);
 
             let nepal = FixedOffset::east_opt(345 * 60).unwrap();
-            let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&Utc);
+            let dt = nepal.with_ymd_and_hms(2026, 9, 23, 23, 59, 30).unwrap().with_timezone(&ChronoUtc);
             assert_eq!(next_quarter_delay(dt).as_secs(), 30);
 
             assert!((monthly_equivalent(600.0, "semiannual") - 100.0).abs() < 1e-6);

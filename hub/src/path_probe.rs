@@ -35,7 +35,8 @@ input_models! { @local
     }
     pub RunRequest + Debug => (deny_unknown_fields) {
         nodes: Vec<i64>,
-        target: String,
+        #[serde(rename = "target")]
+        target_id: String,
         mode: Mode,
     }
     pub(crate) Measurement + Debug + Serialize => (deny_unknown_fields) {
@@ -60,36 +61,38 @@ impl Capability {
 /// registry. Replacing, deleting or revoking the agent immediately ends every
 /// request that depended on that connection, including requests using it as a
 /// middle hop.
-#[derive(Debug)]
+#[derive(std::fmt::Debug)]
 pub(crate) struct Participant {
     capability: Capability,
     peer: Peer,
     probes: Weak<Probes>,
 }
 
-impl Drop for Participant {
-    fn drop(&mut self) {
+impl Participant {
+    fn detach(&self) {
         if let Some(probes) = self.probes.upgrade() {
             probes.disconnect(self.peer);
         }
     }
 }
 
+impl Drop for Participant {
+    fn drop(&mut self) { self.detach(); }
+}
+
 pub(crate) fn advertise(app: &App, peer: Peer, capability: Capability) {
-    if !capability.valid() {
-        return;
-    }
-    let mut agents = app.agents_mut();
-    if !agents.get(&peer.0).is_some_and(|a| a.session == peer.1 && a.path.is_none()) {
-        return;
-    }
-    for other in agents.values().filter_map(available) {
-        if other.capability.alias == capability.alias {
-            app.path_probes.disconnect(other.peer);
+    if capability.valid() {
+        let mut agents = app.agents_mut();
+        if agents.get(&peer.0).is_some_and(|a| a.session == peer.1 && a.path.is_none()) {
+            for other in agents.values().filter_map(available) {
+                if other.capability.alias == capability.alias {
+                    app.path_probes.disconnect(other.peer);
+                }
+            }
+            if let Some(agent) = agents.get_mut(&peer.0) {
+                agent.path = Some(Participant { capability, peer, probes: Arc::downgrade(&app.path_probes) });
+            }
         }
-    }
-    if let Some(agent) = agents.get_mut(&peer.0) {
-        agent.path = Some(Participant { capability, peer, probes: Arc::downgrade(&app.path_probes) });
     }
 }
 
@@ -97,7 +100,8 @@ pub(crate) fn advertise(app: &App, peer: Peer, capability: Capability) {
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Latency,
-    Download,
+    #[serde(rename = "download")]
+    Throughput,
 }
 
 impl RunRequest {
@@ -105,7 +109,7 @@ impl RunRequest {
         let mut ids = HashSet::new();
         (1..=MAX_HOPS).contains(&self.nodes.len())
             && self.nodes.iter().all(|&id| id > 0 && ids.insert(id))
-            && identifier(&self.target)
+            && identifier(&self.target_id)
     }
 }
 
@@ -144,7 +148,7 @@ impl Measurement {
                 self.bytes = None;
                 self.elapsed_us = None;
             }
-            Mode::Download => {
+            Mode::Throughput => {
                 (1..=MAX_DOWNLOAD_BYTES).contains(&self.bytes?).then_some(())?;
                 (1..=MAX_RESULT_US).contains(&self.elapsed_us?).then_some(())?;
                 (absent(self.end_to_end_us) && absent(self.exit_rtt_us)).then_some(())?;
@@ -173,7 +177,7 @@ struct Runtime {
     last_download: Option<Instant>,
 }
 
-#[derive(Debug)]
+#[derive(std::fmt::Debug)]
 struct Pending {
     route: Vec<Peer>,
     mode: Mode,
@@ -182,7 +186,7 @@ struct Pending {
     sender: Option<oneshot::Sender<Outcome>>,
 }
 
-#[derive(Debug)]
+#[derive(std::fmt::Debug)]
 enum Outcome {
     Measured(Measurement),
     Malformed,
@@ -212,7 +216,7 @@ impl Pending {
     }
 }
 
-#[derive(Debug)]
+#[derive(std::fmt::Debug)]
 enum StartError {
     Busy,
     Unavailable,
@@ -235,7 +239,7 @@ impl Probes {
         state.waiters.retain(|_, pending| now < pending.deadline);
         if state.waiters.len() >= MAX_ACTIVE
             || state.last_started.is_some_and(|time| now.duration_since(time) < START_COOLDOWN)
-            || (matches!(req.mode, Mode::Download)
+            || (matches!(req.mode, Mode::Throughput)
                 && state.last_download.is_some_and(|time| now.duration_since(time) < DOWNLOAD_COOLDOWN))
             || state
                 .waiters
@@ -252,10 +256,10 @@ impl Probes {
         };
         let deadline = now + DEADLINE;
         let (sender, reply) = oneshot::channel();
-        let outbound = json!({"method":"path_probe", "params": {
-            "id": id, "route": aliases, "target": req.target, "mode": req.mode,
-        }})
-        .to_string();
+        let frame_val = json!({"method":"path_probe", "params": {
+            "id": id, "route": aliases, "target": req.target_id, "mode": req.mode,
+        }});
+        let outbound = frame_val.to_string();
         // The consumer also takes the mutex before fetching the frame, so it
         // cannot dispatch before the request is installed in this registry.
         connection.try_send(format!("{QUEUED}{id}")).map_err(|err| match err {
@@ -273,7 +277,7 @@ impl Probes {
             },
         );
         state.last_started = Some(now);
-        if matches!(req.mode, Mode::Download) {
+        if matches!(req.mode, Mode::Throughput) {
             state.last_download = Some(now);
         }
         Ok(Request { probes: self.clone(), id, deadline, reply, route })
@@ -289,40 +293,34 @@ impl Probes {
         let Some(id) = frame.strip_prefix(QUEUED) else { return Some(frame) };
         let mut state = lock(&self.inner);
         let pending = state.waiters.get_mut(id)?;
-        if pending.route.first() != Some(&peer) || Instant::now() >= pending.deadline {
-            return None;
-        }
-        pending.outbound.take()
+        (pending.route.first() == Some(&peer) && Instant::now() < pending.deadline)
+            .then(|| pending.outbound.take())
+            .flatten()
     }
 
     pub(crate) fn complete(&self, peer: Peer, reply: Reply<'_>) {
-        if reply.id.len() != 32 || !reply.id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return;
-        }
-        let pending = {
-            let mut state = lock(&self.inner);
-            if !state.waiters.get(reply.id).is_some_and(|p| {
-                p.route.first() == Some(&peer) && p.outbound.is_none() && Instant::now() < p.deadline
-            }) {
-                return;
+        if reply.id.len() == 32 && reply.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let pending = {
+                let mut state = lock(&self.inner);
+                let active = state.waiters.get(reply.id).is_some_and(|p| {
+                    p.route.first() == Some(&peer) && p.outbound.is_none() && Instant::now() < p.deadline
+                });
+                active.then(|| state.waiters.remove(reply.id)).flatten()
+            };
+            if let Some(Pending { mode, sender: Some(sender), .. }) = pending {
+                let outcome = reply
+                    .result
+                    .and_then(|raw| serde_json::from_str::<Measurement>(raw.get()).ok())
+                    .and_then(|result| result.verified(mode))
+                    .map_or(Outcome::Malformed, Outcome::Measured);
+                let _ = sender.send(outcome);
             }
-            state.waiters.remove(reply.id)
-        };
-        if let Some(Pending { mode, sender: Some(sender), .. }) = pending {
-            let outcome = reply
-                .result
-                .and_then(|raw| serde_json::from_str::<Measurement>(raw.get()).ok())
-                .and_then(|result| result.verified(mode))
-                .map_or(Outcome::Malformed, Outcome::Measured);
-            let _ = sender.send(outcome);
         }
     }
 }
 
 fn available(agent: &crate::agent_ws::Agent) -> Option<&Participant> {
-    if agent.cmd_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
-        return None;
-    }
+    agent.cmd_tx.as_ref().filter(|tx| !tx.is_closed())?;
     agent.path.as_ref()
 }
 
@@ -341,18 +339,16 @@ pub async fn list(Admin(app): Admin) -> Response {
     };
     let agents = app.agents();
     let counts = aliases(&agents);
-    let nodes: Vec<_> = nodes
-        .into_iter()
-        .filter_map(|node| {
-            let cap = &available(agents.get(&node.id)?)?.capability;
-            (counts.get(cap.alias.as_str()) == Some(&1)).then(|| {
-                json!({
-                    "id": node.id, "name": node.name, "alias": cap.alias, "targets": cap.targets,
-                })
-            })
-        })
-        .collect();
-    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"nodes": nodes}))).into_response()
+    let mut listed = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if let Some(part) = agents.get(&node.id).and_then(available) {
+            let cap = &part.capability;
+            if counts.get(cap.alias.as_str()) == Some(&1) {
+                listed.push(json!({"id": node.id, "name": node.name, "alias": cap.alias, "targets": cap.targets}));
+            }
+        }
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({"nodes": listed}))).into_response()
 }
 
 fn unavailable() -> Response {
@@ -383,13 +379,11 @@ pub async fn run(
             route.push(participant.peer);
             caps.push(cap);
         }
-        let offered = caps.last().and_then(|cap| cap.targets.iter().find(|t| t.id == req.target));
+        let offered = caps.last().and_then(|cap| cap.targets.iter().find(|t| t.id == req.target_id));
         if !offered.is_some_and(|t| matches!(req.mode, Mode::Latency) || t.download) {
             return answer(StatusCode::BAD_REQUEST, "末跳不支持此目标或探测方式");
         }
-        let Some(entry) =
-            req.nodes.first().and_then(|id| agents.get(id)).and_then(|agent| agent.cmd_tx.as_ref())
-        else {
+        let Some(entry) = req.nodes.first().and_then(|id| agents.get(id)).and_then(|a| a.cmd_tx.as_ref()) else {
             return unavailable();
         };
         let route_aliases: Vec<_> = caps.iter().map(|cap| cap.alias.as_str()).collect();
@@ -428,7 +422,7 @@ pub async fn run(
 scenarios! {
     shared {
         use axum::{body::{to_bytes, Body}, http::Request as HttpRequest, Router};
-        use tower::ServiceExt;
+        use tower::ServiceExt as _;
         use crate::{agent_ws::Agent, auth::sha256, db::Db};
 
         fn routes(include_viewer: bool) -> (Shared, Router) {
@@ -452,21 +446,20 @@ scenarios! {
             (peer, rx)
         }
 
-        fn http(method: &str, session: &str, body: Value) -> HttpRequest<Body> {
-            HttpRequest::builder()
-                .method(method)
-                .uri("/api/path-probes")
+        fn http(verb: &str, session: &str, body: Value) -> HttpRequest<Body> {
+            let builder = HttpRequest::builder().method(verb).uri("/api/path-probes");
+            builder
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, format!("{}={session}", crate::auth::COOKIE))
                 .header("sec-fetch-site", "same-origin")
                 .body(Body::from(body.to_string()))
-                .unwrap()
+                .expect("valid probe request")
         }
 
-        async fn response_json(response: Response) -> Value {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        async fn response_json(resp: Response) -> Value {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(resp.into_body(), 4096).await.unwrap();
             serde_json::from_slice(&body).unwrap()
         }
 
@@ -500,8 +493,8 @@ scenarios! {
                 json!({"nodes":[entry.0], "target":"public", "mode":"download"}),
                 json!({"nodes":[exit.0], "target":"https://example.test", "mode":"download"}),
             ] {
-                let response = routes.clone().oneshot(http("POST", "admin", invalid)).await.unwrap();
-                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let resp = routes.clone().oneshot(http("POST", "admin", invalid)).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
             }
 
             let serve = routes.oneshot(http("POST", "admin", payload));
@@ -512,12 +505,10 @@ scenarios! {
                 let id = command["params"]["id"].as_str().unwrap();
                 assert_eq!(id.len(), 32);
                 assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-                assert_eq!(
-                    command,
-                    json!({"method":"path_probe", "params":{
-                        "id":id, "route":["entry", "exit"], "target":"public", "mode":"latency"
-                    }})
-                );
+                let expected_cmd = json!({"method":"path_probe", "params":{
+                    "id":id, "route":["entry", "exit"], "target":"public", "mode":"latency"
+                }});
+                assert_eq!(command, expected_cmd);
                 let raw = json!({"id":id, "result":{"end_to_end_us":100, "exit_rtt_us":30}}).to_string();
                 app.path_probes.complete(exit, serde_json::from_str(&raw).unwrap());
                 app.path_probes.complete((entry.0, entry.1 + 1), serde_json::from_str(&raw).unwrap());
@@ -525,13 +516,9 @@ scenarios! {
                 app.path_probes.complete(entry, serde_json::from_str(&raw).unwrap());
             };
             let (response, ()) = tokio::join!(serve, reply);
-            let response = response.unwrap();
-            assert_eq!(
-                response_json(response).await,
-                json!({
-                    "end_to_end_us":100, "exit_rtt_us":30, "bytes":null, "elapsed_us":null, "error":null
-                })
-            );
+            let measured = response_json(response.unwrap()).await;
+            let expected_res = json!({"end_to_end_us":100, "exit_rtt_us":30, "bytes":null, "elapsed_us":null, "error":null});
+            assert_eq!(measured, expected_res);
             assert!(lock(&app.path_probes.inner).waiters.is_empty());
         }
     }
@@ -576,7 +563,7 @@ scenarios! {
     @paused(probes = Arc::new(Probes::default())) {
         path_probe_capacity_survives_cancellation_after_dispatch {
             let (tx, mut rx) = mpsc::channel(4);
-            let latency = RunRequest { nodes: vec![1, 2], target: "public".into(), mode: Mode::Latency };
+            let latency = RunRequest { nodes: vec![1, 2], target_id: "public".into(), mode: Mode::Latency };
             let reserve = |peer, exit| probes.start(&latency, vec![peer, exit], &["a", "b"], &tx, Instant::now());
             let peer = (1, 10);
             let exit = (2, 20);
@@ -604,7 +591,7 @@ scenarios! {
 
         path_probe_download_cooldown_and_result_bounds {
             let (tx, mut rx) = mpsc::channel(2);
-            let download = RunRequest { nodes: vec![1], target: "public".into(), mode: Mode::Download };
+            let download = RunRequest { nodes: vec![1], target_id: "public".into(), mode: Mode::Throughput };
             let peer = (1, 10);
             let reserve = || probes.start(&download, vec![peer], &["a"], &tx, Instant::now());
             let mut first = reserve().unwrap();

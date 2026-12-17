@@ -93,7 +93,7 @@ macro_rules! metric_layout {
               ) GROUP BY ts/?3 ORDER BY ts/?3"
         );
 
-        impl super::Batch<'_> {
+        impl super::ReportBatch<'_> {
             pub(super) fn insert_metric(&self, node_id: i64, sample: &MetricSample) -> Result<()> {
                 const INSERT: &str = concat!(
                     "INSERT OR REPLACE INTO metric (node_id, ts", $(", ", stringify!($field),)+

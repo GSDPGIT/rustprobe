@@ -20,8 +20,8 @@ pub(crate) enum Sequence {
 impl Sequence {
     fn table(self) -> &'static str {
         match self {
-            Self::Nodes => "node",
-            Self::Probes => "ping_task",
+            Sequence::Nodes => "node",
+            Sequence::Probes => "ping_task",
         }
     }
 
@@ -114,7 +114,7 @@ impl Schedule {
 
 // Borrow the zone for comparison: a fleet on one schedule needs only one
 // owned zone and one calendar calculation, regardless of the row count.
-fn meter(hub: &Zone, instant: DateTime<Utc>, start: usize) -> impl FnMut(&Row<'_>) -> rusqlite::Result<Traffic> + '_ {
+fn meter(zone_cfg: &Zone, instant: DateTime<Utc>, start: usize) -> impl FnMut(&Row<'_>) -> rusqlite::Result<Traffic> + '_ {
     let index = start + Traffic::WIDTH + 1;
     let mut cached = None::<(Schedule, String)>;
     move |row| {
@@ -124,9 +124,9 @@ fn meter(hub: &Zone, instant: DateTime<Utc>, start: usize) -> impl FnMut(&Row<'_
         let matches = |(s, _): &(Schedule, String)| (s.day, s.clock, s.zone.as_str()) == (day, clock, zone);
         let (_, period) = match cached.as_ref().filter(|last| matches(last)) {
             Some(hit) => hit,
-            None => {
+            Option::None => {
                 let schedule = Schedule { day, clock, zone: zone.to_owned() };
-                let current = schedule.period(instant, hub);
+                let current = schedule.period(instant, zone_cfg);
                 cached.insert((schedule, current))
             }
         };
@@ -140,7 +140,7 @@ struct TrafficRowState {
     counters: Traffic,
     day_start: String,
     schedule: Schedule,
-    last_seen: i64,
+    seen_at: i64,
     hub_tz: Option<String>,
 }
 
@@ -150,23 +150,23 @@ impl TrafficRowState {
     fn delta(&self, node: i64, sample: &LedgerEntry<'_>, since: Option<i64>) -> (i64, i64) {
         let boot = sample.epoch;
         match self.prev_boot.as_str() {
-            "" => (0, 0),
+            "" => (0_i64, 0_i64),
             prev if prev == boot => sample.growth(self.baseline),
             prev if prev.split('/').next() != boot.split('/').next()
-                && since.is_some_and(|t| self.last_seen > 0 && t > self.last_seen) =>
+                && since.is_some_and(|t| self.seen_at > 0 && t > self.seen_at) =>
             {
                 info!("node {node} restarted while offline; booking counters since boot");
                 sample.counters
             }
-            _ => {
+            _other => {
                 info!("node {node} boot_id changed; resetting baseline");
-                (0, 0)
+                (0_i64, 0_i64)
             }
         }
     }
 }
 
-fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<TrafficRowState> {
+fn load_or_heal_traffic_state(conn: &Connection, nid: i64) -> Result<TrafficRowState> {
     let mut statement = conn.prepare_cached(concat!(
         "SELECT t.boot_id, t.last_rx, t.last_tx, ", counter_columns!("t.day_start"),
         ", n.last_seen,
@@ -181,18 +181,18 @@ fn load_or_heal_traffic_state(conn: &Connection, node_id: i64) -> Result<Traffic
             counters: Traffic::read(row, 3, None)?,
             day_start: row.get(DAY)?,
             schedule: Schedule::load(row, DAY + 1)?,
-            last_seen: row.get(DAY + 4)?,
+            seen_at: row.get(DAY + 4)?,
             hub_tz: row.get(DAY + 5)?,
         })
     };
-    if let Some(state) = statement.query_row([node_id], decode).optional()? {
+    if let Some(state) = statement.query_row([nid], decode).optional()? {
         return Ok(state);
     }
     // Repair only an existing node, then read the real database defaults.
-    if apply_changed(conn, "INSERT OR IGNORE INTO traffic (node_id) SELECT id FROM node WHERE id = ?1", [node_id])? {
-        warn!("node {node_id}: healed missing traffic row");
+    if apply_changed(conn, "INSERT OR IGNORE INTO traffic (node_id) SELECT id FROM node WHERE id = ?1", [nid])? {
+        warn!("node {nid}: healed missing traffic row");
     }
-    Ok(statement.query_row([node_id], decode)?)
+    Ok(statement.query_row([nid], decode)?)
 }
 
 fn check_registration_gate(conn: &Connection, token_hash: &str) -> Result<Option<Registration>> {
@@ -227,7 +227,7 @@ macro_rules! node_writes {
     };
 }
 
-impl Db {
+impl super::Db {
     node_writes! {
         set_node_rbl(rbl_hits: &str, checked_at: i64) => "rbl_hits = ?2, rbl_checked_at = ?3";
         force_set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2, country_ip = ?3";
@@ -246,12 +246,7 @@ impl Db {
 
     /// Resolve the current group under the same writer lock as the mutation.
     /// Operators can only change mute_until; no general NodePatch enters this path.
-    pub(crate) fn mute_as_operator(
-        &self,
-        actor: &SessionMeta,
-        ids: &[i64],
-        until: Option<i64>,
-    ) -> Result<MuteResult> {
+    pub(crate) fn mute_as_operator(&self, actor: &SessionMeta, ids: &[i64], until: Option<i64>) -> Result<MuteResult> {
         self.commit_if(TransactionBehavior::Immediate, |result| matches!(result, MuteResult::Updated), |tx| {
             let selection = serde_json::to_string(ids)?;
             // A LEFT JOIN preserves missing IDs. Examine them in caller order
@@ -369,7 +364,7 @@ impl Db {
         const DUPLICATE: &str = "SELECT 1 FROM node WHERE token_hash = ?1 AND (?2 IS NULL OR id <> ?2)";
         let duplicate = !digest.is_empty() && conn.prepare_cached(DUPLICATE)?.exists((digest, owner))?;
         anyhow::ensure!(!duplicate, "duplicate node token");
-        Ok(())
+        anyhow::Ok(())
     }
 
     fn sealed_pair(&self, raw: &str) -> Result<(String, String)> {
@@ -383,6 +378,12 @@ impl Db {
         let id = next_id(tx, "node")?;
         let generated = node.name.is_empty().then(|| format!("节点 {id}"));
         let name = generated.as_ref().unwrap_or(&node.name);
+        let insert_args = params![
+            id, name, sealed, node.public, node.price, node.currency, node.billing_cycle,
+            node.expires_at, node.remark, node.traffic_limit, node.traffic_mode, node.traffic_reset_day,
+            crate::unix_now(), node.traffic_reset_time, node.billing_timezone, node.traffic_base,
+            node.mute_until, digest, node.watch_targets, node.probe_extra,
+        ];
         apply_sql(
             tx,
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle, \
@@ -390,23 +391,15 @@ impl Db {
              traffic_reset_time, billing_timezone, traffic_base, mute_until, token_hash, watch_targets, probe_extra) \
              VALUES (?1, ?2, ?3, (SELECT COALESCE(MIN(sort), 1) - 1 FROM node), ?4, ?5, ?6, ?7, \
              ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                id, name, sealed, node.public, node.price, node.currency, node.billing_cycle,
-                node.expires_at, node.remark, node.traffic_limit, node.traffic_mode, node.traffic_reset_day,
-                crate::unix_now(), node.traffic_reset_time, node.billing_timezone, node.traffic_base,
-                node.mute_until, digest, node.watch_targets, node.probe_extra,
-            ],
+            insert_args,
         )?;
         if !node.group.is_empty() {
             Self::cluster_into_group(tx, &[id], &node.group)?;
             apply_sql(tx, "UPDATE node SET group_name = ?1 WHERE id = ?2", params![node.group, id])?;
         }
         apply_sql(tx, "INSERT INTO traffic (node_id) VALUES (?1)", [id])?;
-        apply_sql(
-            tx,
-            "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join",
-            [id],
-        ).map(|()| id)
+        let auto_join_sql = "INSERT INTO ping_node (task_id, node_id) SELECT id, ?1 FROM ping_task WHERE auto_join";
+        apply_sql(tx, auto_join_sql, [id]).map(|()| id)
     }
 
     pub(crate) fn set_registration_window(&self, key: &str, until: i64) -> Result<()> {
@@ -419,7 +412,7 @@ impl Db {
             put_setting(tx, "register_used", "0")?;
             updates.push(("register_key".into(), key.to_owned()));
             updates.push(("register_until".into(), deadline));
-            Ok(())
+            anyhow::Ok(())
         })
     }
 
@@ -481,27 +474,30 @@ impl Db {
         visit_rows(tx, ordered, [], |row| {
             let id = row.get(0)?;
             let group = row.get_ref(1)?.as_str()?;
-            if selected.contains(&id) && group != target_group {
-                let common = origin.get_or_insert_with(|| group.to_owned());
-                if common != group {
-                    common.clear();
+            match selected.contains(&id) && group != target_group {
+                true => {
+                    let common = origin.get_or_insert_with(|| group.to_owned());
+                    if common != group {
+                        common.clear();
+                    }
+                    moving.push(id);
                 }
-                moving.push(id);
-            } else {
-                kept.push(id);
-                if group == target_group {
-                    target_end = Some(kept.len());
+                false => {
+                    kept.push(id);
+                    if group == target_group {
+                        target_end = Some(kept.len());
+                    }
                 }
             }
-            Ok(())
+            anyhow::Ok(())
         })?;
-        let Some(origin) = origin else { return Ok(()) };
+        let Some(origin) = origin else { return anyhow::Ok(()) };
         // Only the potential whole-group rename needs a second lookup.
         // The ordinary move keeps two ID lists and one shared name.
         if target_end.is_none() && !origin.is_empty() {
             let count: i64 = scalar(tx, "SELECT count(*) FROM node WHERE group_name = ?1", [origin])?;
             if count == moving.len() as i64 {
-                return Ok(());
+                return anyhow::Ok(());
             }
         }
         let at = target_end.unwrap_or(kept.len());
@@ -549,13 +545,17 @@ impl Db {
     }
 
     pub(crate) fn save_facts(
-        &self, id: i64, facts: &Value, ip: &str, resolve: impl FnOnce(&str, &str) -> String,
-    ) -> Result<Option<String>> {
+        &self, nid: i64, facts: &Value, addr: &str, resolve: impl FnOnce(&str, &str) -> String,
+    ) -> anyhow::Result<Option<String>> {
         let text = |k: &str| reported_text(facts.get(k).and_then(Value::as_str).unwrap_or(""), 128);
         let num = |k: &str| facts.get(k).and_then(Value::as_i64).unwrap_or(0);
         let v4 = text("ipv4");
         let v6 = text("ipv6");
         let source = resolve(&v4, &v6);
+        let values = params![
+            nid, text("hostname"), text("os"), text("kernel"), text("arch"), text("virt"),
+            text("cpu_name"), num("cpu_cores"), text("agent_version"), addr, v4, v6, source,
+        ];
         let empty: bool = scalar(
             &self.conn(),
             "UPDATE node SET hostname = ?2, os = ?3, kernel = ?4, arch = ?5, virt = ?6, \
@@ -564,10 +564,7 @@ impl Db {
              ip_rir_country = CASE WHEN country_ip = ?13 THEN ip_rir_country ELSE '' END, \
              country_prev_ip = CASE WHEN country_ip = ?13 OR country = '' THEN country_prev_ip ELSE country_ip END, \
              country_prev = CASE WHEN country_ip = ?13 OR country = '' THEN country_prev ELSE country END WHERE id = ?1 RETURNING country = ''",
-            params![
-                id, text("hostname"), text("os"), text("kernel"), text("arch"), text("virt"),
-                text("cpu_name"), num("cpu_cores"), text("agent_version"), ip, v4, v6, source,
-            ],
+            values,
         )?;
         Ok((empty && !source.is_empty()).then_some(source))
     }
@@ -605,8 +602,8 @@ impl Db {
             let mut query = conn.prepare_cached(LIST)?;
             let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?)))?;
             let mut result = T::default();
-            for row in rows {
-                match row {
+            for entry in rows {
+                match entry {
                     Ok((id, counters)) => include(&mut result, id, counters),
                     Err(err) => warn!("skipping unreadable traffic row: {err:#}"),
                 }
@@ -618,17 +615,17 @@ impl Db {
         })
     }
 
-    pub(crate) fn accumulate(&self, node_id: i64, sample: LedgerEntry<'_>, booted: Option<i64>) -> Result<(Traffic, i64)> {
+    pub(crate) fn accumulate(&self, nid: i64, sample: LedgerEntry<'_>, boot_at: Option<i64>) -> Result<(Traffic, i64)> {
         let at_utc = sample.arrival;
         let batch = self.reports.begin()?;
-        let st = load_or_heal_traffic_state(&batch.writer, node_id)?;
+        let st = load_or_heal_traffic_state(&batch.writer, nid)?;
         let hub = Zone::hub(st.hub_tz.as_deref());
         let schedule = &st.schedule;
         let billing_zone = Zone::billing(&schedule.zone, &hub);
 
-        let delta = st.delta(node_id, &sample, booted);
+        let delta = st.delta(nid, &sample, boot_at);
         let mut totals = st.counters;
-        let now = Utc::now();
+        let clock = Utc::now();
         // Delayed reports may advance a bucket, never move it back unless
         // the stored boundary itself is in the future.
         let clamp = |stored: &str, sample: NaiveDate, today| match stored.parse::<NaiveDate>() {
@@ -637,15 +634,15 @@ impl Db {
         };
         let bill_on = |instant| billing_date(instant, schedule.clock, &billing_zone);
         let sample_day = bill_on(at_utc);
-        let billed = clamp(&totals.month_start, sample_day, bill_on(now));
-        let day = clamp(&st.day_start, hub.date(at_utc), hub.date(now)).to_string();
+        let billed = clamp(&totals.month_start, sample_day, bill_on(clock));
+        let day = clamp(&st.day_start, hub.date(at_utc), hub.date(clock)).to_string();
         totals.book(delta, period_start(billed, schedule.day).to_string(), st.day_start == day);
 
         let sql = "UPDATE traffic SET boot_id = ?2, last_rx = ?3, last_tx = ?4,
                    total_rx = ?5, total_tx = ?6, month_rx = ?7, month_tx = ?8, month_start = ?9,
                    day_rx = ?10, day_tx = ?11, day_start = ?12 WHERE node_id = ?1";
         apply_sql(&batch.writer, sql, (
-            node_id, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
+            nid, sample.epoch, sample.counters.0, sample.counters.1, totals.total_rx, totals.total_tx,
             totals.month_rx, totals.month_tx, &totals.month_start, totals.day_rx, totals.day_tx, day,
         ))?;
         let deadline = next_reset(sample_day, schedule.day, schedule.clock, &billing_zone);
@@ -665,23 +662,23 @@ impl Db {
 
 scenarios! {
     shared {
-        use chrono::{Local, TimeZone};
+        use chrono::{Local, TimeZone as _};
     }
 
     @check {
         billing_period_clamps_short_months_and_respects_reset_time {
-            let d = |s: &str| s.parse::<NaiveDate>().unwrap();
-            assert_eq!(period_start(d("2026-02-28"), 31), d("2026-02-28"));
-            assert_eq!(period_start(d("2026-02-27"), 31), d("2026-01-31"));
-            assert_eq!(period_start(d("2026-01-14"), 15), d("2025-12-15"));
+            let day = |s: &str| s.parse::<NaiveDate>().unwrap();
+            assert_eq!(period_start(day("2026-02-28"), 31), day("2026-02-28"));
+            assert_eq!(period_start(day("2026-02-27"), 31), day("2026-01-31"));
+            assert_eq!(period_start(day("2026-01-14"), 15), day("2025-12-15"));
 
             let utc = Zone::hub(Some("UTC"));
             let ts_before = Utc.with_ymd_and_hms(2026, 3, 10, 7, 59, 0).unwrap();
             let ts_at = Utc.with_ymd_and_hms(2026, 3, 10, 8, 0, 0).unwrap();
-            assert_eq!(billing_date(ts_before, 8 * 3_600, &utc), d("2026-03-09"));
-            assert_eq!(billing_date(ts_at, 8 * 3_600, &utc), d("2026-03-10"));
+            assert_eq!(billing_date(ts_before, 8 * 3_600, &utc), day("2026-03-09"));
+            assert_eq!(billing_date(ts_at, 8 * 3_600, &utc), day("2026-03-10"));
             let march = Utc.with_ymd_and_hms(2028, 3, 31, 8, 0, 0).unwrap();
-            assert_eq!(next_reset(d("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
+            assert_eq!(next_reset(day("2028-02-29"), 31, 8 * 3600, &utc), march.timestamp());
         }
     }
 
@@ -770,9 +767,10 @@ scenarios! {
             ));
             assert!(db.delete_nodes(&[a, b]).is_err());
             assert_eq!(db.present_nodes(&[b, 999, a]).unwrap(), [b, a]);
-            let history = || db.conn()
-                .query_row("SELECT COUNT(*) FROM ping_record", [], |row| row.get::<_, i64>(0))
-                .unwrap();
+            let history = || {
+                let conn = db.conn();
+                conn.query_row("SELECT COUNT(*) FROM ping_record", [], |row| row.get::<_, i64>(0)).unwrap()
+            };
             assert_eq!(history(), 1);
             db.execute_for_test("DROP TRIGGER interrupt");
             assert_eq!(db.delete_nodes(&[a, b, 999]).unwrap(), 2);

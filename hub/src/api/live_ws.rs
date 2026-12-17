@@ -35,7 +35,7 @@ input_models! { @query
 #[derive(Clone, PartialEq, Eq)]
 enum Audience {
     Public,
-    Admin,
+    Operator,
     Scoped(SessionMeta),
 }
 
@@ -49,15 +49,21 @@ struct StreamPermit {
     user_id: Option<i64>,
 }
 
-impl Drop for StreamPermit {
-    fn drop(&mut self) {
-        let Some(uid) = self.user_id else { return };
+impl StreamPermit {
+    fn release(&mut self) {
+        let Some(uid) = self.user_id.take() else { return };
         let mut counts = db::lock(user_stream_counts());
         if let Some(count) = counts.get_mut(&uid) {
             *count = count.saturating_sub(1);
-            if *count == 0 { counts.remove(&uid); }
+            if *count == 0 {
+                counts.remove(&uid);
+            }
         }
     }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) { self.release(); }
 }
 
 fn acquire_stream_slot(user_id: Option<i64>) -> Result<StreamPermit, ()> {
@@ -96,7 +102,9 @@ impl Stream {
         let slot = acquire_stream_slot(account).map_err(|_| {
             with_public_cors(answer(StatusCode::SERVICE_UNAVAILABLE, "同时在线的访客太多，请稍后再试"))
         })?;
-        let incremental = self.delta.as_deref()
+        let incremental = self
+            .delta
+            .as_deref()
             .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
         Ok(Subscription { session: active, gzip: self.gzip.is_some(), incremental, _slot: slot })
     }
@@ -107,22 +115,22 @@ fn resolve_audience(app: &App, session: Option<&str>) -> Option<Audience> {
         return app.public_page().then_some(Audience::Public);
     };
     let meta = app.db.session_meta(hash)?;
-    Some(if meta.role == "admin" { Audience::Admin } else { Audience::Scoped(meta) })
+    Some(if meta.role == "admin" { Audience::Operator } else { Audience::Scoped(meta) })
 }
 
 pub async fn live_ws(
     ((State(app), headers), Query(options)): (SiteRequest, Query<Stream>),
-    upgrade: WebSocketUpgrade,
+    ws_upgrade: WebSocketUpgrade,
 ) -> ApiResult {
     let subscription = options.subscribe(&app, &headers)?;
     let public = subscription.session.is_none();
-    let upgraded = bounded_socket(upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
+    let upgraded = bounded_socket(ws_upgrade).on_upgrade(move |socket| run_stream(app, socket, subscription));
     Ok(if public { with_public_cors(upgraded) } else { upgraded })
 }
 
 // The per-Hub clock is lazy: a headless instance never allocates a channel.
 // A subscriber must join before competing for ownership of the clock.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(super) struct Pulse {
     ticks: OnceLock<tokio::sync::watch::Sender<u64>>,
     running: AtomicBool,
@@ -183,16 +191,18 @@ async fn exchange(
         tick = rx.changed() => return tick.ok(),
         incoming = socket.recv() => incoming,
     } {
-        if matches!(message.ok()?, Message::Close(_)) { break; }
+        if matches!(message.ok()?, Message::Close(_)) {
+            return Option::None;
+        }
     }
-    None
+    Option::None
 }
 
 impl Audience {
     fn snapshot(&self, app: &App, gzip: bool) -> Message {
         let slot = match self {
             Self::Scoped(meta) => SnapshotKey::scoped(meta),
-            _ => SnapshotKey::Global(matches!(self, Self::Admin)),
+            _ => SnapshotKey::Global(matches!(self, Self::Operator)),
         };
         let frame = slot.http(app, gzip);
         match frame.gzip {
@@ -206,9 +216,7 @@ impl Audience {
 struct Fnv64(u64);
 
 impl Default for Fnv64 {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
+    fn default() -> Self { Self(0xcbf2_9ce4_8422_2325) }
 }
 
 impl Write for Fnv64 {
@@ -221,7 +229,7 @@ impl Write for Fnv64 {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        Result::Ok(())
     }
 }
 
@@ -229,10 +237,10 @@ struct Metadata<'a>(&'a NodeView<'a>);
 
 impl Serialize for Metadata<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        self.0.write_fields(&mut map, true)?;
-        map.serialize_entry("slow_metrics", &self.0.metrics.as_ref().map(|metrics| metrics.metadata()))?;
-        map.end()
+        let mut entries = serializer.serialize_map(None)?;
+        self.0.write_fields(&mut entries, true)?;
+        entries.serialize_entry("slow_metrics", &self.0.metrics.as_ref().map(|metrics| metrics.metadata()))?;
+        entries.end()
     }
 }
 
@@ -246,7 +254,7 @@ fn fingerprint(value: &impl Serialize) -> u64 {
 // retain only the hashes, never a previous frame's full JSON and counters.
 type NodeHashes = Arc<HashMap<i64, (u64, u64)>>;
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct DeltaState {
     previous: Option<NodeHashes>,
     incidents_hash: u64,
@@ -273,16 +281,16 @@ impl Serialize for Changes<'_> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(serde::Serialize)]
 struct Upsert<'a> {
-    #[serde(flatten)]
+    #[serde(flatten, default)]
     presence: &'a Presence,
-    #[serde(flatten)]
+    #[serde(flatten, default)]
     meters: &'a db::LiveMeters,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fast: Option<&'a RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    node: Option<&'a RawValue>,
+    #[serde(rename = "fast", skip_serializing_if = "Option::is_none")]
+    fast_raw: Option<&'a RawValue>,
+    #[serde(rename = "node", skip_serializing_if = "Option::is_none")]
+    node_raw: Option<&'a RawValue>,
 }
 
 impl DeltaNodeEntry {
@@ -293,13 +301,14 @@ impl DeltaNodeEntry {
             .map(|m| serde_json::value::to_raw_value(&m.changes()))
             .transpose()?;
         let changing = fingerprint(&(presence.online, presence.last_seen, &meters, &fast));
-        Ok(Self {
+        let entry = Self {
             presence,
             meters,
             fast,
             node_raw: serde_json::value::to_raw_value(view)?,
             hashes: (fingerprint(&Metadata(view)), changing),
-        })
+        };
+        Ok(entry)
     }
 
     fn change(&self, previous: &NodeHashes) -> Option<Upsert<'_>> {
@@ -308,8 +317,8 @@ impl DeltaNodeEntry {
         (prior != Some(&self.hashes)).then(|| Upsert {
             presence: &self.presence,
             meters: &self.meters,
-            fast: self.fast.as_deref(),
-            node: full.then_some(&self.node_raw),
+            fast_raw: self.fast.as_deref(),
+            node_raw: full.then_some(&self.node_raw),
         })
     }
 }
@@ -319,11 +328,11 @@ pub(crate) struct DeltaSnapshot {
     hashes: NodeHashes,
     at_ms: i64,
     ts: i64,
-    admin: bool,
+    is_admin: bool,
     inc_hash: u64,
     incidents_raw: Option<Box<RawValue>>,
     snapshot_json: OnceLock<Utf8Bytes>,
-    nodes: Vec<DeltaNodeEntry>,
+    entries: Vec<DeltaNodeEntry>,
 }
 
 // Serialize the already encoded nodes in fleet order without allocating a
@@ -336,21 +345,23 @@ impl Serialize for RawNodes<'_> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(serde::Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum StreamFrame<'a> {
     Snapshot {
-        admin: bool,
+        #[serde(rename = "admin")]
+        is_admin: bool,
         nodes: RawNodes<'a>,
         incidents: &'a RawValue,
     },
     Delta {
-        admin: bool,
+        #[serde(rename = "admin")]
+        is_admin: bool,
         ts: i64,
         upserts: Changes<'a>,
         removed: Vec<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        incidents: Option<&'a RawValue>,
+        #[serde(rename = "incidents", skip_serializing_if = "Option::is_none")]
+        incident_raw: Option<&'a RawValue>,
     },
 }
 
@@ -363,11 +374,15 @@ impl StreamFrame<'_> {
 impl DeltaSnapshot {
     // Active subscribers only need changes. Share a full frame if a reader joins.
     fn initial(&self, incidents: &RawValue) -> Utf8Bytes {
-        self.snapshot_json.get_or_init(|| StreamFrame::Snapshot {
-            admin: self.admin,
-            nodes: RawNodes(&self.nodes),
-            incidents,
-        }.encode()).clone()
+        let cached = self.snapshot_json.get_or_init(|| {
+            StreamFrame::Snapshot {
+                is_admin: self.is_admin,
+                nodes: RawNodes(&self.entries),
+                incidents,
+            }
+            .encode()
+        });
+        cached.clone()
     }
 
     fn fresh(&self, now: i64) -> bool {
@@ -388,9 +403,9 @@ impl<'a> SnapshotKey<'a> {
     }
 
     fn read<T>(&self, app: &App, project: impl FnOnce(&super::Frame) -> T) -> Option<T> {
-        match self {
-            Self::Global(full) => Some(project(&read_snapshot(app)[usize::from(*full)])),
-            Self::Scoped { key, .. } => {
+        match *self {
+            Self::Global(full) => Some(project(&read_snapshot(app)[usize::from(full)])),
+            Self::Scoped { ref key, .. } => {
                 let slots = app.views.scoped.read().unwrap_or_else(|e| e.into_inner());
                 slots.get(key).map(project)
             }
@@ -398,9 +413,9 @@ impl<'a> SnapshotKey<'a> {
     }
 
     fn build_lock<'b>(&self, app: &'b App, global: &'b [Mutex<()>; 2]) -> &'b Mutex<()> {
-        match self {
-            Self::Global(full) => &global[usize::from(*full)],
-            Self::Scoped { key, .. } => {
+        match *self {
+            Self::Global(full) => &global[usize::from(full)],
+            Self::Scoped { ref key, .. } => {
                 let shards = &app.views.scoped_builders;
                 let mut hash = Fnv64::default();
                 let _ = hash.write_all(key.as_bytes());
@@ -412,15 +427,19 @@ impl<'a> SnapshotKey<'a> {
     // A scope's HTTP and stream builds share a shard, not a global map lock.
     // Check the generation under the write guard, before allocating a new slot.
     fn publish(&self, app: &App, generation: u64, at: i64, put: impl FnOnce(&mut super::Frame)) -> bool {
-        match self {
+        match *self {
             Self::Global(full) => {
                 let mut frames = write_snapshot(app);
-                if app.views.generation() != generation { return false }
-                put(&mut frames[usize::from(*full)]);
+                if app.views.generation() != generation {
+                    return false;
+                }
+                put(&mut frames[usize::from(full)]);
             }
-            Self::Scoped { key, .. } => {
+            Self::Scoped { ref key, .. } => {
                 let mut frames = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
-                if app.views.generation() != generation { return false }
+                if app.views.generation() != generation {
+                    return false;
+                }
                 put(super::Frame::scoped_slot(&mut frames, key.clone(), |frame| {
                     frame.fresh(at) || frame.delta.as_ref().is_some_and(|d| d.fresh(at))
                 }));
@@ -430,27 +449,29 @@ impl<'a> SnapshotKey<'a> {
     }
 
     fn resolve<T: Default>(
-        &self, app: &App, builders: &[Mutex<()>; 2],
+        &self,
+        hub: &App,
+        builders: &[Mutex<()>; 2],
         lookup: impl Fn(&super::Frame, i64) -> Option<T>,
         mut build: impl FnMut(i64) -> Option<T>,
         store: impl Fn(&mut super::Frame, &T),
     ) -> T {
-        let cached = |at| self.read(app, |frame| lookup(frame, at)).flatten();
+        let cached = |at| self.read(hub, |frame| lookup(frame, at)).flatten();
         if let Some(hit) = cached(Utc::now().timestamp_millis()) {
             return hit;
         }
-        let _writer = db::lock(self.build_lock(app, builders));
+        let _writer = db::lock(self.build_lock(hub, builders));
         let mut attempt = || {
-            let generation = app.views.generation();
+            let generation = hub.views.generation();
             let at = Utc::now().timestamp_millis();
             if let Some(hit) = cached(at) {
                 return (true, hit);
             }
             // A failed build must neither evict a scope nor replace its last good frame.
             let Some(value) = build(at) else {
-                return (app.views.generation() == generation, T::default());
+                return (hub.views.generation() == generation, T::default());
             };
-            let saved = self.publish(app, generation, at, |slot| store(slot, &value));
+            let saved = self.publish(hub, generation, at, |slot| store(slot, &value));
             (saved, value)
         };
         // Retry once on invalidation, never publish a stale rebuild.
@@ -473,14 +494,13 @@ impl<'a> SnapshotKey<'a> {
                     Ok(json) => Some(prior.render(at, gzip, || json)),
                     Err(err) => {
                         tracing::warn!("building fleet snapshot failed: {err:#}");
-                        let body = if !prior.json.is_empty() {
-                            prior.json.clone()
-                        } else {
-                            format!("{{\"admin\":{},\"nodes\":[]}}", self.admin()).into()
+                        let body = match prior.json.is_empty() {
+                            false => prior.json.clone(),
+                            true => format!("{{\"admin\":{},\"nodes\":[]}}", self.admin()).into(),
                         };
                         let compressed = gzip.then(|| super::gzip_bytes(body.as_bytes())).flatten();
                         fallback = Some(super::Frame { at: 0, json: body, gzip: compressed, delta: None });
-                        None
+                        Option::None
                     }
                 }
             },
@@ -491,7 +511,10 @@ impl<'a> SnapshotKey<'a> {
                 slot.gzip = result.gzip.clone();
             },
         );
-        if !frame.json.is_empty() { frame } else { fallback.unwrap_or(frame) }
+        match frame.json.is_empty() {
+            false => frame,
+            true => fallback.unwrap_or(frame),
+        }
     }
 
     fn rebuild(&self, app: &App, now: i64) -> anyhow::Result<Arc<DeltaSnapshot>> {
@@ -500,27 +523,27 @@ impl<'a> SnapshotKey<'a> {
         let raw = serde_json::value::to_raw_value(&incidents)?;
         // Project each node once. The index only borrows data while it is
         // hot, instead of walking the completed frame a second time.
-        let (nodes, index) = self.visit(app, |rows| -> serde_json::Result<_> {
+        let (entries, index) = self.visit(app, |rows| -> serde_json::Result<_> {
             let views = rows.iter();
             let capacity = views.size_hint().0;
-            let mut nodes = Vec::with_capacity(capacity);
+            let mut entries = Vec::with_capacity(capacity);
             let mut index = HashMap::with_capacity(capacity);
             for view in views {
                 let entry = DeltaNodeEntry::from_view(&view)?;
                 index.insert(entry.presence.id, entry.hashes);
-                nodes.push(entry);
+                entries.push(entry);
             }
-            Ok((nodes, index))
+            Ok((entries, index))
         })??;
         Ok(Arc::new(DeltaSnapshot {
             hashes: Arc::new(index),
             at_ms: now,
             ts,
-            admin: self.admin(),
+            is_admin: self.admin(),
             inc_hash: fingerprint(&raw),
             incidents_raw: Some(raw),
             snapshot_json: OnceLock::new(),
-            nodes,
+            entries,
         }))
     }
 
@@ -549,17 +572,18 @@ fn diff_delta_snapshot(snap: &DeltaSnapshot, state: &mut DeltaState) -> Utf8Byte
         removed.sort_unstable();
     }
     let upserts = Changes {
-        nodes: if same { &[] } else { &snap.nodes },
+        nodes: if same { &[] } else { &snap.entries },
         prior: &previous,
     };
 
     StreamFrame::Delta {
-        admin: snap.admin,
+        is_admin: snap.is_admin,
         ts: snap.ts,
         upserts,
         removed,
-        incidents: changed.then_some(incidents),
-    }.encode()
+        incident_raw: changed.then_some(incidents),
+    }
+    .encode()
 }
 
 pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) -> Utf8Bytes {
@@ -567,7 +591,7 @@ pub(crate) fn next_delta_frame(app: &App, full: bool, state: &mut DeltaState) ->
     diff_delta_snapshot(&snap, state)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct StreamCursor {
     state: DeltaState,
     audience: Option<(u8, String)>,
@@ -577,7 +601,7 @@ impl StreamCursor {
     fn next(&mut self, app: &App, audience: &Audience, gzip: bool) -> Option<Message> {
         let key = match audience {
             Audience::Public => (0, String::new()),
-            Audience::Admin => (1, String::new()),
+            Audience::Operator => (1, String::new()),
             Audience::Scoped(meta) => (2, format!("{}:{}", meta.role, meta.allowed_groups)),
         };
         if self.audience.as_ref() != Some(&key) {
@@ -589,7 +613,7 @@ impl StreamCursor {
                 let slot = SnapshotKey::scoped(meta);
                 diff_delta_snapshot(&slot.get(app), &mut self.state)
             }
-            _ => next_delta_frame(app, matches!(audience, Audience::Admin), &mut self.state),
+            _ => next_delta_frame(app, matches!(audience, Audience::Operator), &mut self.state),
         };
         (!text.is_empty()).then(|| match gzip {
             true => Message::Binary(gzip_bytes(text.as_bytes()).unwrap_or_default()),
@@ -605,7 +629,7 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
                 name: group.into(),
                 group: group.into(),
                 public: group == "north",
-                ..Default::default()
+                ..db::Node::default()
             };
             app.db.create_node(&node, group)?;
         }
@@ -640,7 +664,7 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
                 other => panic!("unexpected frame: {other:?}"),
             })
         };
-        let admin = read(Audience::Admin, false)?;
+        let admin = read(Audience::Operator, false)?;
         assert_eq!(admin["nodes"].as_array().unwrap().len(), 2);
         assert_eq!(admin["admin"], true);
 
@@ -678,7 +702,7 @@ async fn run_stream(app: Shared, mut socket: WebSocket, subscription: Subscripti
             None => Some(audience.snapshot(&app, gzip)),
         };
         if exchange(&mut ticks, &mut socket, message).await.is_none() {
-            break;
+            return;
         }
     }
 }

@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::Result as AnyResult;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 #[cfg(test)]
-use chrono::TimeZone;
+use chrono::TimeZone as _;
 
 use super::{
     channels::{has_any_channel, AlertPolicy, FLAP_GRACE_SECS},
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{agent_ws::{ContainerInfo, Report, SmartInfo}, db::Node, failure_log::Recurring, calendar_zone::Zone, App, Shared};
 
-const TRAFFIC_ALERTED: &str = "traffic_alerted";
+const TRAFFIC_ALERT_KEY: &str = "traffic_alerted";
 pub(crate) const DIGEST_SENT: &str = "notify_digest_sent";
 
 const MAX_LISTED_ITEMS: usize = 20;
@@ -63,7 +63,7 @@ impl Latch {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct SweepClock { ticks: i64 }
 
 impl SweepClock {
@@ -87,8 +87,8 @@ impl NodeWatch {
     fn observe(&mut self, sample: &Sample<'_>, steady: i64, cycle: &Cycle<'_>) -> Reachability {
         let grace = cycle.policy.notify_grace * 60;
         self.present = true;
-        let node = sample.node;
-        if sample.online {
+        let node = sample.host;
+        if sample.connected {
             if self.absent.take().is_some_and(|start| steady - start >= grace) {
                 self.returned = Some(steady);
             }
@@ -100,7 +100,7 @@ impl NodeWatch {
             let start = *self.absent.get_or_insert(steady);
             let flapping = self.returned.is_some_and(|back| start - back < FLAP_WINDOW_SECS);
             let delay = if flapping { FLAP_GRACE_SECS } else { grace };
-            if cycle.armed && node.notify && node.down_since == 0 && steady - start >= delay {
+            if cycle.is_armed && node.notify && node.down_since == 0 && steady - start >= delay {
                 return Reachability::Down(node.last_seen);
             }
         }
@@ -110,7 +110,7 @@ impl NodeWatch {
 
 // A complete inventory marks continuing failures in place. Only a
 // reported, complete list retires missing items; absent reports pause it.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Failures(HashMap<String, bool>);
 
 impl Failures {
@@ -136,7 +136,7 @@ impl Failures {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Health {
     gauges: [Latch; GAUGES.len()],
     last_gauge_stamp: Option<(u64, u64)>,
@@ -158,15 +158,15 @@ impl Health {
                 let previous = std::mem::replace(last, count);
                 (count > previous).then(|| (count - previous, count))
             }
-            _ => {
+            _other => {
                 self.oom = Some((boot.to_owned(), count));
-                None
+                Option::None
             }
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct NodeWatch {
     present: bool,
     absent: Option<i64>,
@@ -183,7 +183,7 @@ struct WatchState {
 
 impl Default for WatchState {
     fn default() -> Self {
-        Self {
+        WatchState {
             nodes: HashMap::new(),
             cert_days_sent: HashMap::new(),
             cooldowns: HashMap::new(),
@@ -198,16 +198,16 @@ impl Default for WatchState {
 enum Scope { Outside, Paused, Visible }
 
 struct Sample<'a> {
-    node: &'a Node,
+    host: &'a Node,
     scope: Scope,
-    online: bool,
+    connected: bool,
     report: Option<Arc<Report>>,
     report_stamp: Option<(u64, u64)>,
 }
 
 impl Sample<'_> {
     fn visible(&self) -> bool { self.scope == Scope::Visible }
-    fn eligible(&self) -> bool { self.node.notify && self.visible() && self.online }
+    fn eligible(&self) -> bool { self.host.notify && self.visible() && self.connected }
 }
 
 fn group_filter(app: &App) -> impl Fn(&str) -> bool {
@@ -248,22 +248,22 @@ fn pack_note<'a>(
     }
     let mut seen = HashSet::from([group]);
     note.message.insert_str(0, &format!("{name} · "));
-    let mut count = 1;
+    let mut total = 1usize;
     for (name, group, detail) in rows {
-        count += 1;
+        total += 1;
         note.node.push_str(", ");
         note.node.push_str(name);
         if !group.is_empty() && seen.insert(group) {
             note.groups.push(group.to_owned());
         }
-        if count <= MAX_LISTED_ITEMS {
+        if total <= MAX_LISTED_ITEMS {
             write!(note.message, "\n{name} · {detail}").ok()?;
         }
     }
-    if count > MAX_LISTED_ITEMS {
-        write!(note.message, "\n……另外 {} 台", count - MAX_LISTED_ITEMS).ok()?;
+    if total > MAX_LISTED_ITEMS {
+        write!(note.message, "\n……另外 {} 台", total - MAX_LISTED_ITEMS).ok()?;
     }
-    note.title = format!("{icon} {count} 台节点{suffix}");
+    note.title = format!("{icon} {total} 台节点{suffix}");
     Some(note)
 }
 
@@ -279,7 +279,7 @@ fn pack_simple(
 pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
     if app.db.read_settings(AlertPolicy::notify_expiry) > 0 {
         if let Some(note) = pack_simple("renew", "🔁", "已自动续期", rolled) {
-            send(app, note);
+            super::dispatch::send(app, note);
         }
     }
 }
@@ -296,9 +296,9 @@ enum Digest {
 }
 
 impl Digest {
-    fn collect_with(self, hub: &App, utc: DateTime<Utc>, enqueue: Option<fn(&App, Note) -> bool>) -> Result<Option<Note>> {
+    fn collect_with(self, hub: &App, utc: DateTime<Utc>, enqueue: Option<fn(&App, Note) -> bool>) -> AnyResult<Option<Note>> {
         let (key, hour, weekly) = match self {
-            Self::Expiry(0) => return Ok(None),
+            Self::Expiry(0) => return anyhow::Ok(Option::None),
             Self::Expiry(_) => ("notify_expiry_sent", 9, false),
             Self::Fleet { hour, weekly } => (DIGEST_SENT, hour, weekly),
         };
@@ -307,7 +307,7 @@ impl Digest {
         let due = local.hour() >= hour && (!weekly || local.weekday() == chrono::Weekday::Mon);
         let day = local.date_naive().to_string();
         if !due || hub.db.get(key).as_ref() == Some(&day) || !has_any_channel(hub) {
-            return Ok(None);
+            return anyhow::Ok(Option::None);
         }
         let summary = match self {
             Self::Expiry(days) => upcoming_note(hub, utc, &zone, days)?,
@@ -318,7 +318,7 @@ impl Digest {
                 if deliver(hub, note) {
                     hub.db.set(key, &day)?;
                 }
-                Ok(None)
+                anyhow::Ok(Option::None)
             }
             (other, _) => {
                 // Empty reminder lists count as completed runs, failed reads do not.
@@ -329,35 +329,35 @@ impl Digest {
     }
 
     #[cfg(test)]
-    fn collect(self, hub: &App, utc: DateTime<Utc>) -> Result<Option<Note>> {
+    fn collect(self, hub: &App, utc: DateTime<Utc>) -> AnyResult<Option<Note>> {
         self.collect_with(hub, utc, None)
     }
 }
 
-pub(crate) fn dispatch_expiry_digest(hub: &App, timestamp: DateTime<Utc>) -> Result<()> {
+pub(crate) fn dispatch_expiry_digest(hub: &App, timestamp: DateTime<Utc>) -> AnyResult<()> {
     let days = hub.db.read_settings(AlertPolicy::notify_expiry);
     Digest::Expiry(days).collect_with(hub, timestamp, Some(super::send)).map(|_| ())
 }
 
-pub(crate) fn dispatch_fleet_digest(hub: &App, timestamp: DateTime<Utc>) -> Result<()> {
+pub(crate) fn dispatch_fleet_digest(hub: &App, timestamp: DateTime<Utc>) -> AnyResult<()> {
     let schedule = hub.db.read_settings(|settings| {
         let weekly = match settings.get("digest_schedule")?.as_str() {
             "weekly" => true,
             "daily" => false,
-            _ => return None,
+            _other => return Option::None,
         };
         Some(Digest::Fleet { weekly, hour: AlertPolicy::digest_hour(settings) as u32 })
     });
-    schedule.map_or(Ok(()), |digest| digest.collect_with(hub, timestamp, Some(super::send)).map(|_| ()))
+    schedule.map_or(anyhow::Ok(()), |digest| digest.collect_with(hub, timestamp, Some(super::send)).map(|_| ()))
 }
 
 #[cfg(test)]
-pub fn expiry_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> Result<Option<Note>> {
+pub fn expiry_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> AnyResult<Option<Note>> {
     let days = hub.db.read_settings(AlertPolicy::notify_expiry);
     Digest::Expiry(days).collect(hub, timestamp.with_timezone(&Utc))
 }
 
-fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Result<Option<Note>> {
+fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> AnyResult<Option<Note>> {
     let allowed = group_filter(app);
     let nodes = app.db.watch_nodes()?;
     let mut upcoming = Vec::new();
@@ -377,7 +377,7 @@ fn upcoming_note(app: &App, utc: DateTime<Utc>, zone: &Zone, window: i64) -> Res
     Ok(pack_note("expiry", "⏳", "即将到期", rows))
 }
 
-pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> {
+pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> AnyResult<Note> {
     let nodes = app.db.watch_nodes()?;
     let hub_tz = app.db.hub_zone();
     let sla = app.db.sla_summary(utc, &hub_tz).unwrap_or_default();
@@ -392,14 +392,14 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
     let offline = total - online;
     let mut costs = BTreeMap::<String, f64>::new();
     let mut soon = 0usize;
-    for node in &nodes {
-        soon += usize::from(due_within(node, &hub_tz, utc, 14).is_some());
-        if node.price > 0.0 && node.price.is_finite() {
-            let code = match node.currency.trim() {
+    for host in &nodes {
+        soon += usize::from(due_within(host, &hub_tz, utc, 14).is_some());
+        if host.price > 0.0 && host.price.is_finite() {
+            let code = match host.currency.trim() {
                 "" => "USD".to_owned(),
                 currency => currency.to_ascii_uppercase(),
             };
-            *costs.entry(code).or_default() += crate::runtime::monthly_equivalent(node.price, &node.billing_cycle);
+            *costs.entry(code).or_default() += crate::runtime::monthly_equivalent(host.price, &host.billing_cycle);
         }
     }
     let sla_row = totals.mean().map_or_else(
@@ -430,37 +430,31 @@ pub(super) fn build_fleet_digest(app: &App, utc: DateTime<Utc>) -> Result<Note> 
 }
 
 #[cfg(test)]
-pub fn fleet_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> Result<Option<Note>> {
+pub fn fleet_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> AnyResult<Option<Note>> {
     let schedule = hub.db.read_settings(|settings| {
         let weekly = match settings.get("digest_schedule")?.as_str() {
             "weekly" => true,
             "daily" => false,
-            _ => return None,
+            _other => return Option::None,
         };
         Some(Digest::Fleet { weekly, hour: AlertPolicy::digest_hour(settings) as u32 })
     });
-    schedule.map_or(Ok(None), |digest| digest.collect(hub, timestamp.with_timezone(&Utc)))
+    schedule.map_or(anyhow::Ok(Option::None), |digest| digest.collect(hub, timestamp.with_timezone(&Utc)))
 }
 
 fn check_push_watchdogs(app: &App, now: i64) {
     let expired = app.db.expire_checks(now).unwrap_or_default();
-    if expired.is_empty() || !app.db.read_settings(AlertPolicy::notify_push) {
-        return;
-    }
-    for alert in expired.iter().filter(|item| item.notify) {
-        let baseline = if alert.last_push_at > 0 { alert.last_push_at } else { alert.created_at };
-        let name = &alert.name;
-        emit(
-            app,
-            "push",
-            name,
-            &alert.group_name,
-            format!("🔴 被动心跳超时：{name}"),
-            format!(
-                "监控项「{name}」已超过 {} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
-                now.saturating_sub(baseline), alert.interval_secs, alert.grace_secs
-            ),
-        );
+    if !expired.is_empty() && app.db.read_settings(AlertPolicy::notify_push) {
+        for alert in expired.iter().filter(|item| item.notify) {
+            let baseline = if alert.last_push_at > 0 { alert.last_push_at } else { alert.created_at };
+            let name = &alert.name;
+            let elapsed = now.saturating_sub(baseline);
+            let body = format!(
+                "监控项「{name}」已超过 {elapsed} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
+                alert.interval_secs, alert.grace_secs
+            );
+            emit(app, "push", name, &alert.group_name, format!("🔴 被动心跳超时：{name}"), body);
+        }
     }
 }
 
@@ -470,7 +464,7 @@ pub(crate) async fn watch(app: Shared) {
     // A slow database must not cause catch-up polls or advance debounce
     // timers by more than one observation. The first poll is immediate.
     let mut clock = SweepClock::default();
-    loop {
+    'watch: loop {
         let steady = clock.tick().await;
         let batch = tokio::task::block_in_place(|| {
             let timestamp = crate::unix_now();
@@ -488,6 +482,7 @@ pub(crate) async fn watch(app: Shared) {
                 errors.failed(crate::db::error_code(&err), &err);
             }
         }
+        if false { break 'watch; }
     }
 }
 
@@ -528,29 +523,31 @@ fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
     }
 }
 
-fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
+fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult<Vec<Note>> {
     let nodes = app.db.watch_nodes()?;
     let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
-    let cycle = Cycle { app, now, steady, policy, armed: has_any_channel(app) };
+    let cycle = Cycle { app, clock: now, steady, policy, is_armed: has_any_channel(app) };
     let samples: Vec<_> = {
         let agents = app.agents();
-        nodes.iter().map(|node| {
-            let agent = agents.get(&node.id);
-            let scope = match allowed(&node.group) {
+        let mut collected = Vec::with_capacity(nodes.len());
+        for host in &nodes {
+            let agent = agents.get(&host.id);
+            let scope = match allowed(&host.group) {
                 false => Scope::Outside,
-                true if node.mute_until > now => Scope::Paused,
+                true if host.mute_until > now => Scope::Paused,
                 true => Scope::Visible,
             };
-            let eligible = agent.filter(|_| cycle.armed && scope == Scope::Visible && node.notify);
+            let eligible = agent.filter(|_| cycle.is_armed && scope == Scope::Visible && host.notify);
             let report = eligible.and_then(|live| live.metrics.clone());
             let report_stamp = report.as_ref().and_then(|_| eligible.map(|live| (live.session, live.report_seq)));
-            Sample { node, scope, online: agent.is_some(), report, report_stamp }
-        }).collect()
+            collected.push(Sample { host, scope, connected: agent.is_some(), report, report_stamp });
+        }
+        collected
     };
 
     let mut changes = Changes::default();
     for sample in &samples {
-        let node = sample.node;
+        let node = sample.host;
         let watch = st.nodes.entry(node.id).or_default();
         let (since, down) = match watch.observe(sample, steady, &cycle) {
             Reachability::Unchanged => continue,
@@ -571,38 +568,38 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
     st.cooldowns.retain(|(id, _), ts| {
         st.nodes.contains_key(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
     });
-    let mut notes = Vec::new();
-    changes.append_to(&mut notes, ("offline", "🔴", "离线"), ("online", "恢复在线"));
-    notes.extend(cycle.traffic(st, &samples)?);
-    cycle.health(st, &samples, &mut notes);
-    Ok(notes)
+    let mut emitted = Vec::new();
+    changes.append_to(&mut emitted, ("offline", "🔴", "离线"), ("online", "恢复在线"));
+    emitted.extend(cycle.traffic(st, &samples)?);
+    cycle.health(st, &samples, &mut emitted);
+    Ok(emitted)
 }
 
 struct Cycle<'a> {
     app: &'a App,
-    armed: bool,
-    now: i64,
+    is_armed: bool,
+    clock: i64,
     steady: i64,
     policy: AlertPolicy,
 }
 
 impl Cycle<'_> {
-    fn traffic(&self, st: &mut WatchState, samples: &[Sample<'_>]) -> Result<Option<Note>> {
+    fn traffic(&self, st: &mut WatchState, samples: &[Sample<'_>]) -> AnyResult<Option<Note>> {
         let app = self.app;
         let pct_limit = self.policy.notify_traffic;
-        let raw_state = app.db.get(TRAFFIC_ALERTED);
+        let raw_state = app.db.get(TRAFFIC_ALERT_KEY);
         let parsed: Option<BTreeMap<i64, (String, i64)>> =
             raw_state.as_deref().and_then(|s| serde_json::from_str(s).ok());
         let initialized = parsed.is_some();
         let mut tracker = parsed.unwrap_or_default();
         tracker.retain(|id, _| st.nodes.contains_key(id));
 
-        let eligible = if self.armed && pct_limit > 0 { samples } else { &[] };
-        let mut candidates = eligible.iter().filter(|s| s.visible() && s.node.traffic_limit > 0).peekable();
+        let eligible = if self.is_armed && pct_limit > 0 { samples } else { &[] };
+        let mut candidates = eligible.iter().filter(|s| s.visible() && s.host.traffic_limit > 0).peekable();
         // No quota to check: still prune and persist the tracker, but skip the fleet query.
         let traffic = candidates.peek().map(|_| app.db.all_traffic());
         let alerts = candidates.filter_map(|sample| {
-            let node = sample.node;
+            let node = sample.host;
             let t = traffic.as_ref()?.get(&node.id)?;
             let (used, mode_lbl) = t.monthly_meter(&node.traffic_mode);
             let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
@@ -623,21 +620,21 @@ impl Cycle<'_> {
 
         let serialized = serde_json::to_string(&tracker)?;
         let changed = raw_state.as_ref() != Some(&serialized);
-        let published = changed.then(|| app.db.set(TRAFFIC_ALERTED, &serialized)).transpose();
+        let published = changed.then(|| app.db.set(TRAFFIC_ALERT_KEY, &serialized)).transpose();
         Ok(match published {
-            Ok(_) => {
+            Ok(_saved) => {
                 st.traffic_err.succeeded();
                 note
             }
             Err(err) => {
                 st.traffic_err.failed(("save", crate::db::error_code(&err)), err.context("saving them"));
-                None
+                Option::None
             }
         })
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Changes<'a> {
     alerts: Rows<'a>,
     recoveries: Rows<'a>,
@@ -651,12 +648,12 @@ impl<'a> Changes<'a> {
 
     fn append_to(
         self,
-        notes: &mut Vec<Note>,
+        out_notes: &mut Vec<Note>,
         (event, icon, title): (&'static str, &str, &str),
         (recovery, restored): (&'static str, &str),
     ) {
-        notes.extend(pack_note(event, icon, title, self.alerts));
-        notes.extend(pack_note(recovery, "🟢", restored, self.recoveries));
+        out_notes.extend(pack_note(event, icon, title, self.alerts));
+        out_notes.extend(pack_note(recovery, "🟢", restored, self.recoveries));
     }
 }
 
@@ -680,7 +677,7 @@ impl<'a> Threshold<'a> {
         }
     }
 
-    fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>, steady: Option<i64>) {
+    fn sample(&mut self, health: &mut Health, host: &'a Node, pct: f64, source: Option<&str>, steady: Option<i64>) {
         let latch = &mut health.gauges[self.gauge as usize];
         if let Some(high) = latch.feed(pct, self.limit, self.required, steady) {
             let mut detail = match (self.gauge, source, high) {
@@ -692,7 +689,7 @@ impl<'a> Threshold<'a> {
                 use std::fmt::Write;
                 let _ = write!(detail, "（阈值 {}%）", self.limit);
             }
-            self.changes.record(node, high, detail);
+            self.changes.record(host, high, detail);
         }
     }
 }
@@ -718,7 +715,7 @@ fn disk_usage(rep: &Report, fallback: i64, limit: i64) -> Option<(f64, Option<&s
 }
 
 struct ItemSweep<'a, 'state> {
-    node: &'a Node,
+    host: &'a Node,
     sampled_at: i64,
     cooldowns: &'state mut HashMap<(i64, String), i64>,
 }
@@ -729,7 +726,7 @@ impl<'a> ItemSweep<'a, '_> {
         key: &str, fault: bool, describe: impl FnOnce(bool) -> String,
     ) {
         if let Some(failed) = self.transition(seen, "h", key, fault) {
-            changes.record(self.node, failed, describe(failed));
+            changes.record(self.host, failed, describe(failed));
         }
     }
 
@@ -740,10 +737,10 @@ impl<'a> ItemSweep<'a, '_> {
             return active.0.remove(key).map(|_| false);
         }
         active.mark(key).then_some(())?;
-        let item = (self.node.id, format!("{kind}:{key}"));
+        let item = (self.host.id, format!("{kind}:{key}"));
         // run_sweep prunes expired and future timestamps before checking items.
         match self.cooldowns.entry(item) {
-            std::collections::hash_map::Entry::Occupied(_) => None,
+            std::collections::hash_map::Entry::Occupied(_) => Option::None,
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(self.sampled_at);
                 Some(true)
@@ -757,11 +754,11 @@ impl NodeWatch {
     // forgets it, and a muted/offline sample breaks only consecutive runs.
     fn active_health(&mut self, cycle: &Cycle<'_>, sample: &Sample<'_>, gauges: &[Threshold<'_>]) -> Option<&mut Health> {
         let policy = &cycle.policy;
-        if cycle.armed && (!sample.node.notify || sample.scope == Scope::Outside) {
-            self.health = None;
-            return None;
+        if cycle.is_armed && (!sample.host.notify || sample.scope == Scope::Outside) {
+            self.health = Option::None;
+            return Option::None;
         }
-        let active = cycle.armed && sample.eligible();
+        let active = cycle.is_armed && sample.eligible();
         let state = match active {
             true => self.health.get_or_insert_with(Box::default),
             false => self.health.as_mut()?,
@@ -770,9 +767,9 @@ impl NodeWatch {
             let latch = &mut state.gauges[gauge.gauge as usize];
             if gauge.limit <= 0 {
                 *latch = Latch::default();
-            } else if cycle.armed && !active {
+            } else if cycle.is_armed && !active {
                 latch.streak = 0;
-                latch.since = None;
+                latch.since = Option::None;
             }
         }
         for (enabled, tracked) in [
@@ -786,7 +783,7 @@ impl NodeWatch {
             }
         }
         if !policy.notify_oom {
-            state.oom = None;
+            state.oom = Option::None;
         }
         active.then_some(state.as_mut())
     }
@@ -795,14 +792,14 @@ impl NodeWatch {
 impl Cycle<'_> {
     // A ping can precede the first metrics report.
     fn losses(&self, samples: &[Sample<'_>]) -> Option<HashMap<i64, (String, f64)>> {
-        (self.armed && self.policy.notify_loss > 0).then_some(())?;
-        let ids: Vec<_> = samples.iter().filter(|s| s.eligible()).map(|s| s.node.id).collect();
+        (self.is_armed && self.policy.notify_loss > 0).then_some(())?;
+        let ids: Vec<_> = samples.iter().filter(|s| s.eligible()).map(|s| s.host.id).collect();
         ids.first()?;
-        self.app.db.recent_ping_loss(&ids, self.now).ok()
+        self.app.db.recent_ping_loss(&ids, self.clock).ok()
     }
 
-    fn health(&self, st: &mut WatchState, samples: &[Sample<'_>], notes: &mut Vec<Note>) {
-        let Self { app, armed, now, steady, ref policy } = *self;
+    fn health(&self, st: &mut WatchState, samples: &[Sample<'_>], out_notes: &mut Vec<Note>) {
+        let Self { app, is_armed, clock: now, steady, ref policy } = *self;
         let cert_lim = policy.notify_cert;
         let metric_req = required_sweeps(policy.notify_metric_mins);
         let mut thresholds = GAUGES.map(|gauge| {
@@ -827,7 +824,7 @@ impl Cycle<'_> {
         let mut homelab = Changes::default();
 
         for sample in samples {
-            let node = sample.node;
+            let node = sample.host;
             let watch = st.nodes.entry(node.id).or_default();
             let Some(health) = watch.active_health(self, sample, &thresholds) else { continue };
             if let Some((probe, pct)) = losses.as_ref().and_then(|map| map.get(&node.id)) {
@@ -844,7 +841,7 @@ impl Cycle<'_> {
                 }
             }
 
-            let mut items = ItemSweep { node, sampled_at: now, cooldowns: &mut st.cooldowns };
+            let mut items = ItemSweep { host: node, sampled_at: now, cooldowns: &mut st.cooldowns };
             if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
                 health.containers.inventory(list, |seen, c| {
                     if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, "c", &c.name, true).is_some() {
@@ -867,19 +864,21 @@ impl Cycle<'_> {
             if let Some(list) = rep.services().filter(|_| policy.notify_service) {
                 health.services.inventory(list, |down, svc| {
                     let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
-                    if key.is_empty() { return }
-                    let Some(failed) = items.transition(down, "s", key, !svc.ok) else { return };
-                    let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
-                        (true, _) => std::borrow::Cow::Borrowed(key.as_str()),
-                        (_, true) => std::borrow::Cow::Borrowed(svc.name.as_str()),
-                        _ => std::borrow::Cow::Owned(format!("{} ({})", svc.name, svc.kind)),
-                    };
-                    let msg = match (failed, svc.detail.is_empty()) {
-                        (false, _) => format!("服务 {label} 已恢复正常"),
-                        (_, true) => format!("服务 {label} 异常停止"),
-                        _ => format!("服务 {label} 异常（{}）", svc.detail),
-                    };
-                    services.record(node, failed, msg);
+                    if !key.is_empty() {
+                        if let Some(failed) = items.transition(down, "s", key, !svc.ok) {
+                            let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
+                                (true, _) => std::borrow::Cow::Borrowed(key.as_str()),
+                                (_, true) => std::borrow::Cow::Borrowed(svc.name.as_str()),
+                                _ => std::borrow::Cow::Owned(format!("{} ({})", svc.name, svc.kind)),
+                            };
+                            let msg = match (failed, svc.detail.is_empty()) {
+                                (false, _) => format!("服务 {label} 已恢复正常"),
+                                (_, true) => format!("服务 {label} 异常停止"),
+                                _ => format!("服务 {label} 异常（{}）", svc.detail),
+                            };
+                            services.record(node, failed, msg);
+                        }
+                    }
                 });
             }
 
@@ -912,17 +911,17 @@ impl Cycle<'_> {
         }
 
         let [cpu, mem, disk, loss] = thresholds;
-        cpu.changes.append_to(notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
-        mem.changes.append_to(notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
-        disk.changes.append_to(notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
-        loss.changes.append_to(notes, ("loss", "📉", "探测丢包告警"), ("loss_ok", "探测丢包已恢复"));
-        notes.extend(pack_note("container", "🐳", "容器异常退出", containers));
-        notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", smart));
-        services.append_to(notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
-        notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
-        homelab.append_to(notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
-        if armed && cert_lim > 0 {
-            notes.extend(certificate_alert(app, st, now, cert_lim));
+        cpu.changes.append_to(out_notes, ("cpu", "🔥", "CPU 持续过高"), ("cpu_ok", "CPU 已恢复"));
+        mem.changes.append_to(out_notes, ("mem", "⚠️", "内存占用过高"), ("mem_ok", "内存已恢复"));
+        disk.changes.append_to(out_notes, ("disk", "💾", "磁盘空间告警"), ("disk_ok", "磁盘空间已恢复"));
+        loss.changes.append_to(out_notes, ("loss", "📉", "探测丢包告警"), ("loss_ok", "探测丢包已恢复"));
+        out_notes.extend(pack_note("container", "🐳", "容器异常退出", containers));
+        out_notes.extend(pack_note("smart", "🚨", "硬盘 S.M.A.R.T. 预警", smart));
+        services.append_to(out_notes, ("service", "🚨", "守护服务异常"), ("service", "守护服务已恢复"));
+        out_notes.extend(pack_note("oom", "💥", "内核 OOM 击杀告警", oom));
+        homelab.append_to(out_notes, ("homelab", "🏠", "Homelab 宿主机告警"), ("homelab_ok", "Homelab 宿主机已恢复"));
+        if is_armed && cert_lim > 0 {
+            out_notes.extend(certificate_alert(app, st, now, cert_lim));
         }
     }
 }
@@ -935,8 +934,8 @@ struct CertNotice {
 
 fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) -> Option<Note> {
     let tasks = app.db.certificate_checks().ok()?;
-    let day = DateTime::from_timestamp(now, 0)
-        .map_or_else(|| Utc::now().date_naive(), |dt| app.db.hub_zone().date(dt));
+    let zone = app.db.hub_zone();
+    let day = DateTime::from_timestamp(now, 0).map_or_else(|| Utc::now().date_naive(), |dt| zone.date(dt));
     let sent = &mut st.cert_days_sent;
     let due = tasks.iter().filter_map(|task| {
         // Missing telemetry pauses the task without resetting the daily notice.
@@ -947,7 +946,7 @@ fn certificate_alert(app: &App, st: &mut WatchState, now: i64, cert_lim: i64) ->
         let days = task.last_cert_days?;
         if days > cert_lim {
             sent.remove(&task.id);
-            return None;
+            return Option::None;
         }
         prior.is_none_or(|(date, expired)| date != day || (!expired && days <= 0)).then_some(())?;
         sent.insert(task.id, CertNotice { day, expired: days <= 0, present: true });
@@ -1003,7 +1002,7 @@ scenarios! {
             (app, id)
         }
 
-        fn samples(app: &App, id: i64, start: i64) -> impl FnMut(i64, serde_json::Value) -> Result<Vec<Note>> + '_ {
+        fn samples(app: &App, id: i64, start: i64) -> impl FnMut(i64, serde_json::Value) -> AnyResult<Vec<Note>> + '_ {
             let mut state = WatchState::default();
             move |elapsed, fields| {
                 let reading = serde_json::from_value(fields)?;
@@ -1157,11 +1156,8 @@ scenarios! {
             app.agents_mut().remove(&a);
             assert!(advance(1_200)?.is_empty());
             assert!(advance(1_800)?.is_empty());
-            assert_eq!(
-                advance(1_200 + FLAP_GRACE_SECS)?[0]
-                    .event,
-                "offline"
-            );
+            let flap_down = advance(1_200 + FLAP_GRACE_SECS)?;
+            assert_eq!(flap_down[0].event, "offline");
 
             // Traffic step alerting
             const GIB: i64 = 1 << 30;
@@ -1169,7 +1165,7 @@ scenarios! {
             let usage = TrafficPatch { month_rx: Some(85 * GIB), month_tx: Some(0), ..TrafficPatch::default() };
             assert!(app.db.update_node(a, &quota)?);
             assert!(app.db.set_traffic(a, &usage)?);
-            app.db.set(TRAFFIC_ALERTED, "{}")?;
+            app.db.set(TRAFFIC_ALERT_KEY, "{}")?;
             let t_notes = advance(5_000)?;
             assert!(t_notes.iter().any(|n| n.event == "traffic"));
 
@@ -1200,8 +1196,8 @@ scenarios! {
 
             let now = 1_800_000_000;
             let id = mk_node(&app, "sg-1", true, now);
-            app.db
-                .update_node(id, &NodePatch { group: Some("APAC".into()), price: Some(12.0), ..Default::default() })?;
+            let node_patch = NodePatch { group: Some("APAC".into()), price: Some(12.0), ..NodePatch::default() };
+            app.db.update_node(id, &node_patch)?;
             online(&app, id);
 
             let https = PingTask::fixture(id, "https", "https://example.com", "http", 60);
@@ -1252,15 +1248,16 @@ scenarios! {
                 assert!(res.iter().all(|n| n.event != "cpu"), "stale report fired at {step}s");
             }
             // Now emit fresh 60s reports: at t=300s (5 min elapsed, 6 unique samples) it must fire
-            let mut fired_at = None;
+            let mut fired_at = Option::None;
             for step in [60, 120, 180, 240, 300] {
-                app.agents_mut().get_mut(&id).unwrap().publish_report(
-                    serde_json::from_value(json!({"boot_id": "b1", "cpu": 95.0}))?,
-                );
-                let res = run_sweep(&app, &mut slow_state, now + 500 + step, step)?;
-                if res.iter().any(|n| n.event == "cpu") {
-                    fired_at = Some(step);
-                    break;
+                if fired_at.is_none() {
+                    app.agents_mut().get_mut(&id).unwrap().publish_report(
+                        serde_json::from_value(json!({"boot_id": "b1", "cpu": 95.0}))?,
+                    );
+                    let res = run_sweep(&app, &mut slow_state, now + 500 + step, step)?;
+                    if res.iter().any(|n| n.event == "cpu") {
+                        fired_at = Some(step);
+                    }
                 }
             }
             assert_eq!(fired_at, Some(300));

@@ -1,6 +1,6 @@
 //! RustProbe Hub: lightweight single-binary telemetry collector and panel server.
 
-#[derive(Debug)]
+#[derive(std::fmt::Debug)]
 struct Shown(String);
 
 impl fmt::Display for Shown {
@@ -9,20 +9,15 @@ impl fmt::Display for Shown {
     }
 }
 
-macro_rules! refuse {
-    ($($message:tt)+) => {
-        anyhow::bail!($crate::Shown(format!($($message)+)))
-    };
-}
+macro_rules! refuse { ($($message:tt)+) => { anyhow::bail!($crate::Shown(format!($($message)+))) }; }
 
 // Validation errors that may be shown verbatim to the caller. Keep
 // formatting lazy: some messages describe the rejected input with I/O.
 macro_rules! validate {
     ($valid:expr, $($message:tt)+) => {
-        if $valid {
-            Ok::<(), anyhow::Error>(())
-        } else {
-            Err(anyhow::Error::msg($crate::Shown(format!($($message)+))))
+        match $valid {
+            true => Ok::<(), anyhow::Error>(()),
+            false => Err(anyhow::Error::msg($crate::Shown(format!($($message)+)))),
         }
     };
 }
@@ -38,18 +33,18 @@ macro_rules! input_models {
     // Lifetimes on borrowed payloads need an explicit serde borrow even
     // when the field sits inside an Option or Cow.
     (@borrowed $vis:vis $name:ident<$life:lifetime> $(+ $extra:ident)* {
-        $($field:ident: $kind:ty,)+
+        $($(#[$fmeta:meta])* $field:ident: $kind:ty,)+
     }) => {
         #[derive(serde::Deserialize $(, $extra)*)]
         $vis struct $name<$life> {
-            $(#[serde(borrow)] $field: $kind,)+
+            $($(#[$fmeta])* #[serde(borrow)] $field: $kind,)+
         }
     };
     // Query parameters are independently optional. Preserve missing values
     // until the endpoint applies its own defaults and retention limits.
-    (@query $($vis:vis $name:ident { $($key:ident: $ty:ty,)+ })+) => {
+    (@query $($vis:vis $name:ident { $($(#[$fmeta:meta])* $key:ident: $ty:ty,)+ })+) => {
         input_models! {
-            $($vis $name + Default { $($key: Option<$ty>,)+ })+
+            $($vis $name + Default { $($(#[$fmeta])* $key: Option<$ty>,)+ })+
         }
     };
     // Extractor types can be public without exporting every field.
@@ -64,12 +59,13 @@ macro_rules! input_models {
         )+
     };
     ($($vis:vis $record:ident $(+ $extra:ident)* {
-        $($field:ident: $value:ty $(=> ($($policy:tt)*))?,)+
+        $($(#[$fmeta:meta])* $field:ident: $value:ty $(=> ($($policy:tt)*))?,)+
     })+) => {
         $(
             #[derive(serde::Deserialize $(, $extra)*)]
             $vis struct $record {
                 $(
+                    $(#[$fmeta])*
                     $(#[serde($($policy)*)])?
                     $vis $field: $value,
                 )+
@@ -126,10 +122,10 @@ pub(crate) use {runtime::router, scratch::TempDir};
 
 pub(crate) type Shared = Arc<App>;
 
-pub(crate) fn sorted_selection<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+pub(crate) fn sorted_selection<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+    items.sort_unstable();
+    items.dedup();
+    items
 }
 
 // Unquoted configuration lists preserve order and duplicates. Callers
@@ -173,7 +169,7 @@ pub(crate) fn unix_now() -> i64 {
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:28080";
 
-#[derive(Default, Clone)]
+#[derive(Clone, Default)]
 struct Releases {
     read_at: i64,
     hub: String,
@@ -182,7 +178,7 @@ struct Releases {
 
 // Live readings and their owners have the same lifetime, but independent
 // locks. Never take the ledger lock while holding the agent registry.
-#[derive(Default)]
+#[derive(core::default::Default)]
 struct Fleet {
     active: RwLock<HashMap<i64, Agent>>,
     pending: Mutex<HashMap<i64, agent_ws::Reading>>,
@@ -208,7 +204,7 @@ impl Fleet {
     }
 }
 
-#[derive(Default)]
+#[derive(core::default::Default)]
 struct RemoteCache {
     versions: RemoteValue<Releases>,
     rates: RemoteValue<api::RateBook>,
@@ -216,7 +212,7 @@ struct RemoteCache {
 
 // One independent async lock per upstream. A cancelled loader releases
 // its slot without publishing a partially built value.
-#[derive(Default)]
+#[derive(core::default::Default)]
 struct RemoteValue<T>(tokio::sync::Mutex<T>);
 
 impl<T: Clone> RemoteValue<T> {
@@ -244,7 +240,7 @@ pub(crate) struct App {
     mcp: mcp::Config,
 }
 
-impl App {
+impl crate::App {
     // Queue SQLite work outside async workers and keep the owner alive until
     // the job completes. A task failure follows the same path as a DB error.
     pub(crate) async fn db_task<T: Send + 'static>(
@@ -268,7 +264,7 @@ impl App {
         web: WebRoot,
         capacity: usize,
     ) -> (Self, mpsc::Receiver<notify::Note>) {
-        let (notes, inbox) = mpsc::channel(capacity);
+        let (note_tx, inbox) = mpsc::channel(capacity);
         let hub = Self {
             db,
             fleet: Fleet::default(),
@@ -279,7 +275,7 @@ impl App {
             registrations: Default::default(),
             web,
             http: egress::relay_client(),
-            notes,
+            notes: note_tx,
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
         };
@@ -303,7 +299,7 @@ impl App {
 }
 
 #[cfg(test)]
-impl App {
+impl crate::App {
     fn isolated() -> Self {
         Self::for_test(Db::memory())
     }
@@ -347,7 +343,7 @@ fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
                     "--version" => println!("{version}"),
                     _ => println!("RustProbe hub {version}\n\nUsage: rustprobe-hub [--listen {DEFAULT_LISTEN}] [--db rustprobe.db] [--themes themes] [--site https://hub.example.com]\n       rustprobe-hub --healthcheck [--listen {DEFAULT_LISTEN}]\n       rustprobe-hub --db rustprobe.db --reset-password\n       rustprobe-hub --verify-backup ARCHIVE\n       rustprobe-hub --unseal-backup ARCHIVE --db NEW_DB"),
                 }
-                return Ok(());
+                return anyhow::Ok(());
             }
             mode => {
                 let mut archive = || {
@@ -371,11 +367,13 @@ fn run_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
         Check => probe_local_health(listen),
         Verify(file) => backup_remote::verify_offline(&file),
         UnsealBackup(archive) => {
-            let file = db_raw.as_deref().filter(|p| !p.is_empty())
+            let dest = db_raw
+                .as_deref()
+                .filter(|p| !p.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("--unseal-backup requires an explicit new --db path"))?;
             runtime::start(async move {
-                backup_remote::recover_offline(&archive, Path::new(file)).inspect(|_| {
-                    println!("Recovered database and key to {file} and {file}.key");
+                backup_remote::recover_offline(&archive, Path::new(dest)).inspect(|_| {
+                    println!("Recovered database and key to {dest} and {dest}.key");
                 })
             })
         }
@@ -410,11 +408,11 @@ fn probe_local_health(mut addr: SocketAddr) -> Result<()> {
     BufReader::new(stream.take(128)).read_line(&mut status_line)?;
     let mut status = status_line.split_ascii_whitespace();
     match (status.next(), status.next()) {
-        (Some("HTTP/1.1"), Some("204")) => Ok(()),
+        (Some("HTTP/1.1"), Some("204")) => anyhow::Ok(()),
         _ => anyhow::bail!("Hub readiness probe failed"),
     }
 }
 
-fn main() -> Result<()> {
+fn main() -> anyhow::Result<()> {
     run_cli(std::env::args().skip(1))
 }

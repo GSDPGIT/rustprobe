@@ -9,12 +9,12 @@ use std::{
 #[path = "backup_format.rs"]
 mod format;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::Datelike;
 use ring::aead::{LessSafeKey, UnboundKey, CHACHA20_POLY1305};
 use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
 use ring::hmac;
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use crate::api::{answer, Shared};
 use crate::auth::Admin;
 
@@ -45,7 +45,11 @@ impl ScratchDir {
 }
 
 impl Drop for ScratchDir {
-    fn drop(&mut self) {
+    fn drop(&mut self) { self.cleanup(); }
+}
+
+impl ScratchDir {
+    fn cleanup(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.0) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!("could not remove backup scratch directory {}: {error}", self.0.display());
@@ -62,15 +66,14 @@ fn derive_backup_key(secret_material: &[u8], salt: &[u8; 16], header: &[u8; 5]) 
     let prk = Salt::new(HKDF_SHA256, salt).extract(secret_material);
     // The original v1 HKDF label is a format parameter, not a password.
     // Authenticate the original header and never retry after AEAD failure.
-    let context = if header == format::LEGACY {
-        "rustprobe-backup-v1".to_owned()
-    } else {
-        std::env::var("RUSTPROBE_BACKUP_V1_CONTEXT")
+    let context = match header == format::LEGACY {
+        true => "rustprobe-backup-v1".to_owned(),
+        false => std::env::var("RUSTPROBE_BACKUP_V1_CONTEXT")
             .ok()
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or_else(|| {
                 anyhow!("旧版 v1 归档需要 RUSTPROBE_BACKUP_V1_CONTEXT，或使用归档生成时的 Hub 离线恢复")
-            })?
+            })?,
     };
     let info = [context.as_bytes()];
     let mut key_bytes = [0u8; 32];
@@ -163,9 +166,9 @@ async fn upload_s3(app: &Shared, filename: &str, backup: &BackupFile) -> Result<
     if parsed.query().is_some() || parsed.fragment().is_some() {
         bail!("S3 Endpoint 不允许查询参数或片段");
     }
-    let now = Utc::now();
-    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date_stamp = now.format("%Y%m%d").to_string();
+    let clock = Utc::now();
+    let amz_date = clock.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = clock.format("%Y%m%d").to_string();
     let sig = sign_aws_v4_put(
         &parsed,
         region.trim(),
@@ -217,8 +220,7 @@ async fn upload_telegram(app: &Shared, filename: &str, backup: &BackupFile) -> R
                 .get(key)
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| settings.get(fallback))
-                .cloned()
-                .unwrap_or_default()
+                .map_or_else(String::new, String::clone)
         };
         (
             resolve("backup_telegram_token", "notify_telegram_token"),
@@ -261,17 +263,16 @@ async fn upload_telegram(app: &Shared, filename: &str, backup: &BackupFile) -> R
         if value["ok"].as_bool() != Some(true) || value["result"]["document"]["file_id"].as_str().is_none() {
             bail!("Telegram 未确认文档上传");
         }
-        Ok(())
+        anyhow::Ok(())
     };
-    tokio::time::timeout(UPLOAD_TIMEOUT, confirmed)
-        .await
-        .map_err(|_| anyhow!("Telegram 等待文档上传确认超时"))?
+    let waited = tokio::time::timeout(UPLOAD_TIMEOUT, confirmed).await;
+    waited.map_err(|_| anyhow!("Telegram 等待文档上传确认超时"))?
 }
 
 async fn upload(request: reqwest::RequestBuilder, provider: &str, service: &str) -> Result<reqwest::Response> {
-    let response = crate::egress::send_private(request, UPLOAD_TIMEOUT, || format!("{provider} 上传超时")).await?;
-    crate::egress::require_success(response.status(), service)?;
-    Ok(response)
+    let resp = crate::egress::send_private(request, UPLOAD_TIMEOUT, || format!("{provider} 上传超时")).await?;
+    crate::egress::require_success(resp.status(), service)?;
+    Ok(resp)
 }
 
 struct BackupFile {
@@ -295,9 +296,10 @@ impl BackupFile {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 struct BackupReceipt {
-    target: String,
+    #[serde(rename = "target")]
+    dest: String,
     filename: String,
     bytes: u64,
     sha256: String,
@@ -337,19 +339,18 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
     }
     let passphrase = app.db.get("backup_passphrase").unwrap_or_default();
     validate_passphrase(&passphrase)?;
-    let backup = app
-        .db_task(move |database| {
-            let scratch = ScratchDir::new(parent_directory(Path::new(&db_file)))?;
-            let snapshot = scratch.0.join("snapshot.db");
-            let archive = scratch.0.join("archive.rpbk");
-            database.backup_into(snapshot.to_str().ok_or_else(|| anyhow!("备份路径不是 UTF-8"))?)?;
-            format::seal(&snapshot, &archive, &passphrase, database.keyring().raw_bytes())?;
-            std::fs::remove_file(snapshot)?;
-            let mut digest = ArchiveDigest::new(std::fs::File::open(&archive)?);
-            std::io::copy(&mut digest, &mut std::io::sink())?;
-            Ok(BackupFile { scratch, len: digest.bytes, sha256: hex::encode(digest.hash.finalize()) })
-        })
-        .await?;
+    let task = app.db_task(move |database| {
+        let scratch = ScratchDir::new(parent_directory(Path::new(&db_file)))?;
+        let snapshot = scratch.0.join("snapshot.db");
+        let archive = scratch.0.join("archive.rpbk");
+        database.backup_into(snapshot.to_str().ok_or_else(|| anyhow!("备份路径不是 UTF-8"))?)?;
+        format::seal(&snapshot, &archive, &passphrase, database.keyring().raw_bytes())?;
+        std::fs::remove_file(snapshot)?;
+        let mut digest = ArchiveDigest::new(std::fs::File::open(&archive)?);
+        std::io::copy(&mut digest, &mut std::io::sink())?;
+        Ok(BackupFile { scratch, len: digest.bytes, sha256: hex::encode(digest.hash.finalize()) })
+    });
+    let backup = task.await?;
 
     let filename = format!(
         "rustprobe-{}-{}.db.gz.rpbk",
@@ -363,7 +364,7 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
         _ => bail!("不支持的备份目标"),
     }
     Ok(BackupReceipt {
-        target,
+        dest: target,
         filename,
         bytes: backup.len,
         sha256: backup.sha256,
@@ -373,25 +374,25 @@ async fn create_and_upload(app: &Shared) -> Result<BackupReceipt> {
 
 async fn run_remote_backup(app: &Shared, slot: Option<String>) -> Result<BackupReceipt> {
     let permit = BACKUP_GATE.try_acquire().map_err(|_| anyhow!("已有备份正在运行"))?;
-    let app = app.clone();
+    let hub = app.clone();
     // The operation can outlive the HTTP request that started it. Keep its
     // concurrency permit and status update with the operation in that case.
-    spawn_reserved(permit, async move {
-        let result = create_and_upload(&app).await;
-        let (finished_at, status, receipt) = match &result {
+    let handle = spawn_reserved(permit, async move {
+        let outcome = create_and_upload(&hub).await;
+        let (finished_at, status, receipt) = match &outcome {
             Ok(receipt) => (
                 receipt.uploaded_at,
-                format!("ok:{}:{}", receipt.target, receipt.bytes),
+                format!("ok:{}:{}", receipt.dest, receipt.bytes),
                 Some(serde_json::to_string(receipt)?),
             ),
             Err(error) => (crate::unix_now(), format!("error: {error}"), None),
         };
-        if let Err(error) = app.db.record_backup_attempt(finished_at, &status, receipt.as_deref(), slot.as_deref()) {
+        if let Err(error) = hub.db.record_backup_attempt(finished_at, &status, receipt.as_deref(), slot.as_deref()) {
             tracing::warn!("recording backup result failed: {error}");
         }
-        result
-    })
-    .await?
+        outcome
+    });
+    handle.await?
 }
 
 pub async fn trigger_backup_remote(Admin(app): Admin) -> Response {
@@ -406,13 +407,14 @@ pub async fn trigger_backup_remote(Admin(app): Admin) -> Response {
 }
 
 pub async fn schedule_backups(app: Shared) {
-    crate::runtime::poll_while(Duration::from_secs(60), || async {
+    let runner = crate::runtime::poll_while(Duration::from_secs(60), || async {
         let slot = due_slot(&app.db, Utc::now()).filter(|_| BACKUP_GATE.available_permits() > 0);
         if let Some(key) = slot {
             let _ = run_remote_backup(&app, Some(key)).await;
         }
         true
-    }).await
+    });
+    runner.await
 }
 
 // Weekly backups catch up any time after Monday, unlike weekly digests.
@@ -421,7 +423,7 @@ fn due_slot(db: &crate::db::Db, now: chrono::DateTime<Utc>) -> Option<String> {
         let weekly = match settings.get("backup_schedule")?.as_str() {
             "daily" => false,
             "weekly" => true,
-            _ => return None,
+            _other => return Option::None,
         };
         let hour = settings.get("backup_hour").and_then(|v| v.parse::<u32>().ok()).unwrap_or(3).min(23);
         let last = settings.get("backup_last_at").and_then(|v| v.parse::<i64>().ok()).unwrap_or_default();
@@ -445,12 +447,13 @@ struct RecoveryCredentials {
 
 impl RecoveryCredentials {
     fn from_environment() -> Self {
-        Self {
+        let creds = Self {
             passphrase: std::env::var("RUSTPROBE_BACKUP_PASSPHRASE")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             legacy_key: std::env::var_os("RUSTPROBE_BACKUP_KEY_FILE").map(PathBuf::from),
-        }
+        };
+        creds
     }
 }
 
@@ -517,7 +520,7 @@ pub fn verify_offline(archive: &Path) -> Result<()> {
         credentials.legacy_key.as_deref(),
     )?;
     println!("{}", serde_json::to_string(&verification)?);
-    Ok(())
+    anyhow::Ok(())
 }
 
 fn verify_in(
@@ -530,14 +533,15 @@ fn verify_in(
     let staged = scratch.0.join("verify.db");
     let (mut verification, _) = open_backup(archive, &staged, passphrase, legacy_key)?;
     let conn = rusqlite::Connection::open(&staged)?;
-    let mut stmt = conn.prepare("SELECT node_id, hour_ts, samples, data FROM metric_chunk ORDER BY node_id, hour_ts")?;
-    let mut rows = stmt.query([])?;
+    let sql = "SELECT node_id, hour_ts, samples, data FROM metric_chunk ORDER BY node_id, hour_ts";
+    let mut query = conn.prepare(sql)?;
+    let mut cursor = query.query([])?;
     let mut bad_locs = Vec::new();
-    while let Some(row) = rows.next()? {
-        let node_id: i64 = row.get(0)?;
-        let hour_ts: i64 = row.get(1)?;
-        let samples: i64 = row.get(2)?;
-        let blob = row.get_ref(3)?.as_blob()?;
+    while let Some(rec) = cursor.next()? {
+        let node_id: i64 = rec.get(0)?;
+        let hour_ts: i64 = rec.get(1)?;
+        let samples: i64 = rec.get(2)?;
+        let blob = rec.get_ref(3)?.as_blob()?;
         verification.chunks_checked += 1;
         if crate::db::verify_metric_chunk(hour_ts, samples, blob).is_err() {
             verification.corrupt_chunks += 1;
@@ -547,12 +551,13 @@ fn verify_in(
         }
     }
     if verification.corrupt_chunks > 0 {
-        bail!(
+        let summary = format!(
             "备份归档检测到 {}/{} 个损坏的 TSDB 块（样本定位：{}）",
             verification.corrupt_chunks,
             verification.chunks_checked,
             bad_locs.join(", ")
         );
+        return Err(anyhow!(summary));
     }
     Ok(verification)
 }
@@ -582,7 +587,7 @@ fn recover_to(
     database: &Path,
     passphrase: Option<&str>,
     legacy_key: Option<&Path>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let key_path = appended_path(database, ".key");
     for path in [
         database.to_path_buf(),
@@ -656,12 +661,12 @@ scenarios! {
             )
             .map_err(|_| anyhow!("ChaCha20-Poly1305 backup encryption failed"))?;
 
-            let mut out = Vec::with_capacity(5 + 16 + 12 + payload.len());
-            out.extend_from_slice(BACKUP_MAGIC);
-            out.extend_from_slice(&salt);
-            out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&payload);
-            Ok(out)
+            let mut sealed = Vec::with_capacity(5 + 16 + 12 + payload.len());
+            sealed.extend_from_slice(BACKUP_MAGIC);
+            sealed.extend_from_slice(&salt);
+            sealed.extend_from_slice(&nonce_bytes);
+            sealed.extend_from_slice(&payload);
+            Ok(sealed)
         }
 
         fn decrypt_backup_blob(blob: &[u8], secret_material: &[u8]) -> Result<Vec<u8>> {
@@ -678,9 +683,9 @@ scenarios! {
             let plain_gz = key
                 .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(BACKUP_MAGIC), &mut ct)
                 .map_err(|_| anyhow!("RPBK1 authentication failed"))?;
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut out)?;
-            Ok(out)
+            let mut plain = Vec::with_capacity(plain_gz.len());
+            flate2::read::GzDecoder::new(&*plain_gz).read_to_end(&mut plain)?;
+            Ok(plain)
         }
 
         storage_case!(streaming_backup_preserves_snapshot_and_key, "backup-v2", |tmp| {
@@ -727,9 +732,9 @@ scenarios! {
             let original = std::fs::read(&recovered)?;
             assert!(recover_to(&archive, &recovered, Some(passphrase), None).is_err());
             assert_eq!(std::fs::read(&recovered).unwrap(), original);
-            #[cfg(unix)]
+            #[cfg(target_family = "unix")]
             for path in [recovered.clone(), appended_path(&recovered, ".key")] {
-                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::fs::PermissionsExt as _;
                 assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             }
         });
@@ -772,14 +777,12 @@ scenarios! {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing file");
                 std::fs::remove_file(path)?;
             }
-            #[cfg(unix)]
+            #[cfg(target_family = "unix")]
             {
                 let key = appended_path(&recovered, ".key");
                 std::os::unix::fs::symlink(&archive, &key).unwrap();
-                assert!(recover_to(&archive, &recovered, None, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("恢复目标已有文件或链接"));
+                let err_msg = recover_to(&archive, &recovered, None, None).unwrap_err().to_string();
+                assert!(err_msg.contains("恢复目标已有文件或链接"));
                 assert!(std::fs::symlink_metadata(key).unwrap().is_symlink());
             }
         });
@@ -792,16 +795,14 @@ scenarios! {
             source.backup_into(snapshot.to_str().unwrap())?;
             let archive = tmp.0.join("legacy.rpbk");
             let passphrase = "legacy archive password";
-            std::fs::write(
-                &archive,
-                encrypt_backup_blob(&std::fs::read(&snapshot)?, passphrase.as_bytes())?,
-            )?;
+            let sealed = encrypt_backup_blob(&std::fs::read(&snapshot)?, passphrase.as_bytes())?;
+            std::fs::write(&archive, sealed)?;
             let wrong_key = tmp.0.join("wrong.key");
             std::fs::write(&wrong_key, hex::encode([0u8; 32]))?;
-            assert!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&wrong_key))
+            let verify_err = verify_in(&archive, &tmp.0, Some(passphrase), Some(&wrong_key))
                 .unwrap_err()
-                .to_string()
-                .contains("加密凭据无法验证"));
+                .to_string();
+            assert!(verify_err.contains("加密凭据无法验证"));
             let key_path = appended_path(&db_path, ".key");
             assert_eq!(verify_in(&archive, &tmp.0, Some(passphrase), Some(&key_path)).unwrap().format, "RPBK1");
 
