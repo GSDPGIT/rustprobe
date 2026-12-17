@@ -1,25 +1,11 @@
-import { inRange, readUrl, readJson } from "./textInput.ts"
+import { inRange, readJson } from "./textInput.ts"
 import type { ConfigField, ConfigTitle } from "./types.ts"
+import { hasUnsafeCustomCss, isValidWallpaperUrl, LEGACY_SKIN_MAP } from "../../../web-shared/themeSafety.ts"
+export { hasUnsafeCustomCss, LEGACY_SKIN_MAP }
 
 const ALLOWED_TYPES = new Set<string>(["string", "text", "number", "boolean", "select"])
 const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const META_KEYS = new Set(["schema", "theme", "exported_at", "version"])
-const FORBIDDEN_CSS = [
-  "@import", "@charset", "@namespace", "javascript:", "vbscript:", "expression(", "-moz-binding", "behavior:",
-  "image-set(", "-webkit-image-set(", "cross-fade(", "-webkit-cross-fade(", "src(", "image(",
-]
-// oxlint-disable-next-line no-control-regex
-const UNSAFE_URL_CHARS = /[\s\x00-\x1f\x7f"'()\\@<>;]/
-
-export const LEGACY_SKIN_MAP: Record<string, { layout: string; palette: string }> = {
-  rustprobe: { layout: "bento", palette: "p1" },
-  crystal: { layout: "glass", palette: "p1" },
-  cyber: { layout: "terminal", palette: "p3" },
-  terminal: { layout: "terminal", palette: "p1" },
-  bento: { layout: "bento", palette: "p2" },
-  obsidian: { layout: "bento", palette: "p4" },
-  lumina: { layout: "komari", palette: "p1" },
-}
 
 const isOptString = (v: unknown): boolean => v === undefined || typeof v === "string"
 
@@ -117,21 +103,9 @@ export function configOverrides(fields: ConfigField[], saved: Values, values: Va
   return result
 }
 
-function isSafeWallpaperUrl(raw: string): boolean {
+export function isSafeWallpaperUrl(raw: string): boolean {
   const trimmed = raw.trim()
-  if (!trimmed) return true
-  if (trimmed.length > 1024 || UNSAFE_URL_CHARS.test(trimmed)) return false
-  if (trimmed.startsWith("https://")) {
-    const url = readUrl(trimmed)
-    return url?.protocol === "https:" && Boolean(url.hostname) && !url.username && !url.password
-  }
-  return trimmed.startsWith("/") && !trimmed.startsWith("//")
-}
-
-function isUnsafeCustomCss(css: string): boolean {
-  if (css.length > 16_384 || css.includes("<") || css.includes("\0")) return true
-  const lowered = css.toLowerCase()
-  return FORBIDDEN_CSS.some((token) => lowered.includes(token))
+  return !trimmed || isValidWallpaperUrl(trimmed)
 }
 
 function presetValue(field: ConfigField, raw: unknown) {
@@ -197,7 +171,7 @@ export function parseThemePresetImport(
       if (key === "wallpaper_url") {
         if (!isSafeWallpaperUrl(value)) return { ok: false, error: "壁纸 URL 不合法，仅允许 https:// 或站内相对路径" }
         value = value.trim()
-      } else if (key === "custom_css" && isUnsafeCustomCss(value)) {
+      } else if (key === "custom_css" && hasUnsafeCustomCss(value)) {
         return { ok: false, error: "自定义 CSS 超出 16 KiB 上限或包含禁用规则" }
       }
     }

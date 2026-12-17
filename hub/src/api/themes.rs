@@ -236,7 +236,12 @@ pub async fn save_theme_config(
     let key = config_storage_key(&short)
         .filter(|_| frontend::selectable(&app, &short))
         .ok_or_else(|| bad("主题没有安装"))?;
-    app.db.set(&key, &Value::Object(values).to_string()).map_err(fail)?;
+    let clean = if short == "default" {
+        crate::gitops::sanitize_theme_config(values, true).map_err(|err| bad(&err.to_string()))?
+    } else {
+        values
+    };
+    app.db.set(&key, &Value::Object(clean).to_string()).map_err(fail)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

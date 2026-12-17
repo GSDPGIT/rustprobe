@@ -5,7 +5,7 @@ import { Modal } from "@/components/ui/ModalFrame"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
 import { Download, Upload } from "lucide-react"
 import { EditorForm, useFileChoice, fieldBody, OptionRow, TEXT_BOX } from "@/components/FieldKit"
-import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, parseThemePresetImport } from "@/lib/controlClient"
+import { api, buildSanitizedThemePreset, type ConfigField, configForm, configOverrides, configSections, configValues, fits, hasUnsafeCustomCss, isSafeWallpaperUrl, parseThemePresetImport } from "@/lib/controlClient"
 import { downloadBlobFile } from "@/pages/shared/PagePrimitives"
 
 const tabStyle = {
@@ -85,6 +85,16 @@ export function ThemeSettingsDialog({ theme, saved, onClose }: { theme: ThemeIte
       setSectionIdx(Math.max(0, sections.findIndex((sec) => sec.fields.includes(bad))))
       const bounds = bad.min !== undefined && bad.max !== undefined ? `${bad.min}–${bad.max} 之间的` : bad.min !== undefined ? `不小于 ${bad.min} 的` : bad.max !== undefined ? `不大于 ${bad.max} 的` : ""
       return `「${titleOf(bad)}」要填${bounds}数字`
+    }
+    const wallpaper = fields.find((f) => f.key === "wallpaper_url")
+    if (wallpaper && typeof draft.wallpaper_url === "string" && !isSafeWallpaperUrl(draft.wallpaper_url)) {
+      setSectionIdx(Math.max(0, sections.findIndex((sec) => sec.fields.includes(wallpaper))))
+      return "壁纸 URL 不合法，仅允许 https:// 或站内 / 相对路径"
+    }
+    const cssField = fields.find((f) => f.key === "custom_css")
+    if (cssField && typeof draft.custom_css === "string" && hasUnsafeCustomCss(draft.custom_css)) {
+      setSectionIdx(Math.max(0, sections.findIndex((sec) => sec.fields.includes(cssField))))
+      return "自定义 CSS 超出 16 KiB 上限或包含禁用规则（仅允许 https:// 与站内 / 路径）"
     }
     return commit(async () => {
       const cleaned = Object.fromEntries(fields.map((f) => {

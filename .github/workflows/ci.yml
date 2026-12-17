@@ -54,6 +54,12 @@ jobs:
           npm test
           npm run build
 
+      - name: Lint flagship theme and shared frontend modules (oxlint)
+        run: ./web-admin/node_modules/.bin/oxlint -c web-theme/.oxlintrc.json web-theme/src web-shared
+
+      - name: Verify community themes and starter runtime
+        run: python3 scripts/check-community-themes.py --check
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1

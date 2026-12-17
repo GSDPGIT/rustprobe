@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "lint": "../web-admin/node_modules/.bin/oxlint -c .oxlintrc.json src",
     "test": "vitest run",
     "preview": "vite preview"
   },

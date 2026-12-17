@@ -133,10 +133,15 @@ export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId):
   return "rustprobe"
 }
 
+import {
+  isValidWallpaperUrl,
+  MAX_CUSTOM_CSS_LEN,
+  sanitizeCustomCss,
+} from "../../../web-shared/themeSafety.ts"
+export { isValidWallpaperUrl, MAX_CUSTOM_CSS_LEN, sanitizeCustomCss }
+
 const VIEWS = new Set<string>(viewModes)
 const CURRENCIES = new Set<string>(currencies)
-
-export const MAX_CUSTOM_CSS_LEN = 16_384
 
 const hoverSections = {
   hover_show_latency: true,
@@ -187,188 +192,6 @@ export type ProbePlaceholderConfig = Pick<ThemeConfig, `probe_placeholder_${stri
 type Flag = { [K in keyof ThemeConfig]: ThemeConfig[K] extends boolean ? K : never }[keyof ThemeConfig]
 const flags = (Object.keys(DEFAULT_CONFIG) as (keyof ThemeConfig)[])
   .filter((key): key is Flag => typeof DEFAULT_CONFIG[key] === "boolean")
-
-export function isValidWallpaperUrl(raw?: string | null): boolean {
-  if (!raw) return false
-  const u = raw.trim()
-  if (!u || /[\s\x00-\x1f\x7f"'()\\]/.test(u)) return false
-  if (u.startsWith("https://")) {
-    try {
-      const parsed = new URL(u)
-      return parsed.protocol === "https:" && parsed.hostname.length > 0
-    } catch {
-      return false
-    }
-  }
-  return u.startsWith("/") && !u.startsWith("//")
-}
-
-/**
- * Decodes CSS escape sequences (`\\HHHHHH ` hex escapes and `\\x` char escapes)
- * solely for security pattern detection so obfuscated keywords cannot slip through.
- */
-const stripCssEscapes = (s: string): string =>
-  s
-    .replace(/\\(?:\r\n|\r|\n|\f)/g, "")
-    .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/g, (_, hex: string) => {
-      const cp = parseInt(hex, 16)
-      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-        return "\uFFFD"
-      }
-      return String.fromCodePoint(cp)
-    })
-    .replace(/\\([\s\S])/g, "$1")
-
-// A hex escape consumes up to six digits and one optional whitespace
-// terminator. A non-hex escape consumes one character (CRLF counts as one).
-function escapeEnd(css: string, start: number) {
-  let end = start
-  while (end < css.length && end - start < 6 && /[0-9a-fA-F]/.test(css[end])) end++
-  if (end === css.length || (end !== start && !/[ \t\r\n\f]/.test(css[end]))) return end
-  return end + (css.startsWith("\r\n", end) ? 2 : 1)
-}
-
-function readCssIdent(css: string, at: number) {
-  while (at < css.length) {
-    const ch = css[at]
-    if (ch === "\\") at = escapeEnd(css, at + 1)
-    else if (/[a-zA-Z0-9_-]/.test(ch)) at++
-    else break
-  }
-  return at
-}
-
-// Stop at the outer ')' or the first unquoted declaration boundary.
-function argumentEnd(css: string, open: number) {
-  let depth = 1, quote = "", at = open + 1
-  for (; at < css.length; at++) {
-    const ch = css[at]
-    if (quote) {
-      if (ch === "\\") at++
-      else if (ch === quote) quote = ""
-    } else if (ch === '"' || ch === "'") quote = ch
-    else if (ch === "(") depth++
-    else if (ch === ")" && --depth === 0) break
-    else if (ch === ";" || ch === "}") break
-  }
-  return at
-}
-
-function wallpaperToken(arg: string, token: string, plain: boolean) {
-  const quoted = arg.length >= 2 && (arg[0] === '"' || arg[0] === "'") && arg.at(-1) === arg[0]
-  const url = quoted ? arg.slice(1, -1).trim() : arg
-  if (url !== stripCssEscapes(url).trim() || !isValidWallpaperUrl(url)) return "none"
-  return plain ? token : `url("${url}")`
-}
-
-function stripBlockedAtRules(css: string): string {
-  let out = "", i = 0
-  while (i < css.length) {
-    if (css[i] === '"' || css[i] === "'") {
-      const q = css[i++]
-      out += q
-      while (i < css.length) {
-        const ch = css[i++]
-        out += ch
-        if (ch === "\\" && i < css.length) out += css[i++]
-        else if (ch === q || ch === "\n" || ch === "\r" || ch === "\f") break
-      }
-      continue
-    }
-    if (css[i] !== "@") {
-      out += css[i++]
-      continue
-    }
-    const start = i++
-    let j = i
-    while (j < css.length && /[ \t\r\n\f]/.test(css[j])) j++
-    const nameEnd = readCssIdent(css, j)
-    const ruleName = stripCssEscapes(css.slice(j, nameEnd)).toLowerCase()
-    if (ruleName !== "import" && ruleName !== "charset" && ruleName !== "namespace") {
-      out += "@"
-      continue
-    }
-    let quote = ""
-    let cursor = nameEnd
-    while (cursor < css.length) {
-      const ch = css[cursor++]
-      if (quote) {
-        if (ch === "\\" && cursor < css.length) cursor++
-        else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") quote = ""
-      } else if (ch === '"' || ch === "'") quote = ch
-      else if (ch === ";") break
-      else if (ch === "{" || ch === "}") { cursor--; break }
-    }
-    i = cursor > start ? cursor : start + 1
-  }
-  return out
-}
-
-const STRIPPED_URL_FNS = new Set([
-  "image-set", "-webkit-image-set", "src", "image", "cross-fade", "-webkit-cross-fade",
-])
-
-function sanitizeCssTokens(css: string): string {
-  let result = "", cursor = 0
-  while (cursor < css.length) {
-    const start = cursor
-    if (!/[a-zA-Z_\\-]/.test(css[start])) {
-      result += css[cursor++]
-      continue
-    }
-    cursor = readCssIdent(css, start)
-    const ident = css.slice(start, cursor)
-    const key = stripCssEscapes(ident).toLowerCase()
-    let next = cursor
-    while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
-
-    if ((key === "url" || key === "expression" || STRIPPED_URL_FNS.has(key)) && css[next] === "(") {
-      const end = argumentEnd(css, next)
-      const closed = css[end] === ")"
-      cursor = closed ? end + 1 : end
-      if (key === "url") {
-        result += closed
-          ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
-          : "none"
-      } else if (STRIPPED_URL_FNS.has(key)) {
-        result += "none"
-      }
-    } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {
-      cursor = next + 1
-      while (cursor < css.length && !/[;}\n\r]/.test(css[cursor])) cursor++
-      if (css[cursor] === ";") cursor++
-    } else if (css[next] === ":" && (key === "javascript" || key === "vbscript")) {
-      cursor = next + 1
-    } else if (key !== "-moz-binding") result += ident
-  }
-  return result
-}
-
-/**
- * Safely sanitizes admin-supplied custom CSS before injecting into `<style>`:
- * - Caps length to 16,384 chars.
- * - Converges (up to 64 passes) while stripping `<`, CSS comments, escaped/plain `@import`, `@charset` & `@namespace`,
- *   disallowed `url(...)` targets (only valid `https://` URLs with hostnames or single-slash `/` paths),
- *   `image-set(...)`/`-webkit-image-set(...)`, and legacy XSS vectors (`expression(`, `-moz-binding`, `behavior:`, `javascript:`, `vbscript:`).
- */
-export function sanitizeCustomCss(raw: string): string {
-  if (typeof raw !== "string") return ""
-  let css = raw.slice(0, MAX_CUSTOM_CSS_LEN)
-
-  for (let iter = 0; iter < 64; iter++) {
-    let next = css
-      .replace(/</g, "")
-      .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, "")
-
-    next = stripBlockedAtRules(next)
-    next = sanitizeCssTokens(next)
-
-    if (next === css) break
-    css = next
-  }
-
-  return css.trim().slice(0, MAX_CUSTOM_CSS_LEN)
-}
 
 export function hoverHistory(config: HoverPanoramaConfig | null) {
   const ping = config?.hover_show_latency

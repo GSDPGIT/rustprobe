@@ -256,7 +256,10 @@
     if (pollInFlight || document.visibilityState === "hidden") return;
     pollInFlight = true;
     try {
-      const res = await fetch("/api/nodes", { cache: "no-store" });
+      const res = await fetch("/api/nodes", {
+        cache: "no-store",
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      });
       if (!res.ok) throw new Error("offline");
       const data = await res.json();
       const list = Array.isArray(data.nodes) ? data.nodes : [];

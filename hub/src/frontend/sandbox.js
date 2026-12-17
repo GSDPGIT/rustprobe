@@ -1,4 +1,7 @@
 (function(){
+  try {
+    Object.defineProperty(window, "__RUSTPROBE_SANDBOX__", { value: true, configurable: false, writable: false })
+  } catch {}
   function memoryStorage() {
     let data = Object.create(null)
     return {

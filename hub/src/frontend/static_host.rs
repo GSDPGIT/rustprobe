@@ -29,7 +29,7 @@ use packed::Body;
 
 const SANDBOX_SHIM: &str = concat!("<script>", include_str!("sandbox.js"), "</script>");
 
-const CSP_SANDBOX_DOC: &str = "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'none'";
+const CSP_SANDBOX_DOC: &str = "sandbox allow-scripts allow-popups allow-forms; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const CSP_SANDBOX_SUB: &str = "sandbox; frame-ancestors 'none'";
 const CSP_TRUSTED: &str = "frame-ancestors 'none'";
 const CSP_ICON: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
@@ -568,12 +568,14 @@ scenarios! {
             let doc_res = get("/", HeaderMap::new()).await;
             let csp = doc_res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
             assert!(csp.contains("sandbox allow-scripts") && !csp.contains("allow-same-origin"));
+            assert!(csp.contains("object-src 'none'") && csp.contains("base-uri 'none'") && !csp.contains("connect-src"));
             assert_eq!(doc_res.headers()[header::X_FRAME_OPTIONS], "DENY");
             assert_eq!(doc_res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(doc_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
             let doc_bytes = response_bytes(doc_res).await;
             let doc_text = String::from_utf8(doc_bytes.to_vec()).unwrap();
             assert!(doc_text.contains("<head><script>(function(){"));
+            assert!(doc_text.contains("__RUSTPROBE_SANDBOX__"));
             assert!(doc_text.contains("localStorage") && doc_text.contains("pushState"));
 
             let js_res = get("/assets/app-123.js", accept("gzip")).await;

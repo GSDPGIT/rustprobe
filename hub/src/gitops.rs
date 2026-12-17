@@ -83,12 +83,28 @@ fn valid_theme_wallpaper_url(raw: &str) -> bool {
     }
 }
 
+fn strip_css_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("/*") {
+        out.push_str(&rest[..open]);
+        match rest[open + 2..].find("*/") {
+            Some(close) => rest = &rest[open + 2 + close + 2..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn has_unsafe_custom_css(s: &str) -> bool {
     const FORBIDDEN: &[&str] = &[
-        "@import", "@charset", "javascript:", "vbscript:", "expression(", "-moz-binding", "behavior:",
+        "@import", "@charset", "@namespace", "javascript:", "vbscript:", "expression(",
+        "-moz-binding", "behavior:", "image-set(", "-webkit-image-set(", "cross-fade(",
+        "-webkit-cross-fade(", "src(", "image(",
     ];
     let violates_policy = || {
-        let lower = s.to_ascii_lowercase();
+        let lower = strip_css_comments(s).to_ascii_lowercase();
         FORBIDDEN.iter().any(|needle| lower.contains(needle))
     };
     s.len() > 16_384 || s.contains(['<', '\0']) || violates_policy()
@@ -96,7 +112,7 @@ fn has_unsafe_custom_css(s: &str) -> bool {
 
 // Consume owned values on both export and import. Unknown keys are ignored;
 // invalid known values are skipped only when reading existing configuration.
-fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
+pub(crate) fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
     let mut out = Map::new();
     for (key, mut value) in raw {
         if !ALLOWED_THEME_KEYS.contains(&key.as_str()) {
