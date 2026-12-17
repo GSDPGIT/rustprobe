@@ -1,6 +1,7 @@
 import { Inline, Action, Flow, MatrixTable, Columns, surfaceBox, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useMemo, useState } from "preact/hooks"
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { BillingBadges, nodeHeading, compactSignals, RemarkPills, RouteUnlockPills } from "@/components/NodeSignals"
@@ -17,6 +18,10 @@ import { useI18n } from "@/lib/i18n"
 
 type SortField = Exclude<FleetOrder, "expiry">
 
+const TABLE_WINDOW_THRESHOLD = 80
+const TABLE_EAGER_ROWS = 28
+const TABLE_PLACEHOLDER_STYLE = { height: "44px", contain: "layout style" } as const
+
 export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
@@ -25,6 +30,7 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
   const fx = useLiveRates()
   const [sortCol, setSortCol] = useState<SortField>("default")
   const [descending, setDescending] = useState(true)
+  const [fullDoc, setFullDoc] = useState(false)
   const isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
 
   const toggleSort = (col: SortField) => {
@@ -36,6 +42,10 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
     () => sortFleet(nodes, sortCol, descending ? -1 : 1, targetCurrency),
     [nodes, sortCol, descending, targetCurrency, fx.updatedAt],
   )
+  const windowed = ordered.length > TABLE_WINDOW_THRESHOLD && !fullDoc
+  useEffect(() => watchFullDocument(windowed, () => setFullDoc(true)), [windowed])
+  const observer = useMemo(() => (windowed ? slotObserver(84) : null), [windowed])
+  useEffect(() => () => observer?.disconnect(), [observer])
 
   const columns: [SortField | null, string, string?][] = [
     ["name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5"],
@@ -59,8 +69,8 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
 
   return surfaceBox({ className: "overflow-x-auto" },
     <MatrixTable wide columns={headers}>
-      {ordered.map((node) => (
-        <FleetTableRow key={node.id} node={node} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
+      {ordered.map((node, index) => (
+        <FleetTableRow key={node.id} node={node} eager={index < TABLE_EAGER_ROWS} observer={observer} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
           isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
       ))}
     </MatrixTable>,
@@ -71,18 +81,33 @@ const cellSpacing = { os: "px-2 py-2 text-muted-foreground max-lg:hidden", first
 const reading = (className: string, value: preact.ComponentChildren) =>
   <td className={cn("tnum px-2.5 py-2", className)}>{value}</td>
 
-const FleetTableRow = memo(function FleetTableRow({ node, spanCount, showBilling, targetCurrency, isEn, isJa, onOpen, onShare, onWarmDetail }: {
-  node: Node; spanCount: number; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean
+const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanCount, showBilling, targetCurrency, isEn, isJa, onOpen, onShare, onWarmDetail }: {
+  node: Node; eager: boolean; observer: ReturnType<typeof slotObserver> | null; spanCount: number; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
   const [expanded, setExpanded] = useState(false)
+  const [near, setNear] = useState(eager || !observer)
+  const slotRef = useRef<HTMLTableRowElement | null>(null)
+  useEffect(() => {
+    if (!observer) { setNear(true); return }
+    const el = slotRef.current
+    if (!el) return
+    return observer.watch(el, (visible) => setNear(visible))
+  }, [observer])
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
+  if (observer && !near && !expanded) {
+    return (
+      <tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true">
+        <td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} />
+      </tr>
+    )
+  }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
   const bars = resourceBars(node, live)
 
   return (
     <>
-      <tr tabIndex={0} aria-expanded={expanded} onPointerEnter={onWarmDetail} onClick={toggle}
+      <tr ref={slotRef} tabIndex={0} aria-expanded={expanded} onPointerEnter={onWarmDetail} onClick={toggle}
         onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), toggle())}
         className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), expanded && "bg-accent/40")}>
         <td className={cellSpacing.first}>

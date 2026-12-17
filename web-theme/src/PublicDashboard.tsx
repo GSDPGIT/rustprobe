@@ -66,6 +66,23 @@ const rankRegions = (index: Map<string, Node[]>) => [...index].sort(([a, x], [b,
 
 const names = (items?: { name: string }[]) => items?.map(item => item.name).join(" ")
 
+const searchIndexCache = new WeakMap<Node, { lang: string; text: string }>()
+
+function nodeSearchText(n: Node, lang: string): string {
+  const cached = searchIndexCache.get(n)
+  if (cached && cached.lang === lang) return cached.text
+  const { metrics: m, country, name, group, os, virt, cpu_name, public_remark, remark } = n
+  const text = [
+    name, group, country, countryDisplayName(country, "zh-CN"), countryDisplayName(country, lang),
+    os, virt, cpu_name, public_remark, remark, names(m?.gpus), names(m?.containers),
+    m?.routes?.map(r => `${r.carrier} ${r.line} ${r.detail}`).join(" "),
+    m?.unlocks?.filter(u => u.status === "ok" || u.status === "org").map(u => `${u.service} ${u.region}`).join(" "),
+    names(m?.services),
+  ].join(" ").toLowerCase()
+  searchIndexCache.set(n, { lang, text })
+  return text
+}
+
 function useQuickSearch(enabled: boolean) {
   const field = useRef<HTMLInputElement>(null)
   const focus = useCallback((event: KeyboardEvent) => {
@@ -224,15 +241,7 @@ export const App = () => {
       if (stFilter === "online" && !n.online) return false
       if (stFilter === "offline" && n.online) return false
       if (stFilter === "expiring") { const d = expiresIn(n); if (d === null || d > 7) return false }
-      if (!needle) return true
-      const { metrics: m, country, name, group, os, virt, cpu_name, public_remark, remark } = n
-      return [
-        name, group, country, countryDisplayName(country, "zh-CN"), countryDisplayName(country, lang),
-        os, virt, cpu_name, public_remark, remark, names(m?.gpus), names(m?.containers),
-        m?.routes?.map(r => `${r.carrier} ${r.line} ${r.detail}`).join(" "),
-        m?.unlocks?.filter(u => u.status === "ok" || u.status === "org").map(u => `${u.service} ${u.region}`).join(" "),
-        names(m?.services),
-      ].join(" ").toLowerCase().includes(needle)
+      return !needle || nodeSearchText(n, lang).includes(needle)
     })
     const direction = (sortBy === "expiry") === asc ? -1 : 1
     return sortFleet(hits, sortBy, direction, currency)

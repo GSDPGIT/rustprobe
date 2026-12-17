@@ -411,6 +411,7 @@ impl ConnState {
             Err(err) => {
                 if batch.len() > PING_RETRY_CAP {
                     let drop_count = batch.len() - PING_RETRY_CAP;
+                    crate::api::integrations::record_ping_samples_dropped(drop_count);
                     warn!("node {node_id}: ping retry buffer overflowed, dropping {drop_count} oldest samples");
                     batch.drain(..drop_count);
                 }

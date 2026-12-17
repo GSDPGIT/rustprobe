@@ -95,6 +95,7 @@ pub(crate) use access_store::SessionGrant;
 pub(crate) use integrations::Heartbeat;
 pub(crate) use probes::{NodeHistory, ProbeOrigin};
 pub(crate) use latency_grid::ProbeScope;
+pub(crate) use telemetry::verify_metric_chunk;
 
 // Shared storage vocabulary for domain queries. Keep individual models and
 // domain-specific operations explicit in the owning module.
@@ -375,6 +376,7 @@ impl ReportJournal {
         writer.execute_batch("COMMIT")
             .inspect(|_| { self.errors.succeeded(); })
             .inspect_err(|err| {
+                crate::api::integrations::record_report_commit_failure();
                 self.errors.failed(err.sqlite_error_code(), err);
                 let _ = writer.execute_batch("ROLLBACK");
                 self.invalidate();

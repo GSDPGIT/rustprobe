@@ -459,6 +459,8 @@ struct VerifiedBackup {
     format: &'static str,
     bytes: u64,
     sha256: String,
+    chunks_checked: u64,
+    corrupt_chunks: u64,
 }
 
 fn open_backup(
@@ -496,8 +498,13 @@ fn open_backup(
     drop(output);
     crate::db::Db::check_offline_backup(staged, key)?;
     let digest = input.into_inner();
-    let verification =
-        VerifiedBackup { format: version, bytes: digest.bytes, sha256: hex::encode(digest.hash.finalize()) };
+    let verification = VerifiedBackup {
+        format: version,
+        bytes: digest.bytes,
+        sha256: hex::encode(digest.hash.finalize()),
+        chunks_checked: 0,
+        corrupt_chunks: 0,
+    };
     Ok((verification, key))
 }
 
@@ -520,7 +527,33 @@ fn verify_in(
     legacy_key: Option<&Path>,
 ) -> Result<VerifiedBackup> {
     let scratch = ScratchDir::new(temp)?;
-    let (verification, _) = open_backup(archive, &scratch.0.join("verify.db"), passphrase, legacy_key)?;
+    let staged = scratch.0.join("verify.db");
+    let (mut verification, _) = open_backup(archive, &staged, passphrase, legacy_key)?;
+    let conn = rusqlite::Connection::open(&staged)?;
+    let mut stmt = conn.prepare("SELECT node_id, hour_ts, samples, data FROM metric_chunk ORDER BY node_id, hour_ts")?;
+    let mut rows = stmt.query([])?;
+    let mut bad_locs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let node_id: i64 = row.get(0)?;
+        let hour_ts: i64 = row.get(1)?;
+        let samples: i64 = row.get(2)?;
+        let blob = row.get_ref(3)?.as_blob()?;
+        verification.chunks_checked += 1;
+        if crate::db::verify_metric_chunk(hour_ts, samples, blob).is_err() {
+            verification.corrupt_chunks += 1;
+            if bad_locs.len() < 10 {
+                bad_locs.push(format!("node={node_id} hour={hour_ts}"));
+            }
+        }
+    }
+    if verification.corrupt_chunks > 0 {
+        bail!(
+            "备份归档检测到 {}/{} 个损坏的 TSDB 块（样本定位：{}）",
+            verification.corrupt_chunks,
+            verification.chunks_checked,
+            bad_locs.join(", ")
+        );
+    }
     Ok(verification)
 }
 

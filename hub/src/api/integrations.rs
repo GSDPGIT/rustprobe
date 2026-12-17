@@ -254,6 +254,31 @@ const PROM_HEADERS: &[(&str, &str, &str)] = &[
     ("rustprobe_domain_cert_days_remaining", "Remaining TLS certificate validity in days.", "gauge"),
 ];
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static REPORT_COMMIT_FAILURES: AtomicU64 = AtomicU64::new(0);
+static NOTIFY_DROPPED_QUEUE: AtomicU64 = AtomicU64::new(0);
+static NOTIFY_DROPPED_CONCURRENCY: AtomicU64 = AtomicU64::new(0);
+static NOTIFY_DROPPED_WEBPUSH: AtomicU64 = AtomicU64::new(0);
+static PING_SAMPLES_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_report_commit_failure() {
+    REPORT_COMMIT_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_notify_dropped(reason: &str) {
+    let target = match reason {
+        "queue_full" => &NOTIFY_DROPPED_QUEUE,
+        "concurrency_limit" => &NOTIFY_DROPPED_CONCURRENCY,
+        _ => &NOTIFY_DROPPED_WEBPUSH,
+    };
+    target.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_ping_samples_dropped(count: usize) {
+    PING_SAMPLES_DROPPED.fetch_add(count as u64, Ordering::Relaxed);
+}
+
 pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response {
     if !has_scope_access(&app, &headers, "metrics") {
         return answer(StatusCode::UNAUTHORIZED, "需要有效的 API Key (metrics) 或管理员登录");
@@ -271,6 +296,35 @@ pub async fn prometheus_metrics((State(app), headers): SiteRequest) -> Response 
     body.push_str("# HELP rustprobe_hub_info Hub version info.\n# TYPE rustprobe_hub_info gauge\n");
     let version = escape_prom_label(env!("CARGO_PKG_VERSION"));
     let _ = writeln!(body, "rustprobe_hub_info{{version=\"{version}\"}} 1");
+    let wal_bytes = crate::db::file_bytes(&format!("{}-wal", app.db.file()));
+    let queue_depth = app.notes.max_capacity().saturating_sub(app.notes.capacity());
+    let _ = writeln!(
+        body,
+        "# HELP rustprobe_hub_report_commit_failures_total Failed batched telemetry SQLite commits.\n\
+         # TYPE rustprobe_hub_report_commit_failures_total counter\n\
+         rustprobe_hub_report_commit_failures_total {}\n\
+         # HELP rustprobe_hub_notify_dropped_total Dropped notifications by reason.\n\
+         # TYPE rustprobe_hub_notify_dropped_total counter\n\
+         rustprobe_hub_notify_dropped_total{{reason=\"queue_full\"}} {}\n\
+         rustprobe_hub_notify_dropped_total{{reason=\"concurrency_limit\"}} {}\n\
+         rustprobe_hub_notify_dropped_total{{reason=\"webpush_full\"}} {}\n\
+         # HELP rustprobe_hub_ping_samples_dropped_total Probe samples evicted from retry buffers.\n\
+         # TYPE rustprobe_hub_ping_samples_dropped_total counter\n\
+         rustprobe_hub_ping_samples_dropped_total {}\n\
+         # HELP rustprobe_hub_wal_bytes Current SQLite WAL file size in bytes.\n\
+         # TYPE rustprobe_hub_wal_bytes gauge\n\
+         rustprobe_hub_wal_bytes {}\n\
+         # HELP rustprobe_hub_notify_queue_depth Pending notifications queued for delivery.\n\
+         # TYPE rustprobe_hub_notify_queue_depth gauge\n\
+         rustprobe_hub_notify_queue_depth {}",
+        REPORT_COMMIT_FAILURES.load(Ordering::Relaxed),
+        NOTIFY_DROPPED_QUEUE.load(Ordering::Relaxed),
+        NOTIFY_DROPPED_CONCURRENCY.load(Ordering::Relaxed),
+        NOTIFY_DROPPED_WEBPUSH.load(Ordering::Relaxed),
+        PING_SAMPLES_DROPPED.load(Ordering::Relaxed),
+        wal_bytes,
+        queue_depth,
+    );
     for (name, help, kind) in PROM_HEADERS {
         let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}");
     }

@@ -378,6 +378,7 @@ pub fn send(app: &App, note: Note) -> bool {
     match app.notes.try_send(note.at(crate::unix_now())) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(dropped)) => {
+            crate::api::integrations::record_notify_dropped("queue_full");
             warn!("notification queue is full; dropped {:?}", dropped.title);
             false
         }
@@ -461,10 +462,12 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     while let Some(note) = inbox.recv().await.map(Arc::new) {
         let push_heading = format!("[{}] {}", site_title(&app), note.title);
         if push_tx.try_send((push_heading, Arc::clone(&note))).is_err() {
+            crate::api::integrations::record_notify_dropped("webpush_full");
             warn!("Web Push queue is full; dropped an administrator notification");
         }
         for target in resolve_targets(&app, &note) {
             let Ok(permit) = WORK_SLOTS.try_acquire() else {
+                crate::api::integrations::record_notify_dropped("concurrency_limit");
                 warn!("{} alert {:?} dropped: delivery concurrency limit reached", target.label, note.title);
                 let err = Err(SendErr {
                     retryable: false,

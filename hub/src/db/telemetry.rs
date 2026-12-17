@@ -50,7 +50,7 @@ fn hour_start(ts: i64) -> i64 {
     ts.div_euclid(3_600) * 3_600
 }
 
-fn verify_metric_chunk(hour_ts: i64, expected_count: i64, blob: &[u8]) -> Result<Vec<MetricSample>> {
+pub(crate) fn verify_metric_chunk(hour_ts: i64, expected_count: i64, blob: &[u8]) -> Result<Vec<MetricSample>> {
     let rows = decode_chunk(blob)?;
     if expected_count <= 0 || rows.len() as i64 != expected_count {
         anyhow::bail!("invalid metric chunk row count");
@@ -499,9 +499,18 @@ impl Db {
         let bound = archive_bound(&db, cutoff)?;
         let first: Option<i64> = scalar(&db, "SELECT MIN(ts) FROM metric WHERE node_id = ?1", [node])?;
         let Some(start) = first.filter(|&ts| ts < bound) else { return Ok(Vec::new()) };
-        read_rows(&db, "SELECT hour_ts FROM metric_chunk
-            WHERE node_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3 ORDER BY hour_ts",
-            [node, hour_start(start), bound], |row| row.get(0))
+        read_rows(
+            &db,
+            "SELECT c.hour_ts FROM metric_chunk c
+             WHERE c.node_id = ?1 AND c.hour_ts >= ?2 AND c.hour_ts < ?3
+               AND EXISTS (
+                 SELECT 1 FROM metric m
+                 WHERE m.node_id = c.node_id AND m.ts >= c.hour_ts AND m.ts < c.hour_ts + 3600
+               )
+             ORDER BY c.hour_ts",
+            [node, hour_start(start), bound],
+            |row| row.get(0),
+        )
     }
 
     fn compact_hour(tx: &Connection, node: i64, hour: i64) -> Result<Option<usize>> {
@@ -805,6 +814,16 @@ scenarios! {
             let conn = db.conn();
             assert!(!matches_archive(&conn, node, 0, &samples[..1])?);
             assert!(matches_archive(&conn, node, 0, &samples)?);
+            drop(conn);
+
+            // G4: archived_hours skips already-compacted hours even when an older hour retains raw rows
+            let conn = db.conn();
+            conn.execute("INSERT INTO metric_chunk VALUES (?1, 0, 2, ?2)", params![node, encode_chunk(&samples)?])?;
+            let next_hour = [3660, 3720].map(|ts| MetricSample { ts, ..Default::default() });
+            conn.execute("INSERT INTO metric_chunk VALUES (?1, 3600, 2, ?2)", params![node, encode_chunk(&next_hour)?])?;
+            drop(conn);
+            db.roll_up(10_800, 30)?;
+            assert_eq!(db.archived_hours(node, 7200)?, vec![0]);
         }
     }
 }

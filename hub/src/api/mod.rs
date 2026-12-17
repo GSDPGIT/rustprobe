@@ -2,7 +2,7 @@
 
 pub(crate) mod endpoint;
 mod guard;
-mod integrations;
+pub(crate) mod integrations;
 mod live_ws;
 mod nodes;
 mod probes;
