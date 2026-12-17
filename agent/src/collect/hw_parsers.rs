@@ -30,7 +30,7 @@ pub(super) fn working_set((raw, stat): (&str, &str)) -> Option<(u64, u64)> {
             ("active_file", Some(n)) => active = n,
             ("slab_reclaimable", Some(n)) => slab = n,
             ("shmem", Some(n)) => shared = n,
-            _ => {}
+            _ => (),
         }
     }
     let reclaim = pages.unwrap_or_else(|| inactive.saturating_add(active)).saturating_add(slab).saturating_sub(shared);
@@ -115,9 +115,9 @@ impl<'de> serde::de::Visitor<'de> for DockerInventory {
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut rows: A) -> Result<Inventory, A::Error> {
         let mut visible = Vec::new();
-        let (mut running, mut total) = (0, 0);
+        let (mut running, mut total) = (0u64, 0u64);
         while let Some(mut row) = rows.next_element::<RawContainer>()? {
-            total += 1;
+            total = total.saturating_add(1);
             let state = row.state.trim();
             running += u64::from(state.eq_ignore_ascii_case("running"));
             if row.name.is_empty() {
@@ -159,21 +159,19 @@ fn numbered(name: &str, prefix: &str) -> bool {
 
 // Sort names before reading attributes; only successful readings count towards the cap.
 pub(super) fn devices<T>(
-    root: &Path,
+    base: &Path,
     accept: impl Fn(&str) -> bool,
     limit: usize,
     mut read: impl FnMut(String, &Path) -> Option<T>,
 ) -> Vec<T> {
-    let mut names: Vec<_> = child_names(root)
-        .filter(|name| accept(name))
-        .collect();
-    names.sort_unstable();
-    let mut path = root.to_owned();
+    let mut names: Vec<_> = child_names(base).filter(|name| accept(name)).collect();
+    names.sort();
+    let mut path = base.to_owned();
     let probe = |name: String| {
         path.push(&name);
-        let result = read(name, &path);
+        let item = read(name, &path);
         path.pop();
-        result
+        item
     };
     names.into_iter().filter_map(probe).take(limit).collect()
 }
@@ -189,7 +187,7 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path, remaining: usize) -> Vec<GpuInfo>
             let label = match read_trimmed(dev.join("vendor"))?.to_ascii_lowercase().as_str() {
                 "0x1002" => "AMD GPU",
                 "0x8086" => "Intel GPU",
-                _ => return None,
+                _ => return Option::None,
             };
             let counter = |key: &str| number::<u64>(&dev.join(key));
             let busy = counter("gpu_busy_percent").or_else(|| {
@@ -214,13 +212,13 @@ pub(super) fn scan_drm_gpus_in(sys_drm: &Path, remaining: usize) -> Vec<GpuInfo>
 }
 
 pub(super) fn gpu_sample(
-    name: impl Into<String>,
+    label: impl Into<String>,
     usage: f64,
     (used, total): (u64, u64),
     (temp, power_w): (Option<f64>, Option<f64>),
 ) -> GpuInfo {
     GpuInfo {
-        name: name.into(),
+        name: label.into(),
         util: round2_f64(usage.clamp(0.0, 100.0)),
         mem_used: used.min(total),
         mem_total: total,
@@ -244,7 +242,7 @@ fn temperature(dir: &Path) -> Option<f64> {
 fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
     let mut temp = None;
     let mut power = None;
-    for dir in children(root).map(|sensor| sensor.path()) {
+    'hwmon: for dir in children(root).map(|sensor| sensor.path()) {
         temp = temp.or_else(|| temperature(&dir));
         power = power.or_else(|| {
             let raw =
@@ -252,7 +250,7 @@ fn scan_hwmon_temp_and_power(root: &Path) -> (Option<f64>, Option<f64>) {
             watts(raw as f64 / 1_000_000.0)
         });
         if temp.is_some() && power.is_some() {
-            break;
+            break 'hwmon;
         }
     }
     (temp, power)
@@ -268,25 +266,18 @@ pub(super) fn parse_nvidia_proc_info(text: &str) -> Option<String> {
 
 /// Parses `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`.
 pub(super) fn parse_nvidia_smi_csv(text: &str) -> Vec<GpuInfo> {
-    let mib = |field: &str| {
-        field
-            .parse::<u64>()
-            .unwrap_or_default()
-            .saturating_mul(1024 * 1024)
+    let mib = |field: &str| field.parse::<u64>().unwrap_or_default().saturating_mul(1024 * 1024);
+    let parse_row = |row: &str| {
+        let mut fields = row.split(',').map(str::trim);
+        let name = fields.next().filter(|name| !name.is_empty())?;
+        let usage = fields.next()?.parse().unwrap_or_default();
+        let used = mib(fields.next()?);
+        let total = mib(fields.next()?);
+        let mut reading = || fields.next()?.parse::<f64>().ok();
+        let sensors = (reading().and_then(celsius), reading().and_then(watts));
+        Some(gpu_sample(name, usage, (used, total), sensors))
     };
-    text.lines()
-        .filter_map(|row| {
-            let mut fields = row.split(',').map(str::trim);
-            let name = fields.next().filter(|name| !name.is_empty())?;
-            let usage = fields.next()?.parse().unwrap_or_default();
-            let used = mib(fields.next()?);
-            let total = mib(fields.next()?);
-            let mut reading = || fields.next()?.parse::<f64>().ok();
-            let sensors = (reading().and_then(celsius), reading().and_then(watts));
-            Some(gpu_sample(name, usage, (used, total), sensors))
-        })
-        .take(MAX_GPUS)
-        .collect()
+    text.lines().filter_map(parse_row).take(MAX_GPUS).collect()
 }
 
 /// Non-blocking unprivileged NVMe health/model/temp scan via `/sys/class/nvme`.
@@ -330,7 +321,7 @@ pub(super) fn scan_nvme_sysfs_in(sys_nvme: &Path) -> Vec<SmartInfo> {
 macro_rules! smart_readings {
     ($($node:ident { $($key:ident: $kind:ty,)+ })+) => {
         $(
-            #[derive(Default, Deserialize)]
+            #[derive(Debug, Default, Deserialize)]
             struct $node {
                 $($key: Option<$kind>,)+
             }
@@ -360,13 +351,13 @@ smart_readings! {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
 struct AtaAttributes {
     table: Vec<AtaAttrRow>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct AtaAttrRow {
     id: u32,
     value: Option<u64>,
@@ -403,7 +394,7 @@ pub(super) fn parse_smartctl_json(device: &str, json_bytes: &[u8]) -> Option<Sma
             177 | 202 | 231 | 233 if wear_pct.is_none() => {
                 wear_pct = attr.value.filter(|&v| v <= 100).map(|remaining| 100 - remaining as u8);
             }
-            _ => {}
+            _ => (),
         }
     }
 
@@ -434,16 +425,16 @@ fn number<T: std::str::FromStr>(path: &Path) -> Option<T> {
 }
 
 scenarios! {
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
     @check {
         streamed_inventory_keeps_stable_prefix_and_checks_the_tail {
-            use serde_json::json;
+            use serde_json::json as row_json;
 
             let mut rows: Vec<_> = (0..40).rev().map(|i| {
-                json!({"Id": i.to_string(), "Names": ["/same"], "State": " RUNNING "})
+                row_json!({"Id": i.to_string(), "Names": ["/same"], "State": " RUNNING "})
             }).collect();
-            rows.push(json!({"Id": "abcdefghijklm", "Names": [" /", ""]}));
-            rows.push(json!({"State": "running"}));
+            rows.push(row_json!({"Id": "abcdefghijklm", "Names": [" /", ""]}));
+            rows.push(row_json!({"State": "running"}));
             let parse = |rows: &[_]| parse_containers_json(&serde_json::to_vec(rows).unwrap());
             let (running, total, visible) = parse(&rows).unwrap();
             assert_eq!((running, total, visible.len()), (41, 42, 32));
@@ -452,7 +443,7 @@ scenarios! {
             assert_eq!(visible[1].id, "39");
             assert_eq!(visible[31].id, "9");
 
-            rows.push(json!({"Names": [5]}));
+            rows.push(row_json!({"Names": [5]}));
             assert!(parse(&rows).is_none());
             assert!(parse_containers_json(b"[] trailing").is_none());
         }
@@ -467,11 +458,11 @@ scenarios! {
             let half = json.len() / 2;
             let part1 = &json[..half];
             let part2 = &json[half..];
-            let mut raw_http = format!(
+            let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
                 part1.len()
-            )
-            .into_bytes();
+            );
+            let mut raw_http = head.into_bytes();
             raw_http.extend_from_slice(part1);
             raw_http.extend_from_slice(format!("\r\n{:x}\r\n", part2.len()).as_bytes());
             raw_http.extend_from_slice(part2);

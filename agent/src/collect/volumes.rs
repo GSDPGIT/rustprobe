@@ -3,8 +3,8 @@ use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 // Use the same width-normalized statvfs counters on Linux and BSD.
 // Dataset capacity excludes reserved blocks; disk usage does not.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug)]
+#[cfg(target_family = "unix")]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct VolumeStat {
     pub(super) used: u64,
     pub(super) avail: u64,
@@ -14,7 +14,7 @@ pub(super) struct VolumeStat {
     pub(super) fsid: u64,
 }
 
-#[cfg(unix)]
+#[cfg(target_family = "unix")]
 impl VolumeStat {
     pub(super) fn read(mount: &str) -> Option<Self> {
         let raw = rustix::fs::statvfs(mount).ok()?;
@@ -51,15 +51,19 @@ pub(super) fn pool_of(device: &str) -> &str {
 }
 
 pub(super) fn mount_path(raw: &str) -> Cow<'_, str> {
-    if raw.contains("\\040") { raw.replace("\\040", " ").into() } else { raw.into() }
+    match raw.contains("\\040") {
+        true => Cow::Owned(raw.replace("\\040", " ")),
+        false => Cow::Borrowed(raw),
+    }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ZfsUsage<'a> {
     datasets: HashSet<&'a str>,
     pools: HashMap<&'a str, Pool<'a>>,
 }
 
+#[derive(Debug)]
 pub(crate) struct Pool<'a> {
     pub(super) mount: Cow<'a, str>,
     pub(super) used: u64,
@@ -73,7 +77,7 @@ impl Pool<'_> {
 }
 
 impl<'a> ZfsUsage<'a> {
-    #[cfg(unix)]
+    #[cfg(target_family = "unix")]
     pub(crate) fn from_mounts(table: &'a str) -> Self {
         let mut usage = Self::default();
         for (device, path, kind) in iter_mount_entries(table) {
@@ -91,22 +95,21 @@ impl<'a> ZfsUsage<'a> {
     // Datasets share free space. Count the first mount of each dataset,
     // sum the used bytes, and keep one free-space reading per pool.
     pub fn record(&mut self, device: &'a str, path: &'a str, stat: impl FnOnce(&str) -> Option<(u64, u64)>) {
-        if device.contains('@') || !self.datasets.insert(device) {
-            return;
-        }
-        let mount = mount_path(path);
-        let Some((used, available)) = stat(&mount) else { return };
-        use std::collections::hash_map::Entry;
-        match self.pools.entry(pool_of(device)) {
-            Entry::Vacant(slot) => {
-                slot.insert(Pool { mount, used, available });
-            }
-            Entry::Occupied(mut slot) => {
-                let pool = slot.get_mut();
-                pool.used = pool.used.saturating_add(used);
-                pool.available = pool.available.max(available);
-                if mount.len() < pool.mount.len() {
-                    pool.mount = mount;
+        if !device.contains('@') && self.datasets.insert(device) {
+            let mount = mount_path(path);
+            let Some((used, available)) = stat(&mount) else { return };
+            use std::collections::hash_map::Entry;
+            match self.pools.entry(pool_of(device)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Pool { mount, used, available });
+                }
+                Entry::Occupied(mut slot) => {
+                    let pool = slot.get_mut();
+                    pool.used = pool.used.saturating_add(used);
+                    pool.available = pool.available.max(available);
+                    if mount.len() < pool.mount.len() {
+                        pool.mount = mount;
+                    }
                 }
             }
         }

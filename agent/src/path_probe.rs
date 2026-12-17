@@ -40,13 +40,13 @@ const ROUND: Duration = Duration::from_secs(29);
 const SAMPLE_CHUNK: usize = 8192;
 const DOMAIN: &[u8] = b"RustProbe path measurement v1";
 
-#[derive(Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct TargetCapability {
     pub id: String,
     pub download: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct Capability {
     alias: String,
     targets: Vec<TargetCapability>,
@@ -56,12 +56,13 @@ pub(crate) struct Capability {
 // identical route fields without accepting the other envelope's identity.
 macro_rules! path_envelope {
     ($vis:vis $name:ident, $identity:ident) => {
-        #[derive(Deserialize, Serialize)]
-        #[serde(deny_unknown_fields)]
+        #[derive(Debug, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields, rename_all = "snake_case")]
         $vis struct $name {
             $vis $identity: String,
             route: Vec<String>,
-            target: String,
+            #[serde(rename = "target")]
+            dest: String,
             mode: String,
         }
     };
@@ -89,7 +90,7 @@ macro_rules! faults {
             fn from_code(number: u64) -> Option<Self> {
                 match number {
                     $($code => Some(Self::$variant),)+
-                    _ => None,
+                    _ => Option::None,
                 }
             }
         }
@@ -107,13 +108,13 @@ faults! {
     8 => BadRequest: "bad_request",
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct Report {
     pub id: String,
     pub result: Measurement,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub(crate) struct Measurement {
     end_to_end_us: Option<u64>,
     exit_rtt_us: Option<u64>,
@@ -132,20 +133,20 @@ impl Measurement {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct Config {
     alias: String,
     listen: Vec<SocketAddr>,
-    #[serde(default)]
+    #[serde(default = "Default::default")]
     allow_public: bool,
     #[serde(default, deserialize_with = "decode_peers")]
     peers: HashMap<String, PeerConfig>,
-    #[serde(default)]
+    #[serde(default = "Default::default")]
     targets: ExitTargets,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum PeerConfig {
     Legacy { address: SocketAddr, source: IpAddr, allow_from: Option<IpAddr>, key: String },
@@ -154,7 +155,8 @@ enum PeerConfig {
 
 impl PeerConfig {
     fn into_links(self) -> (Vec<PeerLink>, String) {
-        match self {
+        let cfg = self;
+        match cfg {
             Self::Legacy { address, source, allow_from, key } => {
                 (vec![PeerLink { address, source, allow_from }], key)
             }
@@ -164,14 +166,14 @@ impl PeerConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct PeerLink {
     address: SocketAddr,
     source: IpAddr,
     allow_from: Option<IpAddr>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct Candidate {
     address: SocketAddr,
     source: IpAddr,
@@ -308,16 +310,14 @@ fn decode_config(text: &str) -> Result<(Node, Vec<SocketAddr>)> {
         peers.insert(alias, Peer { candidates, key: hmac::Key::new(hmac::HMAC_SHA256, &secret) });
     }
 
-    Ok((
-        Node {
-            alias: config.alias,
-            peers,
-            exit: config.targets,
-            active: Semaphore::new(1),
-            last_download: Mutex::new(None),
-        },
-        config.listen,
-    ))
+    let node = Node {
+        alias: config.alias,
+        peers,
+        exit: config.targets,
+        active: Semaphore::new(1),
+        last_download: Mutex::new(None),
+    };
+    Ok((node, config.listen))
 }
 
 pub(crate) async fn open(path: &Path, optional: bool) -> Result<Option<Service>> {
@@ -330,7 +330,7 @@ pub(crate) async fn open(path: &Path, optional: bool) -> Result<Option<Service>>
     let file = {
         let mut options = std::fs::File::options();
         options.read(true);
-        #[cfg(unix)]
+        #[cfg(target_family = "unix")]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
@@ -339,7 +339,7 @@ pub(crate) async fn open(path: &Path, optional: bool) -> Result<Option<Service>>
     };
     let actual = file.metadata()?;
     ensure!(actual.is_file(), "path probe configuration is not a regular file");
-    #[cfg(unix)]
+    #[cfg(target_family = "unix")]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let uid = actual.uid();
@@ -358,7 +358,7 @@ pub(crate) async fn open(path: &Path, optional: bool) -> Result<Option<Service>>
     let mut sockets = Vec::with_capacity(addresses.len());
     for addr in addresses {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-        #[cfg(unix)]
+        #[cfg(target_family = "unix")]
         socket.set_reuseaddr(true)?;
         socket.bind(addr).context("bind path probe listener")?;
         sockets.push(socket.listen(8)?);
@@ -381,25 +381,22 @@ fn valid_route(route: &[String], local: &str, target: &str, mode: &str) -> bool 
 }
 
 async fn accept(listener: TcpListener, node: Arc<Node>, incoming_slots: Arc<Semaphore>) {
+    use tokio::select;
     let Ok(local) = listener.local_addr() else { return };
     let mut requests = JoinSet::new();
-    loop {
-        tokio::select! {
+    while !incoming_slots.is_closed() {
+        select! {
             Some(_) = requests.join_next() => {}
-            accepted = listener.accept() => {
-                let (stream, remote) = match accepted {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        continue;
-                    }
-                };
-                let allowed = node.peers.values().any(|peer| peer.accepts(local.ip(), remote.ip()));
-                if allowed {
-                    if let Ok(permit) = Arc::clone(&incoming_slots).try_acquire_owned() {
-                        requests.spawn(serve(stream, local.ip(), remote.ip(), Arc::clone(&node), permit));
+            accepted = listener.accept() => match accepted {
+                Ok((stream, remote)) => {
+                    let allowed = node.peers.values().any(|peer| peer.accepts(local.ip(), remote.ip()));
+                    if allowed {
+                        if let Ok(permit) = Arc::clone(&incoming_slots).try_acquire_owned() {
+                            requests.spawn(serve(stream, local.ip(), remote.ip(), Arc::clone(&node), permit));
+                        }
                     }
                 }
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
     }
@@ -432,13 +429,13 @@ impl AuthInput {
 
 /// Fixed pseudorandom bytes keep compressed transports from over-reporting
 /// goodput. This generator provides test data, not cryptographic randomness.
-struct Sample {
+struct SampleStream {
     state: u64,
     word: [u8; 8],
     offset: usize,
 }
 
-impl Sample {
+impl SampleStream {
     fn for_link(key: &hmac::Key, challenge: &[u8; 32], request_mac: &[u8]) -> Self {
         let tag = AuthInput::new(3, challenge, &[request_mac]).sign(key);
         let mut seed = [0; 8];
@@ -461,7 +458,7 @@ impl Sample {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum Header {
     Latency(u64),
     Download(u32),
@@ -486,7 +483,7 @@ impl Header {
             (1, 0..=23_000_000) => Some(Self::Latency(value)),
             (2, 1..=2_097_152) => Some(Self::Download(u32::try_from(value).ok()?)),
             (3, code) => Some(Self::Error(Fault::from_code(code)?)),
-            _ => None,
+            _ => Option::None,
         }
     }
 }
@@ -496,7 +493,7 @@ struct Remote<'a> {
     key: &'a hmac::Key,
     challenge: [u8; 32],
     request_mac: [u8; 32],
-    sample: Sample,
+    sample: SampleStream,
 }
 
 pub(crate) struct Reply<'a> {
@@ -521,7 +518,7 @@ impl Reply<'_> {
         if matches!(header, Header::Download(_)) {
             self.body_start = Some(Instant::now());
         }
-        Ok(())
+        anyhow::Ok(())
     }
 
     pub(crate) async fn latency(&mut self, rtt_us: u64) -> Result<()> {
@@ -549,7 +546,7 @@ impl Reply<'_> {
             remote.socket.write_all(bytes).await?;
         }
         self.written += count;
-        Ok(())
+        anyhow::Ok(())
     }
 }
 
@@ -559,22 +556,17 @@ struct Incoming {
     request_mac: [u8; 32],
 }
 
-async fn authenticate(
-    stream: &mut TcpStream,
-    node: &Node,
-    local: IpAddr,
-    source: IpAddr,
-) -> Result<Incoming> {
+async fn authenticate(io: &mut TcpStream, node: &Node, local: IpAddr, source: IpAddr) -> Result<Incoming> {
     let mut challenge = [0; 32];
     rand::SystemRandom::new().fill(&mut challenge).map_err(|_| anyhow::anyhow!("path nonce unavailable"))?;
-    stream.write_all(&challenge).await?;
-    let count = usize::from(stream.read_u16().await?);
+    io.write_all(&challenge).await?;
+    let count = usize::from(io.read_u16().await?);
     ensure!((1..=MAX_PACKET).contains(&count), "invalid path request size");
     let mut body = [0; MAX_PACKET];
     let body = &mut body[..count];
-    stream.read_exact(body).await?;
+    io.read_exact(body).await?;
     let mut request_mac = [0; 32];
-    stream.read_exact(&mut request_mac).await?;
+    io.read_exact(&mut request_mac).await?;
     let request: Request = serde_json::from_slice(body)?;
     let peer = node.peers.get(&request.source).context("unknown path peer")?;
     ensure!(peer.accepts(local, source), "incorrect path peer address");
@@ -593,9 +585,8 @@ async fn serve(
     _slot: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
-    let Ok(Ok(incoming)) = timeout(HANDSHAKE, authenticate(&mut stream, &node, local, source)).await else {
-        return;
-    };
+    let auth = timeout(HANDSHAKE, authenticate(&mut stream, &node, local, source)).await;
+    let Ok(Ok(incoming)) = auth else { return };
     let Some(peer) = node.peers.get(&incoming.request.source) else { return };
     let mut reply = Reply {
         remote: Some(Remote {
@@ -603,18 +594,18 @@ async fn serve(
             key: &peer.key,
             challenge: incoming.challenge,
             request_mac: incoming.request_mac,
-            sample: Sample::for_link(&peer.key, &incoming.challenge, &incoming.request_mac),
+            sample: SampleStream::for_link(&peer.key, &incoming.challenge, &incoming.request_mac),
         }),
         header: None,
         written: 0,
         body_start: None,
     };
-    let Request { source, route, target, mode } = incoming.request;
+    let Request { source, route, dest, mode } = incoming.request;
     let dispatch = async {
         if route.len() >= MAX_HOPS || route.contains(&source) {
             return Err(Fault::BadRequest);
         }
-        node.dispatch(&route, &target, &mode, &mut reply).await
+        node.dispatch(&route, &dest, &mode, &mut reply).await
     };
     let result = timeout(ROUND, dispatch).await.unwrap_or(Err(Fault::Timeout));
     if let Err(fault) = result {
@@ -632,20 +623,16 @@ impl Node {
     pub(crate) async fn measure(&self, command: &Command) -> Measurement {
         let mut reply = Reply { remote: None, header: None, written: 0, body_start: None };
         let start = Instant::now();
-        if let Err(error) =
-            timeout(ROUND, self.dispatch(&command.route, &command.target, &command.mode, &mut reply))
-                .await
-                .unwrap_or(Err(Fault::Timeout))
-        {
+        let run = self.dispatch(&command.route, &command.dest, &command.mode, &mut reply);
+        if let Err(error) = timeout(ROUND, run).await.unwrap_or(Err(Fault::Timeout)) {
             return Measurement::failure(error);
         }
         match reply.header {
             Some(Header::Latency(rtt)) => {
                 let measured = micros(start);
-                let (end_to_end_us, exit_rtt_us) = if command.route.len() == 1 {
-                    (measured, rtt.min(measured))
-                } else {
-                    (measured.max(rtt), rtt)
+                let (end_to_end_us, exit_rtt_us) = match command.route.len() {
+                    1 => (measured, rtt.min(measured)),
+                    _ => (measured.max(rtt), rtt),
                 };
                 Measurement {
                     end_to_end_us: Some(end_to_end_us),
@@ -662,14 +649,8 @@ impl Node {
         }
     }
 
-    async fn dispatch(
-        &self,
-        route: &[String],
-        target: &str,
-        mode: &str,
-        output: &mut Reply<'_>,
-    ) -> Result<(), Fault> {
-        if !valid_route(route, &self.alias, target, mode) {
+    async fn dispatch(&self, route: &[String], dest: &str, mode: &str, out: &mut Reply<'_>) -> Result<(), Fault> {
+        if !valid_route(route, &self.alias, dest, mode) {
             return Err(Fault::BadRequest);
         }
         let _permit = self.active.try_acquire().map_err(|_| Fault::Busy)?;
@@ -681,22 +662,19 @@ impl Node {
             *last = Some(Instant::now());
         }
         let Some(next) = route.get(1) else {
-            return self.exit.run(target, mode, output).await.map_err(|_| {
-                if output.header.is_some() {
-                    Fault::Incomplete
-                } else {
-                    Fault::ExitFailed
-                }
+            return self.exit.run(dest, mode, out).await.map_err(|_| match out.header.is_some() {
+                true => Fault::Incomplete,
+                false => Fault::ExitFailed,
             });
         };
         let peer = self.peers.get(next).ok_or(Fault::RouteUnconfigured)?;
         let request = Request {
             source: self.alias.clone(),
             route: route[1..].to_vec(),
-            target: target.to_owned(),
+            dest: dest.to_owned(),
             mode: mode.to_owned(),
         };
-        relay(peer, request, output).await
+        relay(peer, request, out).await
     }
 }
 
@@ -714,10 +692,8 @@ async fn connect(candidate: &Candidate) -> std::io::Result<TcpStream> {
 
 async fn receive_challenge(stream: &mut TcpStream) -> std::result::Result<[u8; 32], Fault> {
     let mut challenge = [0; 32];
-    timeout(CHALLENGE_TIMEOUT, stream.read_exact(&mut challenge))
-        .await
-        .map_err(|_| Fault::PeerUnreachable)?
-        .map_err(|_| Fault::PeerUnreachable)?;
+    let read = timeout(CHALLENGE_TIMEOUT, stream.read_exact(&mut challenge)).await;
+    read.map_err(|_| Fault::PeerUnreachable)?.map_err(|_| Fault::PeerUnreachable)?;
     Ok(challenge)
 }
 
@@ -755,10 +731,8 @@ async fn relay(peer: &Peer, request: Request, output: &mut Reply<'_>) -> Result<
         let request_mac =
             send_request(&mut stream, &peer.key, challenge, &request).await.map_err(|_| Fault::PeerAuth)?;
         let mut packet = [0; 41];
-        timeout(ROUND, stream.read_exact(&mut packet))
-            .await
-            .map_err(|_| Fault::Timeout)?
-            .map_err(|_| Fault::PeerAuth)?;
+        let read = timeout(ROUND, stream.read_exact(&mut packet)).await;
+        read.map_err(|_| Fault::Timeout)?.map_err(|_| Fault::PeerAuth)?;
         let (data, tag) = packet.split_at(9);
         let data: [u8; 9] = data.try_into().map_err(|_| Fault::PeerAuth)?;
         let tag: &[u8; 32] = tag.try_into().map_err(|_| Fault::PeerAuth)?;
@@ -774,7 +748,7 @@ async fn relay(peer: &Peer, request: Request, output: &mut Reply<'_>) -> Result<
                 output.download(bytes).await.map_err(|_| Fault::Incomplete)?;
                 let mut remaining = usize::try_from(bytes).map_err(|_| Fault::Incomplete)?;
                 let mut buf = [0; SAMPLE_CHUNK];
-                let mut sample = Sample::for_link(&peer.key, &challenge, request_mac.as_ref());
+                let mut sample = SampleStream::for_link(&peer.key, &challenge, request_mac.as_ref());
                 while remaining > 0 {
                     let span = remaining.min(buf.len());
                     let count = stream.read(&mut buf[..span]).await.map_err(|_| Fault::Incomplete)?;
@@ -784,7 +758,7 @@ async fn relay(peer: &Peer, request: Request, output: &mut Reply<'_>) -> Result<
                     output.forward_sample(&mut buf[..count]).await.map_err(|_| Fault::Incomplete)?;
                     remaining -= count;
                 }
-                Ok(())
+                Result::Ok(())
             }
             _ => Err(Fault::PeerAuth),
         };

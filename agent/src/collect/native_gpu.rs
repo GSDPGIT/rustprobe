@@ -16,14 +16,14 @@ type Device = *mut c_void;
 type Lifecycle = unsafe extern "C" fn() -> Status;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Utilization {
     gpu: c_uint,
     memory: c_uint,
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Memory {
     total: c_ulonglong,
     free: c_ulonglong,
@@ -63,10 +63,8 @@ impl Library {
             use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
             unsafe { GetProcAddress(self.0, symbol.as_ptr().cast()) }? as *mut c_void
         };
-        if address.is_null() || size_of::<T>() != size_of::<*mut c_void>() {
-            return None;
-        }
-        Some(unsafe { ptr::read((&raw const address).cast::<T>()) })
+        (!address.is_null() && size_of::<T>() == size_of::<*mut c_void>())
+            .then(|| unsafe { ptr::read((&raw const address).cast::<T>()) })
     }
 }
 
@@ -149,10 +147,9 @@ impl Nvml {
         // Reserve a trailing NUL even for drivers that fill the entire buffer.
         let mut label = [0 as c_char; 97];
         let capacity = if cfg!(windows) { 96 } else { 95 };
-        let name = if unsafe { (self.name)(handle, label.as_mut_ptr(), capacity) } == 0 {
-            unsafe { CStr::from_ptr(label.as_ptr()) }.to_string_lossy().trim().to_owned()
-        } else {
-            format!("NVIDIA GPU {index}")
+        let name = match unsafe { (self.name)(handle, label.as_mut_ptr(), capacity) } {
+            0 => unsafe { CStr::from_ptr(label.as_ptr()) }.to_string_lossy().trim().to_owned(),
+            _ => format!("NVIDIA GPU {index}"),
         };
         let mut load = Utilization::default();
         let mut ram = Memory::default();

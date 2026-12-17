@@ -23,14 +23,14 @@ const LATENCY_TIMEOUT: Duration = Duration::from_secs(3);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(12);
 const CLOUDFLARE_DOWNLOAD: &str = "https://speed.cloudflare.com/__down?bytes=2097152";
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ExitTargets(BTreeMap<String, LocalTarget>);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct LocalTarget {
-    #[serde(deserialize_with = "parse_host")]
-    host: String,
+    #[serde(rename = "host", deserialize_with = "parse_host")]
+    addr: String,
     #[serde(default, rename = "download_url", deserialize_with = "parse_download")]
     download: Option<DownloadUrl>,
 }
@@ -91,11 +91,9 @@ impl ExitTargets {
             TargetCapability { id: "google".into(), download: false },
             TargetCapability { id: "cloudflare".into(), download: true },
         ];
-        available.extend(
-            self.0
-                .iter()
-                .map(|(id, target)| TargetCapability { id: id.clone(), download: target.download.is_some() }),
-        );
+        for (id, target) in &self.0 {
+            available.push(TargetCapability { id: id.clone(), download: target.download.is_some() });
+        }
         available
     }
 
@@ -105,11 +103,10 @@ impl ExitTargets {
                 let host = match target {
                     "google" => "8.8.8.8",
                     "cloudflare" => "1.1.1.1",
-                    alias => self.0.get(alias).map(|target| target.host.as_str()).ok_or(ExitError::Target)?,
+                    alias => self.0.get(alias).map(|target| target.addr.as_str()).ok_or(ExitError::Target)?,
                 };
-                let rtt_us = tokio::time::timeout(LATENCY_TIMEOUT, latency(host))
-                    .await
-                    .map_err(|_| ExitError::Timeout)??;
+                let timed = tokio::time::timeout(LATENCY_TIMEOUT, latency(host)).await;
+                let rtt_us = timed.map_err(|_| ExitError::Timeout)??;
                 output.latency(rtt_us).await?;
             }
             "download" => {
@@ -125,17 +122,16 @@ impl ExitTargets {
                         .and_then(|target| target.download.as_ref())
                         .ok_or(ExitError::Target)?,
                 };
-                tokio::time::timeout(DOWNLOAD_TIMEOUT, sample_download(url, output))
-                    .await
-                    .map_err(|_| ExitError::Timeout)??;
+                let timed = tokio::time::timeout(DOWNLOAD_TIMEOUT, sample_download(url, output)).await;
+                timed.map_err(|_| ExitError::Timeout)??;
             }
             _ => return Err(ExitError::Target.into()),
         }
-        Ok(())
+        anyhow::Ok(())
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum ExitError {
     Target,
     Resolution,
@@ -164,6 +160,7 @@ impl std::error::Error for ExitError {}
 
 // Validate and render the request once per configured target. Numeric
 // addresses are intentionally resolved and checked again on each sample.
+#[derive(Debug, Clone)]
 struct DownloadUrl {
     endpoint: (String, u16),
     request: String,
@@ -240,16 +237,14 @@ async fn public_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, Exit
     // Resolve the absolute name, then give the connector a numeric address so
     // there is no second DNS query after the address checks.
     let name = format!("{host}.");
-    let resolved = tokio::time::timeout(LOCATE_TIMEOUT, tokio::net::lookup_host((name.as_str(), port)))
-        .await
-        .map_err(|_| ExitError::Timeout)?
-        .map_err(|_| ExitError::Resolution)?;
+    let lookup = tokio::time::timeout(LOCATE_TIMEOUT, tokio::net::lookup_host((name.as_str(), port))).await;
+    let resolved = lookup.map_err(|_| ExitError::Timeout)?.map_err(|_| ExitError::Resolution)?;
     let mut addresses = Vec::with_capacity(4);
     for address in resolved.filter(|address| public_ip(address.ip()) && address.port() == port) {
         if !addresses.contains(&address) {
             addresses.push(address);
             if addresses.len() == 4 {
-                break;
+                return Ok(addresses);
             }
         }
     }
@@ -294,7 +289,7 @@ async fn sample_download(url: &DownloadUrl, output: &mut Reply<'_>) -> Result<()
         let count = body.next().await?;
         output.sample(count).await?;
     }
-    Ok(())
+    anyhow::Ok(())
 }
 
 struct Body<S> {
@@ -319,7 +314,7 @@ async fn read_line(
         return Err(ExitError::Response);
     }
     line.truncate(bytes - 2);
-    Ok(())
+    Result::Ok(())
 }
 
 impl<S: AsyncRead + Unpin> Body<S> {
@@ -335,19 +330,17 @@ impl<S: AsyncRead + Unpin> Body<S> {
         let mut room = MAX_RESPONSE_HEADER - line.len() - 2;
         let mut length = None;
         let mut chunked = false;
-        loop {
+        'headers: loop {
             read_line(&mut input, room, &mut line).await?;
             if line.is_empty() {
-                break;
+                break 'headers;
             }
             room -= line.len() + 2;
             let text = std::str::from_utf8(&line).map_err(|_| ExitError::Response)?;
             let (name, value) = text.split_once(':').ok_or(ExitError::Response)?;
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&byte))
-            {
+            let valid_name = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b));
+            if !valid_name {
                 return Err(ExitError::Response);
             }
             let value = value.trim_matches([' ', '\t']);
@@ -371,7 +364,7 @@ impl<S: AsyncRead + Unpin> Body<S> {
         }
         let limit = u64::from(MAX_DOWNLOAD_BYTES);
         let remaining = length.unwrap_or(limit).min(limit) as u32;
-        Ok(Self {
+        let body = Body {
             input,
             remaining,
             chunked,
@@ -380,7 +373,8 @@ impl<S: AsyncRead + Unpin> Body<S> {
             chunk_framing_left: MAX_CHUNK_FRAMING,
             chunk_line: Vec::new(),
             discard: [0; READ_BUFFER_BYTES],
-        })
+        };
+        Ok(body)
     }
 
     async fn next(&mut self) -> Result<usize, ExitError> {
@@ -441,19 +435,18 @@ scenarios! {
             )?;
             let capabilities: Vec<_> =
                 local.capabilities().into_iter().map(|cap| (cap.id, cap.download)).collect();
-            assert_eq!(
-                capabilities,
-                [
-                    ("google".to_owned(), false),
-                    ("cloudflare".to_owned(), true),
-                    ("first_site".to_owned(), true),
-                    ("second-1".to_owned(), false),
-                ]
-            );
-            assert_eq!(local.0["first_site"].host, "www.example.com");
+            let expected = [
+                ("google".to_owned(), false),
+                ("cloudflare".to_owned(), true),
+                ("first_site".to_owned(), true),
+                ("second-1".to_owned(), false),
+            ];
+            assert_eq!(capabilities, expected);
+            assert_eq!(local.0["first_site"].addr, "www.example.com");
             assert!(serde_json::from_str::<ExitTargets>("{}").is_ok());
+            let null_doc = "null";
             for malformed in [
-                "null",
+                null_doc,
                 "{} []",
                 r#"{"Custom":{"host":"example.com"}}"#,
                 r#"{"google":{"host":"example.com"}}"#,
@@ -463,9 +456,10 @@ scenarios! {
             ] {
                 assert!(serde_json::from_str::<ExitTargets>(malformed).is_err());
             }
-            let too_many: serde_json::Map<String, serde_json::Value> = (0..13)
-                .map(|index| (format!("custom_{index}"), serde_json::json!({"host":"example.com"})))
-                .collect();
+            let mut too_many = serde_json::Map::new();
+            for index in 0..13 {
+                too_many.insert(format!("custom_{index}"), serde_json::json!({"host":"example.com"}));
+            }
             assert!(serde_json::from_value::<ExitTargets>(serde_json::Value::Object(too_many)).is_err());
         }
 

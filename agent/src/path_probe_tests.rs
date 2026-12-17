@@ -45,15 +45,15 @@ fn command(hops: usize, mode: &str) -> Command {
     Command {
         id: "fixture".to_owned(),
         route: (0..hops).map(alias).collect(),
-        target: "cloudflare".to_owned(),
+        dest: "cloudflare".to_owned(),
         mode: mode.to_owned(),
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum FixtureResponse {
     Latency,
-    Download,
+    FullDownload,
     Partial,
     WrongMode,
     Oversized,
@@ -67,7 +67,7 @@ async fn leaf_response(listener: TcpListener, node: Arc<Node>, mode: &str, respo
     let final_index: usize = node.alias.strip_prefix("node-").unwrap().parse().unwrap();
     assert_eq!(incoming.request.source, alias(final_index - 1));
     assert_eq!(incoming.request.route, std::slice::from_ref(&node.alias));
-    assert_eq!(incoming.request.target, "cloudflare");
+    assert_eq!(incoming.request.dest, "cloudflare");
     assert_eq!(incoming.request.mode, mode);
     let peer = &node.peers[&incoming.request.source];
     let mut reply = Reply {
@@ -76,7 +76,7 @@ async fn leaf_response(listener: TcpListener, node: Arc<Node>, mode: &str, respo
             key: &peer.key,
             challenge: incoming.challenge,
             request_mac: incoming.request_mac,
-            sample: Sample::for_link(&peer.key, &incoming.challenge, &incoming.request_mac),
+            sample: SampleStream::for_link(&peer.key, &incoming.challenge, &incoming.request_mac),
         }),
         header: None,
         written: 0,
@@ -84,12 +84,11 @@ async fn leaf_response(listener: TcpListener, node: Arc<Node>, mode: &str, respo
     };
     match response {
         FixtureResponse::Latency | FixtureResponse::WrongMode => reply.latency(23_000).await.unwrap(),
-        FixtureResponse::Download | FixtureResponse::Partial => {
+        FixtureResponse::FullDownload | FixtureResponse::Partial => {
             reply.download(MAX_DOWNLOAD_BYTES).await.unwrap();
-            let to_write = if matches!(response, FixtureResponse::Partial) {
-                MAX_DOWNLOAD_BYTES / 2
-            } else {
-                MAX_DOWNLOAD_BYTES
+            let to_write = match response {
+                FixtureResponse::Partial => MAX_DOWNLOAD_BYTES / 2,
+                _ => MAX_DOWNLOAD_BYTES,
             };
             assert!(reply.sample(SAMPLE_CHUNK + 1).await.is_err());
             assert_eq!(reply.written, 0);
@@ -140,7 +139,7 @@ scenarios!(@group task {
     }
     four_node_download_transfers_exact_bounded_synthetic_payload {
         let hops = 4;
-        let (start, _chain, result) = run_fixture(hops, "download", FixtureResponse::Download, 8).await;
+        let (start, _chain, result) = run_fixture(hops, "download", FixtureResponse::FullDownload, 8).await;
         assert_eq!(result.error, None);
         assert_eq!(result.bytes, Some(MAX_DOWNLOAD_BYTES));
         assert!(result.elapsed_us.unwrap() > 0);
@@ -174,7 +173,7 @@ scenarios!(@group check {
         assert!(!AuthInput::new(2, &challenge, &[request]).verifies(&key, tag.as_ref()));
 
         let link_bytes = |challenge: &[u8; 32], tag: &[u8]| -> [u8; 32] {
-            let mut sample = Sample::for_link(&key, challenge, tag);
+            let mut sample = SampleStream::for_link(&key, challenge, tag);
             std::array::from_fn(|_| sample.next())
         };
         let original = link_bytes(&challenge, tag.as_ref());
@@ -187,10 +186,8 @@ scenarios!(@group check {
         let local = "10.20.0.2:28181";
         let neighbor = serde_json::json!({ "address": "10.20.0.1:28181", "source": "10.20.0.2", "key": secret });
         let config = |listen: &str, peers: serde_json::Value| {
-            serde_json::json!({
-                "alias": "hk", "listen": [listen], "peers": peers
-            })
-            .to_string()
+            let doc = serde_json::json!({ "alias": "hk", "listen": [listen], "peers": peers });
+            doc.to_string()
         };
         let known = || serde_json::json!({"sh": neighbor.clone()});
 
@@ -211,13 +208,13 @@ scenarios!(@group check {
         let key = base64::engine::general_purpose::STANDARD.encode([9; 32]);
         let config = |public: bool, local: &str, address: &str, origin: &str| {
             let source: IpAddr = local.parse::<SocketAddr>().unwrap().ip();
-            serde_json::json!({
+            let doc = serde_json::json!({
                 "alias": "entry",
                 "allow_public": public,
                 "listen": [local],
                 "peers": { "relay": { "address": address, "source": source, "allow_from": origin, "key": key } }
-            })
-            .to_string()
+            });
+            doc.to_string()
         };
 
         let local = "10.20.0.1:28181";
@@ -249,9 +246,8 @@ scenarios!(@group check {
         assert_eq!(preferred.peers["relay"].candidates[1].address, remote.parse::<SocketAddr>().unwrap());
 
         assert!(decode_config(&config(true, "8.8.8.8:28181", remote, received)).is_ok());
-        assert!(
-            decode_config(&config(true, "[2606:4700::1]:28181", "[2001:4860::1]:28181", "2001:4860::2")).is_ok()
-        );
+        let v6_ok = decode_config(&config(true, "[2606:4700::1]:28181", "[2001:4860::1]:28181", "2001:4860::2"));
+        assert!(v6_ok.is_ok());
         assert!(decode_config(&config(true, local, remote, "::1")).is_err());
         assert!(decode_config(&config(true, local, remote, "0.0.0.0")).is_err());
         for invalid in ["0.0.0.0:28181", "224.0.0.1:28181", "169.254.169.254:80", "192.0.2.1:28181"] {
@@ -272,8 +268,8 @@ scenarios!(@group task {
             let shared = base64::engine::general_purpose::STANDARD.encode([9; 32]);
 
             let unreachable = {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                listener.local_addr().unwrap()
+                let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                bound.local_addr().unwrap()
             };
             let config = serde_json::json!({
                 "alias": alias(0),
@@ -305,7 +301,7 @@ scenarios!(@group task {
             let mut command = command(2, "latency");
             // An unknown target is rejected by the authenticated exit, without
             // opening a real public connection in this regression test.
-            command.target = "unconfigured".into();
+            command.dest = "unconfigured".into();
             let result = timeout(Duration::from_secs(5), start.measure(&command)).await.unwrap();
             let expected = if allowed { "exit_failed" } else { "peer_unreachable" };
             assert_eq!(result.error, Some(expected));

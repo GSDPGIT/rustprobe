@@ -24,7 +24,7 @@ mod session;
 mod sticky;
 mod transport;
 
-use anyhow::{bail, Context};
+use anyhow::{bail, Context as _};
 use tokio::sync::watch;
 
 fn agent_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -92,7 +92,7 @@ fn serve(cfg: cli::AgentConfig, stop_rx: watch::Receiver<bool>) -> anyhow::Resul
 }
 
 scenarios! {
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
     shared {
         pub(crate) async fn loopback() -> (tokio::net::TcpListener, SocketAddr) {
             let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -125,7 +125,7 @@ scenarios! {
         struct StalledSink;
 
         impl Sink<Message> for StalledSink {
-            type Error = WsError;
+            type Error = super::transport::WsError;
             fn poll_ready(self: Pin<&mut Self>, _: &mut TaskCtx<'_>) -> Poll<Result<(), WsError>> {
                 Poll::Pending
             }
@@ -144,9 +144,9 @@ scenarios! {
     @check {
         identity_export_writes_one_complete_record {
             let id = ops::identity_for("demo", "wss://example.com", "fixture");
-            let mut out = Vec::new();
-            write_identity(&mut out, &id)?;
-            assert_eq!(out, format!("{}\n", serde_json::to_string(&id)?).as_bytes());
+            let mut buf = Vec::new();
+            write_identity(&mut buf, &id)?;
+            assert_eq!(buf, format!("{}\n", serde_json::to_string(&id)?).as_bytes());
         }
 
         backoff_glimpse_url_and_env_parsing {
@@ -237,8 +237,6 @@ scenarios! {
             assert_ne!(workers[&1].handle.id(), previous);
 
             let mut sample = Metrics {
-                uptime: 10,
-                procs: 5,
                 containers_running: Some(2),
                 containers_total: Some(3),
                 smart: Some([SmartInfo { device: "nvme0n1".into(), model: "SSD".into(), health: "ok".into(), temp: Some(38.0), wear_pct: Some(1), power_hours: Some(100) }].into()),
@@ -248,6 +246,7 @@ scenarios! {
                 ssh_failed: Some(7),
                 ..Metrics::sample_frame((1.0, Some(0.3), Some(0.2)), [0.1, 0.2, 0.3], (100, 40, Some(20)))
             };
+            (sample.uptime, sample.procs) = (10, 5);
             sample.boot_id = "b".into();
             sample.tcp = 1;
             (sample.disk_total, sample.disk_used) = (5, 2);
@@ -257,7 +256,7 @@ scenarios! {
                     Message::Binary(b) => cbor_wire::decode(&b).unwrap(),
                     other => panic!("{other:?}"),
                 };
-                assert_eq!(v["method"], "report");
+                assert_eq!(v["method"].as_str(), Some("report"));
                 v["params"].take()
             };
             let mut buf = Vec::new();
@@ -293,12 +292,12 @@ scenarios! {
             assert_eq!((ws.read_buffer_size, ws.write_buffer_size, ws.max_write_buffer_size), (4096, 4096, 16384));
             assert_eq!(ws.max_frame_size, Some(MAX_MESSAGE));
             assert_eq!(ws.max_message_size, Some(MAX_MESSAGE));
-            let mut store = rustls::RootCertStore::empty();
-            assert_eq!(append_pem_roots(&mut store, super::probe::UTC_CERT_PEM), 1);
-            append_webpki_roots(&mut store);
-            let n = store.len();
-            append_webpki_roots(&mut store);
-            assert_eq!(store.len(), n);
+            let mut roots = rustls::RootCertStore::empty();
+            assert_eq!(append_pem_roots(&mut roots, super::probe::UTC_CERT_PEM), 1);
+            append_webpki_roots(&mut roots);
+            let n = roots.len();
+            append_webpki_roots(&mut roots);
+            assert_eq!(roots.len(), n);
         }
     }
 
@@ -308,13 +307,13 @@ scenarios! {
             let port = endpoint.port();
             let Ok(_v6) = tokio::net::TcpListener::bind(("::1", port)).await else {
                 eprintln!("skipped: no IPv6 loopback on the same port");
-                return Ok(());
+                return anyhow::Ok(());
             };
             assert!(dial_hub("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6());
             let addresses: Vec<_> = tokio::net::lookup_host(("localhost", port)).await?.collect();
             if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
                 eprintln!("skipped: localhost is not dual-stack");
-                return Ok(());
+                return anyhow::Ok(());
             }
             let native = dial_hub("localhost", port, false).await?;
             assert_eq!(native.peer_addr().unwrap(), addresses[0]);
@@ -406,7 +405,7 @@ scenarios! {
             for (budget, upper) in [(HANDSHAKE_DEADLINE, 1), (HUB_SILENCE, 120)] {
                 assert!(budget < Duration::from_secs(upper));
             }
-            assert!(HUB_SILENCE > Duration::from_secs(60));
+            assert!(HUB_SILENCE.as_secs() > 60);
             assert_eq!(format_error_chain(&anyhow!("reset").context("write")), "write: reset");
             // Equal Jitter stays exact at 1s and spreads [base/2, base] for higher bases
             assert_eq!(super::session::jittered_backoff(1, 12345), Duration::from_secs(1));

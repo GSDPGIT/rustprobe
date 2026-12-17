@@ -27,7 +27,7 @@ fn ignored_link(name: &str) -> bool {
         Some(b'p') => name.starts_with("pktap"),
         Some(b's') => name.starts_with("stf"),
         Some(b'v') => name.starts_with("vmenet") || name.starts_with("vboxnet") || name.starts_with("vmnet"),
-        _ => false,
+        _ => bool::default(),
     };
     local || super::network::virtual_link(name)
 }
@@ -130,12 +130,15 @@ impl Driver {
     #[cfg(target_os = "macos")]
     fn extend_counters(&mut self, rows: &mut [(String, u64, u64)]) {
         for (name, rx, tx) in rows {
-            if let Some(prior) = self.wrap_counters.get_mut(name) {
-                *rx = super::extend_byte_count(prior[0], *rx);
-                *tx = super::extend_byte_count(prior[1], *tx);
-                *prior = [*rx, *tx];
-            } else {
-                self.wrap_counters.insert(name.clone(), [*rx, *tx]);
+            match self.wrap_counters.get_mut(name) {
+                Some(prior) => {
+                    *rx = super::extend_byte_count(prior[0], *rx);
+                    *tx = super::extend_byte_count(prior[1], *tx);
+                    *prior = [*rx, *tx];
+                }
+                None => {
+                    self.wrap_counters.insert(name.clone(), [*rx, *tx]);
+                }
             }
         }
     }
@@ -173,7 +176,7 @@ fn sysctl_u64(name: &CStr) -> Option<u64> {
     match bytes.len() {
         4 => Some(u64::from(u32::from_ne_bytes(bytes.try_into().ok()?))),
         8 => Some(u64::from_ne_bytes(bytes.try_into().ok()?)),
-        _ => None,
+        _ => Option::None,
     }
 }
 
@@ -199,10 +202,9 @@ fn read_boottime_sec() -> u64 {
             0,
         )
     };
-    if rc == 0 {
-        u64::try_from(tv.tv_sec).unwrap_or(0)
-    } else {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs().saturating_sub(1))
+    match rc {
+        0 => u64::try_from(tv.tv_sec).unwrap_or(0),
+        _ => SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs().saturating_sub(1)),
     }
 }
 
@@ -275,8 +277,8 @@ fn read_cpu_ticks(host_port: libc::mach_port_t) -> Option<CpuSample> {
         let expected = (cpu_count as usize).saturating_mul(CPU_STATE_MAX);
         let sample = (expected > 0 && len >= expected).then(|| {
             let slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
-            let cores = slice.as_chunks::<CPU_STATE_MAX>().0.iter()
-                .map(|ticks| ticks.map(|v| u64::from(v.cast_unsigned())));
+            let chunks = slice.as_chunks::<CPU_STATE_MAX>().0;
+            let cores = chunks.iter().map(|ticks| ticks.map(|v| u64::from(v.cast_unsigned())));
             CpuSample::states(cores, libc::CPU_STATE_IDLE as usize)
         });
         let bytes = len.saturating_mul(std::mem::size_of::<libc::integer_t>());
@@ -465,22 +467,22 @@ fn raw_link_counters(ifaces: &Ifaces) -> Option<Vec<(String, u64, u64)>> {
         cur = ifa.ifa_next;
         let flags = ifa.ifa_flags as c_int;
         let live = (flags & (libc::IFF_LOOPBACK | libc::IFF_UP)) == libc::IFF_UP;
-        if !live || ifa.ifa_name.is_null() || ifa.ifa_data.is_null()
-            || unsafe { ifa.ifa_addr.as_ref() }.is_none_or(|a| i32::from(a.sa_family) != libc::AF_LINK)
-        {
-            continue;
-        }
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        let include = ifaces.matches_explicit(&name)
-            .unwrap_or_else(|| !ignored_link(&name));
-        if include && !out.iter().any(|(n, ..)| n == name.as_ref()) {
-            let data = unsafe { &*(ifa.ifa_data.cast::<libc::if_data>()) };
-            #[cfg(target_os = "macos")]
-            let (rx, tx) = (u64::from(data.ifi_ibytes), u64::from(data.ifi_obytes));
-            #[cfg(target_os = "freebsd")]
-            let (rx, tx) = (data.ifi_ibytes, data.ifi_obytes);
+        let usable = live
+            && !ifa.ifa_name.is_null()
+            && !ifa.ifa_data.is_null()
+            && unsafe { ifa.ifa_addr.as_ref() }.is_some_and(|a| i32::from(a.sa_family) == libc::AF_LINK);
+        if usable {
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+            let include = ifaces.matches_explicit(&name).unwrap_or_else(|| !ignored_link(&name));
+            if include && !out.iter().any(|(n, ..)| n == name.as_ref()) {
+                let data = unsafe { &*(ifa.ifa_data.cast::<libc::if_data>()) };
+                #[cfg(target_os = "macos")]
+                let (rx, tx) = (u64::from(data.ifi_ibytes), u64::from(data.ifi_obytes));
+                #[cfg(target_os = "freebsd")]
+                let (rx, tx) = (data.ifi_ibytes, data.ifi_obytes);
 
-            out.push((name.into_owned(), rx, tx));
+                out.push((name.into_owned(), rx, tx));
+            }
         }
     }
 
@@ -497,9 +499,9 @@ fn bsd_addresses() -> (String, String) {
 }
 
 fn bsd_socket_counts() -> (u32, u32) {
-    let [tcp, udp] = [c"net.inet.tcp.pcbcount", c"net.inet.udp.pcbcount"]
+    let counts = [c"net.inet.tcp.pcbcount", c"net.inet.udp.pcbcount"]
         .map(|name| sysctl_u64(name).unwrap_or(0).min(u64::from(u32::MAX)) as u32);
-    (tcp, udp)
+    (counts[0], counts[1])
 }
 
 #[cfg(target_os = "macos")]
@@ -527,10 +529,9 @@ fn bsd_proc_count() -> u32 {
     };
     let elem = std::mem::size_of::<libc::kinfo_proc>();
     if rc == 0 && elem > 0 && len >= elem {
-        (len / elem) as u32
-    } else {
-        1
+        return (len / elem) as u32;
     }
+    1
 }
 
 fn bsd_hostname() -> String {
@@ -561,7 +562,7 @@ fn unix_os_and_kernel() -> (String, String) {
 }
 
 fn unix_cpu_info() -> (String, u32) {
-    let name = sysctl_str(c"machdep.cpu.brand_string")
+    let model = sysctl_str(c"machdep.cpu.brand_string")
         .or_else(|| sysctl_str(c"hw.model"))
         .unwrap_or_else(|| std::env::consts::ARCH.into());
     let cores = sysctl_u64(c"hw.logicalcpu")
@@ -569,7 +570,7 @@ fn unix_cpu_info() -> (String, u32) {
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
-    (name, cores)
+    (model, cores)
 }
 
 fn unix_virt() -> String {
@@ -578,7 +579,7 @@ fn unix_virt() -> String {
         if sysctl_u64(c"kern.hv_vmm_present").unwrap_or(0) != 0 {
             return "apple-vz".into();
         }
-        "none".into()
+        String::from("none")
     }
     #[cfg(target_os = "freebsd")]
     {
@@ -588,6 +589,6 @@ fn unix_virt() -> String {
         if let Some(guest) = sysctl_str(c"kern.vm_guest").filter(|g| g != "none") {
             return guest.to_ascii_lowercase();
         }
-        "none".into()
+        String::from("none")
     }
 }

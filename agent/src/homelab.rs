@@ -26,7 +26,7 @@ const APCUPSD_PATHS: &[&str] = &["/var/log/apcupsd.status", "/run/apcupsd.status
 #[cfg(windows)]
 const APCUPSD_PATHS: &[&str] = &[r"C:\apcupsd\etc\apcupsd\apcupsd.status"];
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct HomelabState {
     ssh_queue_path: Option<PathBuf>,
     ssh_alert_queue: VecDeque<SshEvent>,
@@ -76,9 +76,8 @@ pub fn acknowledge_ssh_event(shared: &SharedHomelab, id: &str) {
 impl HomelabState {
     fn persist(&self) -> bool {
         self.ssh_queue_path.as_ref().is_none_or(|path| {
-            crate::ops::write_state(path, &self.ssh_alert_queue)
-                .inspect_err(|err| eprintln!("cannot persist SSH events: {err}"))
-                .is_ok()
+            let written = crate::ops::write_state(path, &self.ssh_alert_queue);
+            written.inspect_err(|err| eprintln!("cannot persist SSH events: {err}")).is_ok()
         })
     }
 }
@@ -112,7 +111,7 @@ pub fn respawn_homelab(
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_family = "unix")]
     if enable_ssh_audit {
         let state = Arc::clone(shared);
         let mut tracker = SshLogTracker::default();
@@ -142,7 +141,7 @@ pub fn respawn_homelab(
 
 // Unix sampling retains the pool cache between cycles. The Windows
 // worker needs no cache, subprocess or ZFS capability.
-#[cfg(not(unix))]
+#[cfg(not(target_family = "unix"))]
 mod host {
     pub(super) struct Devices;
 
@@ -169,9 +168,8 @@ pub fn btmp_failed_count(byte_len: u64) -> u64 {
 #[cfg(any(unix, test))]
 pub fn count_ssh_failed_lines(text: &str) -> u64 {
     const EVENTS: [&str; 3] = ["Failed password", "Invalid user", "Failed keyboard-interactive"];
-    text.lines()
-        .filter(|line| line.contains("sshd") && EVENTS.iter().any(|&event| line.contains(event)))
-        .count() as u64
+    let matched = |line: &&str| line.contains("sshd") && EVENTS.iter().any(|&event| line.contains(event));
+    text.lines().filter(matched).count() as u64
 }
 
 /// Extracts non-loopback source IP from `sshd[...]: Accepted (password|publickey|...) for root from <IP>`.
@@ -200,7 +198,7 @@ fn alerts_from(delta: Option<&str>) -> Vec<String> {
 }
 
 #[cfg(any(unix, test))]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SshLogTracker {
     // Absent until the baseline has been sampled, even for an empty file.
     file: Option<(String, u64, u64)>,
@@ -342,7 +340,7 @@ struct GuestActivity {
 impl GuestActivity {
     fn at(root: &Path) -> Self {
         let proc = root.join("proc");
-        Self {
+        GuestActivity {
             pid_dirs: ["run/qemu-server", "var/run/qemu-server"].map(|dir| root.join(dir)),
             veinfo: proc.join("vz/veinfo"),
             openvz: std::cell::OnceCell::new(),
@@ -368,18 +366,11 @@ impl GuestActivity {
     fn lxc(&self, id: &str) -> bool {
         let populated = ["lxc/", "lxc.payload.", "memory/lxc/"].into_iter().any(|prefix| {
             let dir = self.cgroups.join(format!("{prefix}{id}"));
-            if !dir.is_dir() {
-                return false;
-            }
             let list = dir.join("cgroup.procs");
-            !list.exists() || fs::read_to_string(list).map_or(true, |text| !text.trim().is_empty())
+            dir.is_dir() && (!list.exists() || fs::read_to_string(list).map_or(true, |t| !t.trim().is_empty()))
         });
-        populated
-            || self
-                .openvz
-                .get_or_init(|| fs::read_to_string(&self.veinfo).unwrap_or_default())
-                .lines()
-                .any(|line| line.split_ascii_whitespace().next() == Some(id))
+        let veinfo = self.openvz.get_or_init(|| fs::read_to_string(&self.veinfo).unwrap_or_default());
+        populated || veinfo.lines().any(|line| line.split_ascii_whitespace().next() == Some(id))
     }
 }
 
@@ -409,12 +400,12 @@ async fn nut_command(stream: &mut TcpStream, command: &str, end: &str, cap: usiz
     let mut reply = Vec::with_capacity(1024);
     let mut block = [0; 1024];
     let mut input = stream.take(cap as u64);
-    while let Ok(size @ 1..) = input.read(&mut block).await {
+    'read: while let Ok(size @ 1..) = input.read(&mut block).await {
         reply.extend_from_slice(&block[..size]);
         let complete = std::str::from_utf8(&reply)
             .is_ok_and(|text| text.lines().any(|line| line.starts_with(end) || line.starts_with("ERR ")));
         if complete {
-            break;
+            break 'read;
         }
     }
     (!reply.is_empty()).then(|| String::from_utf8_lossy(&reply).into_owned())
@@ -429,7 +420,7 @@ pub fn parse_nut_ups_list(text: &str) -> Option<String> {
     })
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct UpsSample<'a> {
     status: Option<&'a str>,
     charge: Option<f64>,
@@ -478,7 +469,7 @@ impl UpsSample<'_> {
                     }
                     (Nut, "ups.power") if sample.watts.is_none() => sample.watts = Some(v),
                     (Nut, "ups.realpower.nominal") | (Apc, "NOMPOWER") if v > 0.0 => sample.nominal = Some(v),
-                    _ => {}
+                    _ => (),
                 }
             }
         }
@@ -560,9 +551,14 @@ pub fn parse_kstat_zfs_pools(kstat_zfs_dir: &Path, mount_caps: &ZfsUsage<'_>) ->
     }))
 }
 
-#[cfg(unix)]
+#[cfg(target_family = "unix")]
 mod host {
-    use super::*;
+    #[cfg(target_os = "linux")]
+    use super::collect_pve_host;
+    use super::{
+        collect_ups, fs, parse_kstat_zfs_pools, parse_zpool_list, pool_state, DeviceSample, Duration,
+        HomelabState, Path, SshEvent, SshLogTracker, ZfsPool, ZfsUsage,
+    };
     use std::{
         io::{Read, Seek, SeekFrom},
         os::unix::fs::MetadataExt,
@@ -576,10 +572,10 @@ mod host {
             use base64::Engine as _;
             use ring::rand::{SecureRandom, SystemRandom};
             let before = self.ssh_alert_queue.len();
-            for ip in alerts {
+            'alerts: for ip in alerts {
                 if self.ssh_alert_queue.len() >= MAX_SSH_ALERT_QUEUE {
                     eprintln!("SSH audit event queue is full");
-                    break;
+                    break 'alerts;
                 }
                 let mut bytes = [0; 16];
                 if SystemRandom::new().fill(&mut bytes).is_ok() {
@@ -626,17 +622,17 @@ mod host {
                 }
             }
             match &self.snapshot {
-                Some((_, cached)) => cached
-                    .iter()
-                    .map(|pool| {
+                Some((_, cached)) => {
+                    let refresh = |pool: &ZfsPool| {
                         let health = live.then(|| pool_state(&kstat.join(&pool.name))).flatten();
                         ZfsPool {
                             health: health.unwrap_or_else(|| pool.health.clone()),
                             name: pool.name.clone(),
                             ..*pool
                         }
-                    })
-                    .collect(),
+                    };
+                    cached.iter().map(refresh).collect()
+                }
                 None if live => {
                     let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
                     parse_kstat_zfs_pools(kstat, &ZfsUsage::from_mounts(&table))
@@ -717,7 +713,7 @@ mod host {
 }
 
 scenarios! {
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
     shared {
         fn wire(value: &impl Serialize, expected: &str) {
             assert_eq!(serde_json::to_string(value).unwrap(), expected, "wire keys must stay in strict ASCII order");
@@ -814,9 +810,9 @@ Dec 02 01:01:04 host sshd-session[205]: Accepted publickey for root from 2001:db
 
     @task {
         nut_tcp_protocol_and_apcupsd_parsers_extract_ups_telemetry {
-            let (listener, endpoint) = crate::tests::loopback().await;
+            let (listener, endpoint) = crate::spec_tests::loopback().await;
             let addr = endpoint.to_string();
-            tokio::spawn(async move {
+            let server = async move {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut req = [0u8; 256];
                     let _ = sock.read(&mut req).await;
@@ -833,7 +829,8 @@ VAR rack_ups ups.status \"OL\"\n\
 END LIST VAR rack_ups\n";
                     let _ = sock.write_all(vars.as_bytes()).await;
                 }
-            });
+            };
+            tokio::spawn(server);
 
             let nut_info = query_nut_ups(&addr).await.unwrap();
             let verify = |info: &UpsInfo, charge, load, power, runtime, status: &str| {
@@ -921,10 +918,8 @@ backup\t2199023255552\t549755813888\tDEGRADED\n";
             usage.record("rpool/data", "/data", |_| Some((250, 750)));
             assert_eq!(usage.capacity("absent"), (0, 0));
             let kstat_pools = parse_kstat_zfs_pools(kstat, &usage);
-            assert_eq!(
-                kstat_pools,
-                vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }]
-            );
+            let expected = vec![ZfsPool { alloc: 250, health: "ONLINE".into(), name: "rpool".into(), size: 1000 }];
+            assert_eq!(kstat_pools, expected);
         }
     }
 

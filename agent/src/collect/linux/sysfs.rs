@@ -17,7 +17,7 @@ pub(super) const SYS_BTRFS: &str = "/sys/fs/btrfs";
 pub(super) const SYS_THERMAL: &str = "/sys/class/thermal";
 pub(super) const SYS_HWMON: &str = "/sys/class/hwmon";
 
-const SKIP_BLOCK_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"];
+const IGNORED_BLOCK_PREFIXES: &[&str] = &["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"];
 const TUNNEL_IFACE_TYPES: &[&str] = &["65534", "768", "769", "776", "778", "823"];
 const STACKED_NAME_PREFIXES: &[&str] = &["bond", "br", "vlan", "vmbr", "pppoe-"];
 
@@ -37,7 +37,7 @@ pub(in crate::collect) use hw_parsers::read_trimmed as read_trim;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MemSnapshot {
-    total: u64,
+    total_bytes: u64,
     available: u64,
     arc_credit: u64,
     page_cache: u64,
@@ -73,7 +73,8 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
             Some(kib.saturating_mul(1024))
         };
         let update = |slot: &mut u64| *slot = read().unwrap_or(*slot);
-        match key {
+        let label = key;
+        match label {
             "MemTotal" => update(&mut total),
             "MemFree" => update(&mut free),
             "Buffers" => update(&mut buffers),
@@ -83,7 +84,7 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
             "SwapTotal" => update(&mut swap),
             "SwapFree" => update(&mut swap_free),
             "MemAvailable" => estimate = read().or(estimate),
-            _ => {}
+            _ => (),
         }
     }
     let file = buffers.saturating_add(cached);
@@ -93,7 +94,7 @@ pub(super) fn parse_meminfo(content: &str) -> MemSnapshot {
     // Fallback and free never exceed this pool. Only a valid kernel estimate
     // can contribute a credit that offsets an already-counted part of ARC.
     MemSnapshot {
-        total,
+        total_bytes: total,
         available,
         arc_credit: available.saturating_sub(fallback.saturating_add(slab)),
         page_cache: file.saturating_add(slab).saturating_sub(shared),
@@ -107,7 +108,7 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
         match field {
             ("size", Some(bytes)) => cur_size = bytes,
             ("c_min", Some(bytes)) => min_floor = bytes,
-            _ => {}
+            _ => (),
         }
     }
     cur_size.saturating_sub(min_floor)
@@ -115,10 +116,10 @@ pub(super) fn parse_zfs_arc_shrinkable(content: &str) -> u64 {
 
 impl MemSnapshot {
     pub(super) fn usage(&self, arc: u64) -> RamUsage {
-        let held = self.total.saturating_sub(self.available);
+        let held = self.total_bytes.saturating_sub(self.available);
         let used = held.saturating_sub(arc.saturating_sub(self.arc_credit));
-        let cached = self.page_cache.saturating_add(arc).min(self.total - used);
-        (self.total, used, cached)
+        let cached = self.page_cache.saturating_add(arc).min(self.total_bytes - used);
+        (self.total_bytes, used, cached)
     }
 }
 
@@ -129,7 +130,7 @@ pub(super) enum ResourceScope {
 
 impl ResourceScope {
     pub(super) fn cores(&self, physical: u32, buf: &mut String) -> u32 {
-        match self {
+        match *self {
             Self::Host => physical,
             Self::Container => locate_cgroup_dir()
                 .and_then(|dir| read_into(dir.join("cpu.max"), buf))
@@ -170,9 +171,8 @@ fn locate_cgroup_dir() -> Option<PathBuf> {
     }
     let mut scratch = [0u8; 256];
     let text = read_small_str("/proc/self/cgroup", &mut scratch)?;
-    text.lines()
-        .filter_map(|row| row.strip_prefix("0::/").map(str::trim))
-        .filter(|p| !p.is_empty() && !p.ends_with("rustprobe-agent.service"))
+    let rows = text.lines().filter_map(|row| row.strip_prefix("0::/").map(str::trim));
+    rows.filter(|p| !p.is_empty() && !p.ends_with("rustprobe-agent.service"))
         .map(|p| base.join(p))
         .find(|dir| dir.exists())
 }
@@ -244,25 +244,23 @@ pub(super) fn is_reportable_addr(sys_net: &Path, iface: &str, addr: IpAddr) -> b
 
 pub(super) fn parse_transient_v6(table: &str) -> Vec<Ipv6Addr> {
     const TEMP_MASK: u8 = 0x01 | 0x08 | 0x20 | 0x40;
-    table
-        .lines()
-        .filter_map(|row| {
-            let mut cols = row.split_ascii_whitespace();
-            let raw_ip = u128::from_str_radix(cols.next()?, 16).ok()?;
-            let flags = u8::from_str_radix(cols.nth(3)?, 16).ok()?;
-            (flags & TEMP_MASK != 0).then(|| Ipv6Addr::from(raw_ip))
-        })
-        .collect()
+    let parse_row = |row: &str| {
+        let mut cols = row.split_ascii_whitespace();
+        let raw_ip = u128::from_str_radix(cols.next()?, 16).ok()?;
+        let flags = u8::from_str_radix(cols.nth(3)?, 16).ok()?;
+        (flags & TEMP_MASK != 0).then(|| Ipv6Addr::from(raw_ip))
+    };
+    table.lines().filter_map(parse_row).collect()
 }
 
 // Select the two counters by zero-based column, without allocating or
 // treating a missing column as a zero during a partial proc read.
 fn counters<'a>(
-    name: &'a str, mut cols: std::str::SplitAsciiWhitespace<'_>, first: usize, second: usize,
+    iface: &'a str, mut cols: std::str::SplitAsciiWhitespace<'_>, first: usize, second: usize,
 ) -> Option<(&'a str, u64, u64)> {
     let a = cols.nth(first)?.parse().ok()?;
     let b = cols.nth(second - first - 1)?.parse().ok()?;
-    Some((name, a, b))
+    Some((iface, a, b))
 }
 
 pub(super) fn iter_net_dev(table: &str) -> impl Iterator<Item = (&str, u64, u64)> {
@@ -318,7 +316,7 @@ pub(super) fn is_counted_elsewhere(sys_net: &Path, iface: &str) -> bool {
         match line {
             "DEVTYPE=bridge" | "DEVTYPE=bond" => return true,
             "DEVTYPE=vxlan" | "DEVTYPE=geneve" => tunnel = true,
-            _ => {}
+            _ => (),
         }
     }
     children(&dev).any(|e| e.file_name().as_encoded_bytes().starts_with(b"lower_"))
@@ -339,7 +337,7 @@ pub(super) fn is_physical_disk(
     dev_name: &str,
     cache: &mut HashMap<String, ((), bool)>,
 ) -> bool {
-    !SKIP_BLOCK_PREFIXES.iter().any(|pfx| dev_name.starts_with(pfx))
+    !IGNORED_BLOCK_PREFIXES.iter().any(|pfx| dev_name.starts_with(pfx))
         && classify(cache, dev_name, (), || {
             let dir = sys_block.join(dev_name);
             !dir.join("partition").exists() && dir.join("device").exists()
@@ -392,11 +390,17 @@ impl TemperatureSources {
 
 fn peak_celsius(paths: &[PathBuf]) -> Option<f32> {
     let mut scratch = [0u8; 32];
-    paths.iter()
-        .filter_map(|file| read_small_str(file, &mut scratch)?.trim().parse::<i64>().ok())
-        .map(|milli| milli as f32 / 1000.0)
-        .filter(|reading| (1.0..=150.0).contains(reading))
-        .reduce(f32::max)
+    let mut best: Option<f32> = None;
+    for file in paths {
+        let Some(milli) = read_small_str(file, &mut scratch).and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let reading = milli as f32 / 1000.0;
+        if (1.0..=150.0).contains(&reading) {
+            best = Some(best.map_or(reading, |prev| prev.max(reading)));
+        }
+    }
+    best
 }
 
 pub(super) fn parse_oom_kills(vmstat: &str) -> Option<u64> {
@@ -431,9 +435,15 @@ pub(super) fn read_socket_totals() -> (u32, u32) {
     if let Some(pair) = summary {
         return pair;
     }
-    let sum_tables = |paths: &[&str], skip_tw| paths.iter()
-        .filter_map(|file| count_socket_table(fs::File::open(file).ok()?, skip_tw).ok())
-        .fold(0, u32::saturating_add);
+    let sum_tables = |paths: &[&str], skip_tw| {
+        let mut total = 0u32;
+        for file in paths {
+            if let Some(n) = fs::File::open(file).ok().and_then(|fh| count_socket_table(fh, skip_tw).ok()) {
+                total = total.saturating_add(n);
+            }
+        }
+        total
+    };
     (
         sum_tables(&["/proc/net/tcp", "/proc/net/tcp6"], true),
         sum_tables(&["/proc/net/udp", "/proc/net/udp6", "/proc/net/udplite", "/proc/net/udplite6"], false),
@@ -447,10 +457,10 @@ pub(super) fn count_socket_table(src: impl Read, skip_time_wait: bool) -> std::i
     let mut total = 0u32;
     let mut head = Vec::with_capacity(128);
     // Only the first four fields matter. Never buffer a full oversized row.
-    loop {
+    'rows: loop {
         head.clear();
         if table.by_ref().take(128).read_until(b'\n', &mut head)? == 0 {
-            return Ok(total);
+            break 'rows Ok(total);
         }
         if !head.ends_with(b"\n") {
             table.skip_until(b'\n')?;
@@ -527,11 +537,8 @@ pub(super) fn resolve_virtualization(container: Option<String>, kernel_release: 
     if lower.ends_with("-microsoft") || lower.contains("microsoft-standard") || lower.contains("wsl") {
         return "wsl".to_string();
     }
-    let guest = if Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists() {
-        Some("xen")
-    } else {
-        platform_guest()
-    };
+    let has_xen = Path::new("/proc/xen").exists() || Path::new("/sys/hypervisor/type").exists();
+    let guest = has_xen.then_some("xen").or_else(platform_guest);
     guest.unwrap_or("none").to_owned()
 }
 
@@ -540,8 +547,9 @@ use crate::collect::virtualization::cpu_label as platform_guest;
 
 #[cfg(not(target_arch = "x86_64"))]
 fn platform_guest() -> Option<&'static str> {
-    if Path::new("/sys/bus/acpi/devices/QEMU0002:00").exists() {
-        return Some("kvm");
+    let qemu_acpi = Path::new("/sys/bus/acpi/devices/QEMU0002:00");
+    if qemu_acpi.exists() {
+        return Option::Some("kvm");
     }
     let names = ["product_name", "sys_vendor"].map(|field| read_trim(format!("/sys/class/dmi/id/{field}")));
     crate::collect::virtualization::firmware(names)

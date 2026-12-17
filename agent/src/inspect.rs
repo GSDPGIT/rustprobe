@@ -28,7 +28,7 @@ pub(crate) async fn output(program: &str, args: &[&str], limit: Duration) -> Opt
     tokio::time::timeout(limit, cmd.stdout(Stdio::piped()).output()).await.ok()?.ok()
 }
 
-#[cfg(unix)]
+#[cfg(target_family = "unix")]
 async fn successful(program: &str, args: &[&str]) -> bool {
     let mut cmd = diagnostic(program, args);
     let exit = tokio::time::timeout(Duration::from_secs(2), cmd.stdout(Stdio::null()).status()).await;
@@ -41,8 +41,8 @@ const DEEP_PROBE_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 const TRACE_DEADLINE: Duration = Duration::from_secs(10);
 const UNLOCK_DEADLINE: Duration = Duration::from_secs(5);
 
-#[derive(Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
 struct NodeConfig {
     watch_targets: Vec<String>,
     enable_route_check: bool,
@@ -53,14 +53,14 @@ struct NodeConfig {
 
 // Each feed publishes an immutable batch. A tick copies only the Arc,
 // even for the first sticky report after a configuration change.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Snapshot {
     services: Samples<ServiceStatus>,
     routes: Samples<RouteInfo>,
     unlocks: Samples<UnlockInfo>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Survey {
     config: Option<NodeConfig>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -71,11 +71,9 @@ pub(crate) struct Survey {
 impl Survey {
     // A repeated valid revision still needs its acknowledgement. Only
     // changed settings replace workers; explicit reprobes keep device state.
-    pub(crate) fn configure(
-        &mut self, params: serde_json::Value, tls: &ClientTls, state: &SharedHomelab,
-    ) -> Option<String> {
-        let revision = params.get("revision").and_then(|r| r.as_str()).map(str::to_owned);
-        let next: NodeConfig = serde_json::from_value(params).ok()?;
+    pub(crate) fn configure(&mut self, raw: serde_json::Value, tls: &ClientTls, state: &SharedHomelab) -> Option<String> {
+        let revision = raw.get("revision").and_then(|r| r.as_str()).map(str::to_owned);
+        let next: NodeConfig = serde_json::from_value(raw).ok()?;
         if self.config.as_ref() != Some(&next) {
             let switches = |cfg: &NodeConfig| (cfg.enable_ssh_audit, cfg.enable_homelab);
             let (audit, devices) = switches(&next);
@@ -180,14 +178,12 @@ fn watch_spec(input: &str) -> Option<ServiceStatus> {
         None if target.bytes().all(|b| b.is_ascii_digit()) => ("port", target),
         None => ("proc", target),
     };
-    let kind = ["port", "systemd", "win_svc"].iter().copied()
-        .find(|k| k.eq_ignore_ascii_case(prefix)).unwrap_or("proc");
-    Some(ServiceStatus {
-        kind: kind.into(),
-        name: name.into(),
-        target: target.into(),
-        ..ServiceStatus::default()
-    })
+    let kinds = ["port", "systemd", "win_svc"];
+    let kind = kinds.into_iter().find(|k| k.eq_ignore_ascii_case(prefix)).unwrap_or("proc");
+    let mut row = ServiceStatus { kind: kind.into(), ..ServiceStatus::default() };
+    row.name = name.into();
+    row.target = target.into();
+    Some(row)
 }
 
 async fn check_all_services(targets: &[ServiceStatus]) -> Vec<ServiceStatus> {
@@ -245,7 +241,7 @@ async fn check_all_services(targets: &[ServiceStatus]) -> Vec<ServiceStatus> {
             }
             "systemd" => status(check_systemd_unit(name).await, "active", "inactive"),
             "win_svc" => status(check_windows_service(name), "running", "stopped"),
-            _ => {
+            _other => {
                 #[cfg(target_os = "linux")]
                 let live = names.contains(&name.to_ascii_lowercase());
                 #[cfg(windows)]
@@ -265,7 +261,7 @@ async fn check_all_services(targets: &[ServiceStatus]) -> Vec<ServiceStatus> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn visit_listeners(mut visit: impl FnMut(bool, &str) -> bool) {
-    for (v6, file) in [(false, "/proc/net/tcp"), (true, "/proc/net/tcp6")] {
+    'tables: for (v6, file) in [(false, "/proc/net/tcp"), (true, "/proc/net/tcp6")] {
         let Ok(table) = std::fs::read_to_string(file) else { continue };
         let listening = table.lines().skip(1).filter_map(|row| {
             let mut fields = row.split_ascii_whitespace();
@@ -274,7 +270,7 @@ pub(crate) fn visit_listeners(mut visit: impl FnMut(bool, &str) -> bool) {
         });
         for local in listening {
             if !visit(v6, local) {
-                return;
+                break 'tables;
             }
         }
     }
@@ -325,14 +321,14 @@ fn check_windows_service(name: &str) -> bool {
             let running = |manager| {
                 let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
                 let svc = OpenServiceW(manager, wide.as_ptr(), SERVICE_QUERY_STATUS);
-                let active = !svc.is_null() && {
+                let is_live = !svc.is_null() && {
                     let mut status: SERVICE_STATUS = std::mem::zeroed();
                     let ok = QueryServiceStatus(svc, &raw mut status);
                     let _ = CloseServiceHandle(svc);
                     ok != 0 && status.dwCurrentState == SERVICE_RUNNING
                 };
                 let _ = CloseServiceHandle(manager);
-                active
+                is_live
             };
             !scm.is_null() && running(scm)
         }
@@ -353,18 +349,17 @@ pub(crate) fn visit_processes(mut accept: impl FnMut(u32, String)) {
 
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ready = Process32FirstW(snap, &raw mut entry);
+            while ready != 0 {
+                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                accept(entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end]));
+                ready = Process32NextW(snap, &raw mut entry);
+            }
+            let _ = CloseHandle(snap);
         }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ready = Process32FirstW(snap, &raw mut entry);
-        while ready != 0 {
-            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            accept(entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end]));
-            ready = Process32NextW(snap, &raw mut entry);
-        }
-        let _ = CloseHandle(snap);
     }
 }
 
@@ -386,21 +381,15 @@ pub fn classify_route_hops(carrier: &str, hops: &[IpAddr]) -> (&'static str, &'s
 
     for ip in hops {
         let IpAddr::V4(v4) = ip else { continue };
-        let [a, b, c, _] = v4.octets();
-        if a == 59 && b == 43 {
-            has_59_43 = true;
-        } else if a == 202 && b == 97 {
-            has_202_97 = true;
-        } else if (a == 218 && b == 105) || (a == 210 && b == 51) {
-            has_9929 = true;
-        } else if a == 219 && b == 158 {
-            has_4837 = true;
-        } else if (a == 223 && b == 118) || (a == 223 && b == 120 && matches!(c, 2 | 16 | 17 | 19)) {
-            has_cmin2 = true;
-        } else if (a == 223 && b == 120) || (a == 221 && b == 183) || (a == 221 && b == 176) {
-            has_cmi = true;
-        } else if a == 203 && b == 22 {
-            has_ctg = true;
+        match v4.octets() {
+            [59, 43, ..] => has_59_43 = true,
+            [202, 97, ..] => has_202_97 = true,
+            [218, 105, ..] | [210, 51, ..] => has_9929 = true,
+            [219, 158, ..] => has_4837 = true,
+            [223, 118, ..] | [223, 120, 2 | 16 | 17 | 19, _] => has_cmin2 = true,
+            [223, 120, ..] | [221, 183, ..] | [221, 176, ..] => has_cmi = true,
+            [203, 22, ..] => has_ctg = true,
+            _ => (),
         }
     }
 
@@ -457,168 +446,163 @@ async fn probe_one_carrier(carrier: &str, target: &str) -> Option<RouteInfo> {
 /// incrementing `IP_TTL`. Works inside `NoNewPrivileges=yes` / non-root systemd
 /// sandboxes without `CAP_NET_RAW` or any external `traceroute`/`mtr` binary.
 #[cfg(target_os = "linux")]
+enum UdpHopReply {
+    Stop,
+    Silent,
+    Replied(std::net::Ipv4Addr, u32),
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_udp_hop(raw_fd: libc::c_int, dst_octets: [u8; 4], ttl: u8) -> UdpHopReply {
+    use std::net::Ipv4Addr;
+
+    let ttl_val: libc::c_int = i32::from(ttl);
+    // SAFETY: `raw_fd` is valid and `ttl_val` is a valid `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            raw_fd,
+            libc::IPPROTO_IP,
+            libc::IP_TTL,
+            (&raw const ttl_val).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return UdpHopReply::Stop;
+    }
+
+    // SAFETY: Zero-initialized `sockaddr_in` populated with valid IPv4 address and port.
+    let mut dst_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    dst_sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    dst_sa.sin_port = (33434u16 + u16::from(ttl)).to_be();
+    dst_sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(dst_octets) };
+
+    let payload = b"RPrb";
+    let sent_at = std::time::Instant::now();
+    // SAFETY: `payload` and `dst_sa` are valid initialized buffers for the duration of `sendto`.
+    let sent = unsafe {
+        libc::sendto(
+            raw_fd,
+            payload.as_ptr().cast::<libc::c_void>(),
+            payload.len(),
+            0,
+            (&raw const dst_sa).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return UdpHopReply::Stop;
+    }
+
+    let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLERR | libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to a single valid `pollfd` entry.
+    let ready = unsafe { libc::poll(&raw mut pfd, 1, 450) };
+    if ready <= 0 {
+        return UdpHopReply::Silent;
+    }
+
+    let mut data_buf = [0u8; 256];
+    let mut ctrl_buf = [0u8; 512];
+    let mut iov =
+        libc::iovec { iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(), iov_len: data_buf.len() };
+    // SAFETY: Zero-initialized `msghdr` avoids musl/glibc private padding mismatches.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = ctrl_buf.len() as _;
+
+    // SAFETY: All pointers in `msg` point to valid stack buffers for the duration of `recvmsg`.
+    let got = unsafe { libc::recvmsg(raw_fd, &raw mut msg, libc::MSG_ERRQUEUE) };
+    if got < 0 {
+        return UdpHopReply::Silent;
+    }
+    let rtt_ms = sent_at.elapsed().as_millis().min(5000) as u32;
+
+    // SAFETY: Iterates kernel-populated control messages strictly via POSIX CMSG macros.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_RECVERR {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let ee_size = std::mem::size_of::<libc::sock_extended_err>();
+                let sa_size = std::mem::size_of::<libc::sockaddr_in>();
+                let needed = libc::CMSG_LEN((ee_size + sa_size) as u32) as usize;
+                if ((*cmsg).cmsg_len as usize) >= needed {
+                    let ee = std::ptr::read_unaligned(data_ptr.cast::<libc::sock_extended_err>());
+                    if ee.ee_origin == libc::SO_EE_ORIGIN_ICMP {
+                        let offender_ptr = data_ptr.add(ee_size).cast::<libc::sockaddr_in>();
+                        let offender = std::ptr::read_unaligned(offender_ptr);
+                        if offender.sin_family as i32 == libc::AF_INET {
+                            let ip = Ipv4Addr::from(offender.sin_addr.s_addr.to_ne_bytes());
+                            if !ip.is_unspecified() {
+                                return UdpHopReply::Replied(ip, rtt_ms);
+                            }
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+    UdpHopReply::Silent
+}
+
+#[cfg(target_os = "linux")]
 fn native_udp_traceroute_linux(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
     use std::net::Ipv4Addr;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let dst_ip: Ipv4Addr = target.parse().ok()?;
     let dst_octets = dst_ip.octets();
 
-    struct FdGuard(libc::c_int);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                // SAFETY: `self.0` is an owned socket file descriptor created by `libc::socket`.
-                unsafe {
-                    libc::close(self.0);
-                }
-            }
-        }
-    }
-
     // SAFETY: Standard POSIX socket creation with valid AF_INET/SOCK_DGRAM arguments.
     let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if raw_fd < 0 {
-        return None;
-    }
-    let fd = FdGuard(raw_fd);
+    (raw_fd >= 0).then_some(())?;
+    // SAFETY: `raw_fd` is a newly created valid owned file descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
     let one: libc::c_int = 1;
-    // SAFETY: `fd.0` is valid and `one` points to a properly aligned `c_int`.
+    // SAFETY: `fd` is valid and `one` points to a properly aligned `c_int`.
     let recverr_rc = unsafe {
         libc::setsockopt(
-            fd.0,
+            fd.as_raw_fd(),
             libc::IPPROTO_IP,
             libc::IP_RECVERR,
             (&raw const one).cast::<libc::c_void>(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
-    if recverr_rc != 0 {
-        return None;
-    }
+    (recverr_rc == 0).then_some(())?;
 
     let mut hops: Vec<IpAddr> = Vec::new();
     let mut last_rtt: Option<u32> = None;
     let mut silent_streak = 0u8;
-    let payload = b"RPrb";
 
-    for ttl in 1..=18u8 {
-        let ttl_val: libc::c_int = i32::from(ttl);
-        // SAFETY: `fd.0` is valid and `ttl_val` is a valid `c_int`.
-        let rc = unsafe {
-            libc::setsockopt(
-                fd.0,
-                libc::IPPROTO_IP,
-                libc::IP_TTL,
-                (&raw const ttl_val).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            break;
-        }
-
-        // SAFETY: Zero-initialized `sockaddr_in` populated with valid IPv4 address and port.
-        let mut dst_sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        dst_sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        dst_sa.sin_port = (33434u16 + u16::from(ttl)).to_be();
-        dst_sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(dst_octets) };
-
-        let started = std::time::Instant::now();
-        // SAFETY: `payload` and `dst_sa` are valid initialized buffers for the duration of `sendto`.
-        let sent = unsafe {
-            libc::sendto(
-                fd.0,
-                payload.as_ptr().cast::<libc::c_void>(),
-                payload.len(),
-                0,
-                (&raw const dst_sa).cast::<libc::sockaddr>(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            break;
-        }
-
-        let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLERR | libc::POLLIN, revents: 0 };
-        // SAFETY: `pfd` points to a single valid `pollfd` entry.
-        let ready = unsafe { libc::poll(&raw mut pfd, 1, 450) };
-        if ready <= 0 {
-            silent_streak = silent_streak.saturating_add(1);
-            if silent_streak >= 4 && !hops.is_empty() {
-                break;
-            }
-            continue;
-        }
-
-        let mut data_buf = [0u8; 256];
-        let mut ctrl_buf = [0u8; 512];
-        let mut iov =
-            libc::iovec { iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(), iov_len: data_buf.len() };
-        // SAFETY: Zero-initialized `msghdr` avoids musl/glibc private padding mismatches.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = ctrl_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = ctrl_buf.len() as _;
-
-        // SAFETY: All pointers in `msg` point to valid stack buffers for the duration of `recvmsg`.
-        let got = unsafe { libc::recvmsg(fd.0, &raw mut msg, libc::MSG_ERRQUEUE) };
-        if got < 0 {
-            silent_streak = silent_streak.saturating_add(1);
-            continue;
-        }
-        let rtt_ms = started.elapsed().as_millis().min(5000) as u32;
-        let mut hop_ip: Option<Ipv4Addr> = None;
-
-        // SAFETY: Iterates kernel-populated control messages strictly via POSIX CMSG macros.
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-            while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_RECVERR {
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    let ee_size = std::mem::size_of::<libc::sock_extended_err>();
-                    let sa_size = std::mem::size_of::<libc::sockaddr_in>();
-                    let needed = libc::CMSG_LEN((ee_size + sa_size) as u32) as usize;
-                    if ((*cmsg).cmsg_len as usize) >= needed {
-                        let ee = std::ptr::read_unaligned(data_ptr.cast::<libc::sock_extended_err>());
-                        if ee.ee_origin == libc::SO_EE_ORIGIN_ICMP {
-                            let offender_ptr = data_ptr.add(ee_size).cast::<libc::sockaddr_in>();
-                            let offender = std::ptr::read_unaligned(offender_ptr);
-                            if offender.sin_family as i32 == libc::AF_INET {
-                                let ip = Ipv4Addr::from(offender.sin_addr.s_addr.to_ne_bytes());
-                                if !ip.is_unspecified() {
-                                    hop_ip = Some(ip);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+    'ttl: for ttl in 1..=18u8 {
+        match probe_linux_udp_hop(fd.as_raw_fd(), dst_octets, ttl) {
+            UdpHopReply::Stop => break 'ttl,
+            UdpHopReply::Silent => {
+                silent_streak = silent_streak.saturating_add(1);
+                if silent_streak >= 4 && !hops.is_empty() {
+                    break 'ttl;
                 }
-                cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
             }
-        }
-
-        if let Some(ip) = hop_ip {
-            silent_streak = 0;
-            let addr = IpAddr::V4(ip);
-            if !hops.contains(&addr) {
-                hops.push(addr);
+            UdpHopReply::Replied(ip, rtt_ms) => {
+                silent_streak = 0;
+                let addr = IpAddr::V4(ip);
+                if !hops.contains(&addr) {
+                    hops.push(addr);
+                }
+                last_rtt = Some(rtt_ms);
+                if ip == dst_ip {
+                    break 'ttl;
+                }
             }
-            last_rtt = Some(rtt_ms);
-            if ip == dst_ip {
-                break;
-            }
-        } else {
-            silent_streak = silent_streak.saturating_add(1);
         }
     }
 
-    if hops.is_empty() {
-        None
-    } else {
-        Some((hops, last_rtt))
-    }
+    (!hops.is_empty()).then_some((hops, last_rtt))
 }
 
 async fn run_cmd_traceroute(program: &str, args: &[&str]) -> Option<(Vec<IpAddr>, Option<u32>)> {
@@ -632,14 +616,8 @@ async fn run_traceroute(target: &str) -> Option<(Vec<IpAddr>, Option<u32>)> {
     #[cfg(target_os = "linux")]
     {
         let owned = target.to_owned();
-        let native = tokio::time::timeout(
-            TRACE_DEADLINE,
-            tokio::task::spawn_blocking(move || native_udp_traceroute_linux(&owned)),
-        )
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .flatten();
+        let worker = tokio::task::spawn_blocking(move || native_udp_traceroute_linux(&owned));
+        let native = tokio::time::timeout(TRACE_DEADLINE, worker).await.ok().and_then(|res| res.ok()).flatten();
         if native.is_some() {
             return native;
         }
@@ -719,9 +697,10 @@ async fn probe_unlocks(tls_cfg: &ClientTls) -> Vec<UnlockInfo> {
 
     // Best-effort observed region from Cloudflare trace or YouTube GL to enrich
     // services whose 200 OK page does not redirect to a country-prefixed URL.
-    let fallback = [&gpt, &claude, &grok, &yt, &tiktok]
-        .into_iter()
-        .find_map(|entry| entry.as_ref().map(|u| &u.region).filter(|s| !s.is_empty()).cloned());
+    let region_sources = [&gpt, &claude, &grok, &yt, &tiktok];
+    let fallback = region_sources.into_iter().find_map(|entry| {
+        entry.as_ref().map(|u| &u.region).filter(|s| !s.is_empty()).cloned()
+    });
     let rows = [nf, disney, yt, tiktok, spotify, prime, gpt, claude, gemini, grok, bili, bahamut];
     let mut results = Vec::with_capacity(rows.len());
     for mut item in rows.into_iter().flatten() {
@@ -750,16 +729,16 @@ async fn probe_unlocks(tls_cfg: &ClientTls) -> Vec<UnlockInfo> {
 async fn https_fetch_limited(
     tls_cfg: &ClientTls,
     host: &str,
-    path: &str,
+    uri: &str,
     max_bytes: usize,
 ) -> Option<(u16, String, String)> {
     let fut = async {
         let stream = TcpStream::connect((host, 443)).await.ok()?;
         let server_name = ServerName::try_from(host.to_owned()).ok()?;
-        let connector = TlsConnector::from(Arc::clone(tls_cfg));
-        let mut tls = connector.connect(server_name, stream).await.ok()?;
+        let tls_client = TlsConnector::from(Arc::clone(tls_cfg));
+        let mut tls = tls_client.connect(server_name, stream).await.ok()?;
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/json,*/*\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            "GET {uri} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/json,*/*\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
         );
         tls.write_all(req.as_bytes()).await.ok()?;
         tls.flush().await.ok()?;
@@ -859,10 +838,10 @@ async fn check_netflix(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
 async fn service_response(
     tls: &ClientTls,
     host: &str,
-    path: &str,
+    uri: &str,
     limit: usize,
 ) -> Option<(u16, String, String)> {
-    https_fetch_limited(tls, host, path, limit).await.filter(|(status, ..)| *status < 500)
+    https_fetch_limited(tls, host, uri, limit).await.filter(|(status, ..)| *status < 500)
 }
 
 async fn check_disney(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -888,11 +867,9 @@ async fn check_cf_trace_unlock(tls_cfg: &ClientTls, service: &str, host: &str) -
 async fn check_youtube(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
     let (_, _, body) = service_response(tls_cfg, "www.youtube.com", "/premium", 163_840).await?;
     let restricted = body.contains("YouTube Premium is not available in your country");
-    let region = ["INNERTUBE_CONTEXT_GL", "GL", "countryCode"].into_iter()
-        .map(|key| extract_json_region(&body, key))
-        .find(|region| !region.is_empty())
-        .unwrap_or_default();
-    Some(availability("YouTube", region, restricted))
+    let keys = ["INNERTUBE_CONTEXT_GL", "GL", "countryCode"];
+    let found = keys.into_iter().map(|key| extract_json_region(&body, key)).find(|r| !r.is_empty());
+    Some(availability("YouTube", found.unwrap_or_default(), restricted))
 }
 
 async fn check_tiktok(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
@@ -938,13 +915,8 @@ async fn check_gemini(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
 }
 
 async fn check_bilibili_hktw(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
-    let (_, _, body) = service_response(
-        tls_cfg,
-        "api.bilibili.com",
-        "/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi",
-        4096,
-    )
-    .await?;
+    let uri = "/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi";
+    let (_, _, body) = service_response(tls_cfg, "api.bilibili.com", uri, 4096).await?;
     let ok = body.contains("\"code\":0");
     Some(availability("Bilibili 港澳台", if ok { "HKTW".into() } else { String::new() }, !ok))
 }

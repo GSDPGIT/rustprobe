@@ -28,7 +28,7 @@ fn next_tlv(buf: &[u8]) -> Option<DerTlv<'_>> {
             let (size, rest) = bytes.split_at_checked(usize::from(head & 0x7f))?;
             (size.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b)), rest)
         }
-        _ => return None,
+        _ => return Option::None,
     };
     let (body, tail) = payload.split_at_checked(length)?;
     Some(DerTlv { tag, body, tail })
@@ -57,7 +57,7 @@ pub(super) fn peer_chain_complete(certs: &[CertificateDer<'_>]) -> bool {
     match certs {
         [] => false,
         [leaf] => cert_is_self_issued(leaf.as_ref()),
-        _ => true,
+        [_, ..] => true,
     }
 }
 
@@ -88,7 +88,7 @@ pub(super) fn parse_asn1_utc(tag: u8, raw: &[u8]) -> Option<i64> {
     let (year_bytes, fields) = match tag {
         TAG_UTC_TIME => value.split_at_checked(2)?,
         TAG_GEN_TIME => value.split(|&c| c == b'.').next()?.split_at_checked(4)?,
-        _ => return None,
+        _ => return Option::None,
     };
     let decimal = |digits: &[u8]| digits.iter().try_fold(0i64, |n, &d| {
         d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
@@ -103,7 +103,7 @@ pub(super) fn parse_asn1_utc(tag: u8, raw: &[u8]) -> Option<i64> {
     let seconds = match (remainder, tail) {
         ([], []) => 0,
         ([], [pair]) => decimal(pair)?,
-        _ => return None,
+        _ => return Option::None,
     };
     let month = usize::try_from(decimal(month)?).ok()?;
     let day = decimal(day)?;

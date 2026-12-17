@@ -17,7 +17,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 /// Normalized wire spelling and indices into the same buffer. Exclusions
 /// take precedence even when the same name was previously included.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Ifaces {
     pub(super) spec: Arc<str>,
     only: Vec<std::ops::Range<usize>>,
@@ -91,7 +91,7 @@ pub(in crate::collect) fn skip_iface(iface: &str) -> bool {
             prefixed(iface, &["br-", "gretap", "ifb", "kube", "nerdctl", "podman", "zt"]),
         Some(b'l') => iface.starts_with("lxc") || virtual_link(iface),
         Some(b'd' | b't' | b'u' | b'w') => virtual_link(iface),
-        _ => false,
+        _ => bool::default(),
     }
 }
 
@@ -104,7 +104,7 @@ type RankedAddress = ((bool, bool), IpAddr);
 
 // First address wins ties. Each platform feeds its own eligible candidates;
 // temporary v6 is a secondary sort key, not a reason to prefer private v4.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Addresses {
     best: [Option<RankedAddress>; 2],
 }
@@ -140,8 +140,8 @@ impl Addresses {
     }
 
     pub(super) fn finish(self) -> (String, String) {
-        let [v4, v6] = self.best.map(|entry| entry.map_or_else(String::new, |(_, ip)| ip.to_string()));
-        (v4, v6)
+        let [ip4, ip6] = self.best.map(|entry| entry.map_or_else(String::new, |(_, ip)| ip.to_string()));
+        (ip4, ip6)
     }
 
     #[cfg(windows)]
@@ -154,13 +154,13 @@ impl Addresses {
 }
 
 pub(in crate::collect) fn epoch<'a>(boot_id: &str, iface_names: impl Iterator<Item = &'a str>) -> Arc<str> {
-    let mut sorted: Vec<&str> = iface_names.collect();
-    sorted.sort_unstable();
+    let mut names: Vec<&str> = iface_names.collect();
+    names.sort_unstable();
     let mut hash = FNV_OFFSET;
     let mut feed = |byte: u8| {
         hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
     };
-    for (idx, iface) in sorted.iter().enumerate() {
+    for (idx, iface) in names.iter().enumerate() {
         if idx != 0 {
             feed(b'\n');
         }
@@ -169,7 +169,7 @@ pub(in crate::collect) fn epoch<'a>(boot_id: &str, iface_names: impl Iterator<It
     format!("{boot_id}/{hash:016x}").into()
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct NetRateTracker {
     window: CounterWindow,
     membership: Option<Arc<str>>,

@@ -7,14 +7,14 @@ mod x509;
 
 use crate::transport::*;
 use crate::collect::{is_public, PingResult};
-use std::time::Instant;
+pub(super) use std::time::Instant;
 
 pub use http::parse_http_status;
 pub use icmp::icmp_ping;
 
 pub(crate) const MAX_PING_TASKS: usize = 64;
 pub(crate) const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(900);
-const MAX_PING_ADDRS: usize = 3;
+pub(super) const MAX_PROBE_ADDRS: usize = 3;
 
 fn default_probe_kind() -> String {
     "tcp".to_string()
@@ -23,8 +23,10 @@ fn default_probe_kind() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct PingTask {
     pub(crate) id: i64,
-    target: String,
-    interval: u64,
+    #[serde(rename = "target")]
+    dest: String,
+    #[serde(rename = "interval")]
+    period_secs: u64,
     #[serde(default = "default_probe_kind")]
     kind: String,
     #[serde(flatten)]
@@ -49,14 +51,14 @@ enum Check<'a> {
 
 impl PingTask {
     pub(crate) fn period(&self) -> Duration {
-        Duration::from_secs(self.interval.clamp(5, 3600))
+        Duration::from_secs(self.period_secs.clamp(5, 3600))
     }
 
     pub fn schedule<'a>(&'a self, private: bool, tls: &'a ClientTls) -> Schedule<'a> {
         let check = match self.kind.as_str() {
             k if k.eq_ignore_ascii_case("icmp") => Check::Icmp,
             k if k.eq_ignore_ascii_case("http") || k.eq_ignore_ascii_case("https") =>
-                Check::Web(http::Request::compile(&self.target)),
+                Check::Web(http::Request::compile(&self.dest)),
             _ => Check::Tcp,
         };
         Schedule { task: self, check, private, tls, jitter: JitterEstimator::default() }
@@ -69,14 +71,14 @@ impl PingTask {
 
 impl Schedule<'_> {
     pub(crate) fn target(&self) -> &str {
-        &self.task.target
+        &self.task.dest
     }
 
     pub async fn sample(&mut self) -> Option<PingResult> {
         let task = self.task;
         let mut result = match &self.check {
-            Check::Tcp => task.result(tcp_ping(&task.target, self.private).await?),
-            Check::Icmp => task.result(icmp_ping(&task.target, self.private).await?),
+            Check::Tcp => task.result(tcp_ping(&task.dest, self.private).await?),
+            Check::Icmp => task.result(icmp_ping(&task.dest, self.private).await?),
             Check::Web(Some(request)) => request.run(task, self.private, self.tls).await?,
             Check::Web(None) => task.result(-1),
         };
@@ -86,7 +88,7 @@ impl Schedule<'_> {
 }
 
 /// Smoothed interarrival jitter estimator (`J += (|D| - J) / 16`).
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct JitterEstimator {
     last_good_ms: Option<i32>,
     smoothed: f64,
@@ -123,24 +125,24 @@ fn elapsed_ms(started: Instant) -> i32 {
 }
 
 pub async fn handshake(addrs: impl Iterator<Item = SocketAddr>) -> i32 {
-    for addr in addrs.take(MAX_PING_ADDRS) {
-        let started = Instant::now();
+    for addr in addrs.take(MAX_PROBE_ADDRS) {
+        let began = Instant::now();
         if let Ok(Ok(_)) = tokio::time::timeout(HANDSHAKE_DEADLINE, TcpStream::connect(addr)).await {
-            return elapsed_ms(started);
+            return elapsed_ms(began);
         }
     }
     -1
 }
 
 #[cfg(test)]
-pub(crate) use tests::UTC_CERT_PEM;
+pub(crate) use spec_tests::UTC_CERT_PEM;
 
 scenarios! {
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
     shared {
-        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-        use crate::tests::loopback;
-        use tokio_rustls::TlsAcceptor;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+        use crate::spec_tests::loopback;
+        use tokio_rustls::TlsAcceptor as Acceptor;
 
         use super::http::{body_contains_keyword, parse_target_url};
         use super::icmp::{
@@ -161,7 +163,7 @@ scenarios! {
             }
 
             pub(crate) fn with_interval(mut self, seconds: u64) -> Self {
-                self.interval = seconds;
+                self.period_secs = seconds;
                 self
             }
         }
@@ -169,18 +171,19 @@ scenarios! {
         pub(crate) const UTC_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/utc-time.pem");
         const GEN_CERT_PEM: &[u8] = include_bytes!("../../tests/fixtures/generalized-time.pem");
 
-        async fn serve(tls: Option<TlsAcceptor>) -> SocketAddr {
+        async fn serve(tls: Option<Acceptor>) -> SocketAddr {
             let (listener, addr) = loopback().await;
             tokio::spawn(accept_connections(listener, tls));
             addr
         }
 
-        async fn accept_connections(listener: tokio::net::TcpListener, tls: Option<TlsAcceptor>) {
+        async fn accept_connections(listener: tokio::net::TcpListener, tls: Option<Acceptor>) {
             while let Ok((stream, _)) = listener.accept().await {
-                if let Some(server) = &tls {
-                    tokio::spawn(reply_tls(server.accept(stream)));
-                } else {
-                    reply(stream, false).await;
+                match &tls {
+                    Some(server) => {
+                        tokio::spawn(reply_tls(server.accept(stream)));
+                    }
+                    None => reply(stream, false).await,
                 }
             }
         }
@@ -212,7 +215,7 @@ scenarios! {
                 ("203.0.113.1:443", Some("203.0.113.1")),
                 ("example.com:8080", Some("example.com")),
                 ("2001:4860:4860::8888", Some("2001:4860:4860::8888")),
-                ("[2001:db8::1]:443", Some("2001:db8::1")),
+                ("[2001:db8::1]:443", Option::Some("2001:db8::1")),
                 ("icmp://1.1.1.1/", Some("1.1.1.1")),
                 ("user@example.com", None),
                 ("", None),
@@ -284,14 +287,14 @@ scenarios! {
             assert!(parsed.tls && parsed.host == "example.com" && parsed.host_header == "example.com:8443");
             assert_eq!((parsed.port, parsed.path.as_ref()), (8443, "/api/health?x=1"));
             let v6 = parse_target_url("http://[2001:db8::1]/").unwrap();
-            assert!(!v6.tls && v6.host == "2001:db8::1" && v6.host_header == "[2001:db8::1]" && v6.port == 80);
+            assert_eq!((v6.tls, v6.host, v6.host_header.as_ref(), v6.port), (false, "2001:db8::1", "[2001:db8::1]", 80));
             assert!(parse_target_url("http://user@example.com/").is_none());
             assert!(parse_target_url("http://example.com/\r\nX: 1").is_none());
             assert!(parse_target_url("ftp://example.com/").is_none());
             assert_eq!(parse_http_status(b"HTTP/1.1 204 No Content\r\n\r\n"), Some(204));
             assert_eq!(parse_http_status(b"HTTP/1.0 503 Unavailable\r\n\r\n"), Some(503));
             assert_eq!(parse_http_status(b"BAD 200 OK\r\n\r\n"), None);
-            assert_eq!(parse_http_status(b"HTTP/1.1 999 Bad\r\n\r\n"), None);
+            assert!(parse_http_status(b"HTTP/1.1 999 Bad\r\n\r\n").is_none());
             assert!(body_contains_keyword(b"3\r\nhel\r\n6\r\nlo-rp!\r\n0\r\n\r\n", b"hello-rp!", true));
         }
     }
@@ -304,7 +307,8 @@ scenarios! {
             tokio::spawn(async move { while tcp_srv.accept().await.is_ok() {} });
             assert_eq!(tcp_ping(&tcp_addr.to_string(), false).await, Some(-1));
             assert!(tcp_ping(&tcp_addr.to_string(), true).await.unwrap() >= 0);
-            assert_eq!(tcp_ping("10.0.0.1:80", false).await, Some(-1));
+            let blocked_v4 = tcp_ping("10.0.0.1:80", false).await;
+            assert_eq!(blocked_v4, Some(-1));
             assert_eq!(icmp_ping("127.0.0.1", false).await, Some(-1));
             assert!(icmp_ping("127.0.0.1:443", true).await.unwrap() >= 0);
 
@@ -315,10 +319,11 @@ scenarios! {
             roots.add(ca)?;
             let cfg = Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
 
-            let http_task = |id, url: String, code, keyword: &str| PingTask {
-                kind: "http".into(),
-                http: http::Expectations { expect_code: code, expect_keyword: keyword.into() },
-                ..PingTask::fixture(id, url, 60)
+            let http_task = |id, url: String, code, keyword: &str| {
+                let mut task = PingTask::fixture(id, url, 60);
+                task.kind = String::from("http");
+                task.http = http::Expectations { expect_code: code, expect_keyword: keyword.into() };
+                task
             };
             let ok_url = format!("http://{http_addr}/ok");
             let task = http_task(7, ok_url.clone(), 0, "healthy");
@@ -345,7 +350,7 @@ scenarios! {
             let srv_cfg = Arc::new(
                 rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf.clone()], key)?,
             );
-            let tls_addr = serve(Some(TlsAcceptor::from(srv_cfg))).await;
+            let tls_addr = serve(Some(Acceptor::from(srv_cfg))).await;
 
             let https_t = http_task(42, format!("https://{tls_addr}/probe"), 201, "tls-ready");
             let tls_out = https_t.schedule(true, &cfg).sample().await.unwrap();

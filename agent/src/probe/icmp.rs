@@ -10,14 +10,14 @@ use super::Instant;
 
 use tokio::process::Command;
 
-use super::{elapsed_ms, endpoints, HANDSHAKE_DEADLINE, MAX_PING_ADDRS};
+use super::{elapsed_ms, endpoints, HANDSHAKE_DEADLINE, MAX_PROBE_ADDRS};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const ICMP_SOCKET_TIMEOUT: Duration = Duration::from_millis(1000);
 
 const PING_SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(1200);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(super) const ICMP_ECHO_MAGIC: [u8; 8] = *b"RSTPROBE";
 
 #[cfg(target_os = "linux")]
@@ -80,20 +80,22 @@ pub fn build_icmp_echo_request(v6: bool, id: u16, seq: u16, tag: &[u8; 8]) -> [u
 
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_icmp_echo_reply(v6: bool, packet: &[u8], want_seq: u16, want_tag: &[u8; 8]) -> bool {
-    let body = if !v6 && packet.len() >= 20 && (packet[0] >> 4) == 4 && packet[0] != 0 {
-        let hdr_len = usize::from(packet[0] & 0x0f) * 4;
-        if hdr_len < 20 || packet.len() < hdr_len + 16 {
-            return false;
+    let body = match !v6 && packet.len() >= 20 && (packet[0] >> 4) == 4 && packet[0] != 0 {
+        true => {
+            let hdr_len = usize::from(packet[0] & 0x0f) * 4;
+            if hdr_len < 20 || packet.len() < hdr_len + 16 {
+                return bool::default();
+            }
+            &packet[hdr_len..]
         }
-        &packet[hdr_len..]
-    } else {
-        packet
+        false => packet,
     };
     let reply_type = if v6 { 129 } else { 0 };
-    if body.len() < 16 || body[0] != reply_type || body[1] != 0 {
-        return false;
-    }
-    u16::from_be_bytes([body[6], body[7]]) == want_seq && &body[8..16] == want_tag
+    body.len() >= 16
+        && body[0] == reply_type
+        && body[1] == 0
+        && u16::from_be_bytes([body[6], body[7]]) == want_seq
+        && &body[8..16] == want_tag
 }
 
 pub fn parse_ping_output(stdout: &str) -> Option<i32> {
@@ -138,15 +140,15 @@ fn parse_leading_ms(raw: &str) -> Option<(i32, bool)> {
 
 pub async fn icmp_ping(target: &str, allow_private: bool) -> Option<i32> {
     let Some(host) = extract_icmp_host(target) else {
-        return Some(-1);
+        return Option::Some(-1);
     };
-    let mut targets = Vec::with_capacity(MAX_PING_ADDRS);
-    for addr in endpoints((host, 0), allow_private, HANDSHAKE_DEADLINE).await? {
+    let mut targets = Vec::with_capacity(MAX_PROBE_ADDRS);
+    'addrs: for addr in endpoints((host, 0), allow_private, HANDSHAKE_DEADLINE).await? {
         let ip = addr.ip();
         if !targets.contains(&ip) {
             targets.push(ip);
-            if targets.len() == MAX_PING_ADDRS {
-                break;
+            if targets.len() == MAX_PROBE_ADDRS {
+                break 'addrs;
             }
         }
     }
@@ -211,8 +213,9 @@ fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
     let timeout_ms = ICMP_SOCKET_TIMEOUT.as_millis().min(u32::MAX as u128) as u32;
     let payload = ICMP_ECHO_MAGIC;
 
-    match ip {
-        IpAddr::V4(v4) => {
+    let target_ip = ip;
+    match target_ip {
+        IpAddr::V4(addr4) => {
             // SAFETY: IcmpCreateFile takes no arguments and returns an opaque handle or INVALID_HANDLE_VALUE.
             let raw = unsafe { IcmpCreateFile() };
             if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -220,7 +223,7 @@ fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
             }
             let guard = IcmpHandle(raw);
             let mut reply_buf = vec![0u8; size_of::<EchoReplyV4>() + payload.len() + 16];
-            let dest = u32::from_ne_bytes(v4.octets());
+            let dest = u32::from_ne_bytes(addr4.octets());
             // SAFETY: Buffers and lengths are valid for the duration of this synchronous call.
             let count = unsafe {
                 IcmpSendEcho(
@@ -239,13 +242,12 @@ fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
             }
             // SAFETY: reply_buf is sized larger than EchoReplyV4 and populated by IcmpSendEcho.
             let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<EchoReplyV4>()) };
-            if reply.Status == IP_SUCCESS {
-                Ok(i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
-            } else {
-                Ok(-1)
-            }
+            let rtt = (reply.Status == IP_SUCCESS)
+                .then(|| i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
+                .unwrap_or(-1);
+            Ok(rtt)
         }
-        IpAddr::V6(v6) => {
+        IpAddr::V6(addr6) => {
             // SAFETY: Icmp6CreateFile takes no arguments and returns an opaque handle or INVALID_HANDLE_VALUE.
             let raw = unsafe { Icmp6CreateFile() };
             if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -256,7 +258,7 @@ fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
             src.sin6_family = AF_INET6;
             let mut dst: SOCKADDR_IN6 = unsafe { zeroed() };
             dst.sin6_family = AF_INET6;
-            dst.sin6_addr.u.Byte = v6.octets();
+            dst.sin6_addr.u.Byte = addr6.octets();
             let mut reply_buf = vec![0u8; size_of::<ICMPV6_ECHO_REPLY_LH>() + payload.len() + 32];
             // SAFETY: All pointers and buffer lengths are valid for this synchronous call.
             let count = unsafe {
@@ -280,11 +282,10 @@ fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
             }
             // SAFETY: reply_buf is larger than ICMPV6_ECHO_REPLY_LH and populated by Icmp6SendEcho2.
             let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>()) };
-            if reply.Status == IP_SUCCESS {
-                Ok(i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
-            } else {
-                Ok(-1)
-            }
+            let rtt = (reply.Status == IP_SUCCESS)
+                .then(|| i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
+                .unwrap_or(-1);
+            Ok(rtt)
         }
     }
 }
@@ -308,15 +309,15 @@ async fn linux_dgram_echo(ip: IpAddr, seq: u16) -> Result<i32, ()> {
     sock.connect(SocketAddr::new(ip, 0)).await.map_err(|_| ())?;
 
     let req = build_icmp_echo_request(is_v6, 0, seq, &ICMP_ECHO_MAGIC);
-    let t0 = Instant::now();
+    let sent_at = Instant::now();
     sock.send(&req).await.map_err(|_| ())?;
 
     let wait_reply = async {
         let mut rx = [0u8; 128];
-        loop {
+        'recv: loop {
             let len = sock.recv(&mut rx).await.map_err(|_| ())?;
             if parse_icmp_echo_reply(is_v6, &rx[..len], seq, &ICMP_ECHO_MAGIC) {
-                return Ok(elapsed_ms(t0));
+                break 'recv Ok(elapsed_ms(sent_at));
             }
         }
     };
@@ -331,7 +332,7 @@ async fn cli_ping_fallback(ip: IpAddr) -> i32 {
     let mut cmd = os_ping_cmd(ip, &ip_text);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
 
-    let t0 = Instant::now();
+    let sent_at = Instant::now();
     let Ok(Ok(output)) = tokio::time::timeout(PING_SUBPROCESS_TIMEOUT, cmd.output()).await else {
         return -1;
     };
@@ -339,7 +340,7 @@ async fn cli_ping_fallback(ip: IpAddr) -> i32 {
         return -1;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_ping_output(&text).unwrap_or_else(|| elapsed_ms(t0))
+    parse_ping_output(&text).unwrap_or_else(|| elapsed_ms(sent_at))
 }
 
 #[cfg(target_os = "linux")]
@@ -352,11 +353,11 @@ fn os_ping_cmd(_ip: IpAddr, ip_text: &str) -> Command {
 #[cfg(target_os = "macos")]
 fn os_ping_cmd(ip: IpAddr, ip_text: &str) -> Command {
     let mut cmd = Command::new(if ip.is_ipv4() { "ping" } else { "ping6" });
-    if ip.is_ipv4() {
-        cmd.args(["-n", "-c", "1", "-W", "1000", ip_text]);
-    } else {
-        cmd.args(["-n", "-c", "1", ip_text]);
-    }
+    let args: &[&str] = match ip.is_ipv4() {
+        true => &["-n", "-c", "1", "-W", "1000", ip_text],
+        false => &["-n", "-c", "1", ip_text],
+    };
+    cmd.args(args);
     cmd
 }
 

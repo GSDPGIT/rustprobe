@@ -28,7 +28,7 @@ pub(crate) struct AgentConfig {
     pub service: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Hub {
     pub(crate) url: String,
     pub(crate) token: String,
@@ -51,7 +51,7 @@ const OPTIONS: &[(&str, &str, &str)] = &[
     ("--service", "", ""),
 ];
 
-fn usage() -> ! {
+fn print_usage_and_exit() -> ! {
     use std::fmt::Write;
     let version = env!("CARGO_PKG_VERSION");
     let mut text = format!("rustprobe-agent {version}\n\n");
@@ -61,7 +61,8 @@ fn usage() -> ! {
         let _ = writeln!(text, "  {label:<22}{help}");
     }
     eprintln!("{text}");
-    std::process::exit(2)
+    let exit_code = 2i32;
+    std::process::exit(exit_code)
 }
 
 pub fn parse_env_file(raw: &str) -> HashMap<String, String> {
@@ -88,15 +89,18 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
     let mut flags = HashMap::new();
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
-            usage();
+            print_usage_and_exit();
         }
         let Some(&(flag, placeholder, _)) = OPTIONS.iter().find(|entry| entry.0 == arg) else {
             bail!("unknown argument: {arg}");
         };
-        let value =
-            if placeholder.is_empty() { String::new() } else { args.next().unwrap_or_else(|| usage()) };
+        let value = if placeholder.is_empty() {
+            String::new()
+        } else {
+            args.next().unwrap_or_else(|| print_usage_and_exit())
+        };
         if flag == "--interval" && value.parse::<u64>().is_err() {
-            usage();
+            print_usage_and_exit();
         }
         flags.insert(flag, value);
     }
@@ -123,10 +127,10 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(1)
         .clamp(1, 3600);
-    let server = setting("--server", "RUSTPROBE_SERVER").unwrap_or_else(|| usage());
-    let token = setting("--token", "RUSTPROBE_TOKEN").unwrap_or_else(|| usage());
+    let server = setting("--server", "RUSTPROBE_SERVER").unwrap_or_else(|| print_usage_and_exit());
+    let token = setting("--token", "RUSTPROBE_TOKEN").unwrap_or_else(|| print_usage_and_exit());
     let names = setting("--iface", "RUSTPROBE_IFACE").unwrap_or_default();
-    let ifaces = collect::Ifaces::parse(&names).map_err(anyhow::Error::msg)?;
+    let iface_filter = collect::Ifaces::parse(&names).map_err(anyhow::Error::msg)?;
     let admin_pubkey = setting("--admin-pubkey", "RUSTPROBE_ADMIN_PUBKEY")
         .filter(|raw| !raw.trim().is_empty())
         .map(|raw| ops::parse_admin_pubkey(&raw).map_err(anyhow::Error::msg))
@@ -138,7 +142,7 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
     Ok(AgentConfig {
         hub: Hub { url: build_ws_url(&server, insecure)?, token, allow_private_ping, use_cbor },
         report_period: Duration::from_secs(seconds),
-        ifaces,
+        ifaces: iface_filter,
         admin_pubkey,
         ops_state_dir: env("RUSTPROBE_OPS_STATE_DIR").map(PathBuf::from),
         ops_restart_allowlist,
@@ -149,7 +153,8 @@ pub fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<AgentConfig> 
 }
 
 pub fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
 }
 
 pub fn shared_tls_config() -> ClientTls {
@@ -164,19 +169,21 @@ pub fn shared_tls_config() -> ClientTls {
         if let Some(extra) = std::env::var("SSL_CERT_FILE").ok().filter(|p| !p.is_empty()) {
             import(&extra);
         }
-        #[cfg(unix)]
+        #[cfg(target_family = "unix")]
         {
             // Keep the system priority explicit. Only a successfully parsed
             // bundle stops the search; no paths are allocated at startup.
-            let bundles = [
-                "/etc/ssl/certs/ca-certificates.crt",
-                "/etc/pki/tls/certs/ca-bundle.crt",
-                "/etc/ssl/ca-bundle.pem",
-                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-                "/etc/ssl/cert.pem",
-                "/usr/local/share/certs/ca-root-nss.crt",
+            let etc_bundles = [
+                ("ssl/certs", "ca-certificates.crt"),
+                ("pki/tls/certs", "ca-bundle.crt"),
+                ("ssl", "ca-bundle.pem"),
+                ("pki/ca-trust/extracted/pem", "tls-ca-bundle.pem"),
+                ("ssl", "cert.pem"),
             ];
-            let _ = bundles.into_iter().any(import);
+            let loaded = etc_bundles.into_iter().any(|(dir, file)| import(&format!("/etc/{dir}/{file}")));
+            if !loaded {
+                let _ = import("/usr/local/share/certs/ca-root-nss.crt");
+            }
         }
         append_webpki_roots(&mut store);
         Arc::new(rustls::ClientConfig::builder().with_root_certificates(store).with_no_client_auth())
@@ -189,11 +196,10 @@ pub fn append_pem_roots(store: &mut RootCertStore, pem: &[u8]) -> usize {
 
 pub fn append_webpki_roots(store: &mut RootCertStore) {
     for root in webpki_roots::TLS_SERVER_ROOTS {
-        let exists = store
-            .roots
-            .iter()
-            .any(|r| r.subject == root.subject && r.subject_public_key_info == root.subject_public_key_info);
-        if !exists {
+        let same = |r: &rustls::pki_types::TrustAnchor<'_>| {
+            r.subject == root.subject && r.subject_public_key_info == root.subject_public_key_info
+        };
+        if !store.roots.iter().any(same) {
             store.roots.push(root.clone());
         }
     }
@@ -202,8 +208,8 @@ pub fn append_webpki_roots(store: &mut RootCertStore) {
 pub fn ws_buffer_config() -> WebSocketConfig {
     const BUFFER: usize = 4 * 1024;
     let limit = Some(MAX_MESSAGE);
-    WebSocketConfig::default()
-        .read_buffer_size(BUFFER)
+    let base = WebSocketConfig::default();
+    base.read_buffer_size(BUFFER)
         .write_buffer_size(BUFFER)
         .max_write_buffer_size(4 * BUFFER)
         .max_message_size(limit)
@@ -218,21 +224,20 @@ pub async fn upgrade(
         Some("wss") => Connector::Rustls(shared_tls_config()),
         _ => Connector::Plain,
     };
-    client_async_tls_with_config(req, socket, Some(ws_buffer_config()), Some(connector))
-        .await
-        .map(|(ws, _)| ws)
+    let handshake = client_async_tls_with_config(req, socket, Some(ws_buffer_config()), Some(connector));
+    handshake.await.map(|(ws, _)| ws)
 }
 
 pub fn build_ws_url(server: &str, allow_insecure: bool) -> Result<String> {
-    let base = server.trim_end_matches('/');
-    let (secure, rest) = base
+    let trimmed = server.trim_end_matches('/');
+    let (secure, rest) = trimmed
         .split_once("://")
         .and_then(|(scheme, tail)| match scheme.to_ascii_lowercase().as_str() {
             "https" | "wss" => Some((true, tail)),
             "http" | "ws" => Some((false, tail)),
-            _ => None,
+            _ => Option::None,
         })
-        .unwrap_or((!allow_insecure, base));
+        .unwrap_or((!allow_insecure, trimmed));
     let root = rest.split_once("://").map_or(rest, |(head, _)| head);
     let authority = root.split_once('/').map_or(root, |(head, _)| head);
     ensure!(

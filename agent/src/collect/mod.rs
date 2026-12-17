@@ -72,7 +72,7 @@ fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool
 
 // Every eligible mount contributes to the totals. Keep the same stable
 // lexical prefix as sort + truncate, without retaining the entire table.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 struct DiskInventory {
     totals_only: bool,
     bytes: (u64, u64), // total and used, including mounts outside the visible prefix
@@ -81,7 +81,7 @@ struct DiskInventory {
 
 impl DiskInventory {
     // Small filesystems are included only in the totals.
-    const MIN_DISK_MOUNT_BYTES: u64 = 64 * 1024 * 1024;
+    const MIN_MOUNT_BYTES: u64 = 64 << 20;
     const MAX_DISK_MOUNTS: usize = wire_codec::telemetry::MAX_DISKS;
 
     fn record(
@@ -93,7 +93,7 @@ impl DiskInventory {
         let (capacity, occupied) = &mut self.bytes;
         *capacity = capacity.saturating_add(total);
         *occupied = occupied.saturating_add(used);
-        if !self.totals_only && total > Self::MIN_DISK_MOUNT_BYTES {
+        if !self.totals_only && total > Self::MIN_MOUNT_BYTES {
             let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
             if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
                 let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
@@ -105,7 +105,7 @@ impl DiskInventory {
 
 // Shared by interface byte counters and Linux disk sectors. A failed read
 // skips the entire window; a successful empty read clears its history.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CounterWindow {
     devices: HashMap<String, (u64, [u64; 2])>,
     last: Option<Instant>,
@@ -153,7 +153,7 @@ fn accumulate(sum: &mut [u64; 2], next: [u64; 2], before: [u64; 2]) {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Storage {
     memory: (u64, u64, Option<u64>),
     swap: (u64, u64),
@@ -168,7 +168,7 @@ pub(crate) struct Collector {
 }
 
 struct Host {
-    ifaces: Ifaces,
+    iface_filter: Ifaces,
     identity: Arc<Facts>,
     boot: String,
     network: NetRateTracker,
@@ -176,8 +176,8 @@ struct Host {
 }
 
 impl Host {
-    fn new(ifaces: Ifaces, boot: String, identity: Facts) -> Self {
-        Self { ifaces, identity: Arc::new(identity), boot, network: NetRateTracker::default(), cpu: None }
+    fn new(iface_filter: Ifaces, boot: String, identity: Facts) -> Self {
+        Self { iface_filter, identity: Arc::new(identity), boot, network: NetRateTracker::default(), cpu: None }
     }
 
     // A session can retain its last hello while the collector refreshes.
@@ -238,7 +238,7 @@ impl Collector {
     }
 
     pub(crate) fn counted_ifaces(&self) -> Vec<String> {
-        Driver::interface_names(&self.host.ifaces)
+        Driver::interface_names(&self.host.iface_filter)
     }
 
     #[cfg(windows)]
@@ -259,8 +259,8 @@ impl Collector {
     /// driver. All rates in a frame use that same monotonic timestamp.
     pub(crate) fn collect(&mut self) -> Metrics {
         let at = Instant::now();
-        let mut frame = Metrics { iface: self.host.ifaces.spec.clone(), ..Metrics::default() };
-        let sample = self.driver.sample(&self.host.ifaces, at, &mut frame);
+        let mut frame = Metrics { iface: self.host.iface_filter.spec.clone(), ..Metrics::default() };
+        let sample = self.driver.sample(&self.host.iface_filter, at, &mut frame);
         self.host.project(&mut frame, at, sample);
         frame
     }
@@ -314,7 +314,7 @@ impl CpuSample {
 
 scenarios! {
     shared {
-        use anyhow::Context;
+        use anyhow::Context as _;
         use std::{net::{IpAddr, Ipv4Addr, Ipv6Addr}, time::{Duration, Instant}};
 
         use super::network::{epoch, valid_iface_name};
@@ -582,21 +582,17 @@ scenarios! {
             let origin = Instant::now();
             let mut rates = |sec, rows: &[(&str, u64, u64)]| {
                 let at = origin + Duration::from_secs(sec);
-                let (_, _, _, rx, tx) = tracker.report("boot", Some(rows), at);
-                (rx, tx)
+                let (_, _, _, rx_bps, tx_bps) = tracker.report("boot", Some(rows), at);
+                (rx_bps, tx_bps)
             };
 
             assert_eq!(rates(0, &[("eth0", 1000, 2000)]), (0, 0));
             assert_eq!(rates(2, &[("eth0", 1200, 2400)]), (100, 200));
             assert_eq!(rates(4, &[("eth0", 50, 60)]), (0, 0));
-            assert_eq!(
-                rates(6, &[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)]),
-                (100, 200)
-            );
-            assert_eq!(
-                rates(8, &[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)]),
-                (200, 400)
-            );
+            let s6 = rates(6, &[("eth0", 250, 460), ("eth1", 9_000_000, 9_000_000)]);
+            assert_eq!(s6, (100, 200));
+            let s8 = rates(8, &[("eth0", 450, 860), ("eth1", 9_000_200, 9_000_400)]);
+            assert_eq!(s8, (200, 400));
             assert_eq!(rates(10, &[("eth0", 650, 1260)]), (100, 200));
             assert_eq!(tracker.tracked_len(), 1);
         }
@@ -615,7 +611,7 @@ scenarios! {
 
         mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes {
             let mut inventory = DiskInventory::default();
-            let size = DiskInventory::MIN_DISK_MOUNT_BYTES + 1;
+            let size = DiskInventory::MIN_MOUNT_BYTES + 1;
             for id in (0..32).rev() {
                 inventory.record(format!("/{id:02}"), (size, 3), || "test".into());
                 assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
@@ -662,7 +658,7 @@ scenarios! {
                     scope.spawn(|| {
                         let start = Instant::now();
                         while start.elapsed() < Duration::from_millis(350) {
-                            std::hint::black_box(0u64);
+                            let _ = std::hint::black_box(1u64);
                         }
                     });
                 }

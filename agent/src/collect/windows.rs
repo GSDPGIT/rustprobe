@@ -57,7 +57,7 @@ impl Driver {
         let raw_boot_id = compute_boot_id();
 
         let identity = Facts::host(os, kernel, virt, cpu_name, cpu_cores);
-        let driver = Self {
+        let driver = Driver {
             devices: collect_in_background(),
             drives: Background::start("windows-disks", Duration::from_secs(30), |_| {
                 Some(scan_fixed_drives())
@@ -134,7 +134,7 @@ fn process_counts(sample: &mut Storage) -> u32 {
     let mut perf: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     perf.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
     if unsafe { GetPerformanceInfo(&mut perf, perf.cb) } == 0 {
-        return 0;
+        return 0u32;
     }
     let (total, used, cached) = &mut sample.memory;
     let bytes = (perf.SystemCache as u64).saturating_mul(perf.PageSize as u64);
@@ -238,78 +238,78 @@ fn interface(row: &MIB_IF_ROW2, ifaces: &Ifaces) -> Option<(String, u64, u64)> {
 // Counter selection and primary address preference have a common set of
 // software adapters, but differ on e.g. VM guest NICs and tunnel aliases.
 fn software_alias(lower: &str) -> bool {
-    [
-        "vethernet", "wsl", "tailscale", "wireguard", "wintun",
-        "clash", "mihomo", "meta", "docker",
-    ].iter().any(|part| lower.contains(part))
+    const NAMES: &[&str] = &[
+        "vethernet", "wsl", "tailscale", "wireguard", "wintun", "clash", "mihomo", "meta", "docker",
+    ];
+    NAMES.iter().any(|part| lower.contains(part))
 }
 
 fn is_physical_windows_nic(row: &MIB_IF_ROW2, alias: &str) -> bool {
-    if matches!(row.Type, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL)
-        || row.TunnelType != 0 || row.OperStatus != IF_OPER_STATUS_UP || alias.ends_with("-0000")
-    {
-        return false;
+    let basic_ok = !matches!(row.Type, IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL)
+        && row.TunnelType == 0
+        && row.OperStatus == IF_OPER_STATUS_UP
+        && !alias.ends_with("-0000");
+    basic_ok && {
+        let lower = alias.to_ascii_lowercase();
+        let excluded = ["loopback", "utun", "zerotier", "teredo", "isatap"];
+        !software_alias(&lower)
+            && !excluded.iter().any(|part| lower.contains(part))
+            && {
+                // A Hyper-V guest's "Microsoft Hyper-V Network Adapter" is physical
+                // for accounting purposes, unlike a local virtual Ethernet switch.
+                let mut description = utf16_z(&row.Description);
+                description.make_ascii_lowercase();
+                let skip_desc = [
+                    "hyper-v virtual ethernet",
+                    "wan miniport",
+                    "qos packet scheduler",
+                    "lightweight filter",
+                    "filter driver",
+                    "wintun",
+                    "wireguard",
+                    "tailscale",
+                    "tap-windows",
+                    "openvpn",
+                    "vmware virtual ethernet",
+                    "virtualbox host-only",
+                    "loopback",
+                    "teredo",
+                    "isatap",
+                    "kernel debug",
+                ];
+                !skip_desc.iter().any(|p| description.contains(p))
+            }
     }
-    let lower = alias.to_ascii_lowercase();
-    let excluded = ["loopback", "utun", "zerotier", "teredo", "isatap"];
-    if software_alias(&lower) || excluded.iter().any(|part| lower.contains(part)) {
-        return false;
-    }
-
-    // A Hyper-V guest's "Microsoft Hyper-V Network Adapter" is physical
-    // for accounting purposes, unlike a local virtual Ethernet switch.
-    let mut description = utf16_z(&row.Description);
-    description.make_ascii_lowercase();
-    let skip_desc = [
-        "hyper-v virtual ethernet",
-        "wan miniport",
-        "qos packet scheduler",
-        "lightweight filter",
-        "filter driver",
-        "wintun",
-        "wireguard",
-        "tailscale",
-        "tap-windows",
-        "openvpn",
-        "vmware virtual ethernet",
-        "virtualbox host-only",
-        "loopback",
-        "teredo",
-        "isatap",
-        "kernel debug",
-    ];
-    !skip_desc.iter().any(|p| description.contains(p))
 }
 
 fn socket_counts() -> (u32, u32) {
-    let mut tcp = 0u32;
-    let mut udp = 0u32;
+    let mut tcp_total = 0u32;
+    let mut udp_total = 0u32;
     for family in [u32::from(AF_INET), u32::from(AF_INET6)] {
         let mut ts: MIB_TCPSTATS_LH = unsafe { std::mem::zeroed() };
         if unsafe { GetTcpStatisticsEx(&mut ts, family) } == ERROR_SUCCESS {
-            tcp = tcp.saturating_add(ts.dwCurrEstab);
+            tcp_total = tcp_total.saturating_add(ts.dwCurrEstab);
         }
         let mut us: MIB_UDPSTATS = unsafe { std::mem::zeroed() };
         if unsafe { GetUdpStatisticsEx(&mut us, family) } == ERROR_SUCCESS {
-            udp = udp.saturating_add(us.dwNumAddrs);
+            udp_total = udp_total.saturating_add(us.dwNumAddrs);
         }
     }
-    (tcp, udp)
+    (tcp_total, udp_total)
 }
 
 fn windows_addresses() -> (String, String) {
     let mut fallback = Addresses::default();
     let primary = Addresses::discover(&[], |name, ip, loopback| {
         let docker = matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [172, 17]);
-        if loopback || ip.is_loopback() || docker {
-            return false;
+        !loopback && !ip.is_loopback() && !docker && {
+            fallback.consider(ip, &[]);
+            let lower = name.to_ascii_lowercase();
+            !software_alias(&lower)
+                && !lower.contains("vmware")
+                && !lower.contains("virtualbox")
+                && super::lends_address(&lower, ip)
         }
-        fallback.consider(ip, &[]);
-        let lower = name.to_ascii_lowercase();
-        !software_alias(&lower)
-            && !lower.contains("vmware")
-            && !lower.contains("virtualbox")
-            && super::lends_address(&lower, ip)
     });
     primary.or_else(fallback).finish()
 }
@@ -326,9 +326,9 @@ fn windows_hostname() -> String {
             GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut actual)
         };
         if ok != 0 {
-            let s = String::from_utf16_lossy(&buf[..actual as usize]).trim().to_owned();
-            if !s.is_empty() {
-                return s;
+            let host = String::from_utf16_lossy(&buf[..actual as usize]).trim().to_owned();
+            if !host.is_empty() {
+                return host;
             }
         }
     }
@@ -340,10 +340,9 @@ fn native_cpu_cores() -> u32 {
     unsafe {
         GetNativeSystemInfo(&mut info);
     }
-    if info.dwNumberOfProcessors > 0 {
-        info.dwNumberOfProcessors
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    match info.dwNumberOfProcessors {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+        count => count,
     }
 }
 
@@ -383,8 +382,8 @@ fn compute_boot_id() -> String {
 }
 
 fn registry_cpu_name() -> Option<String> {
-    read_reg_sz(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
-        .filter(|s| !s.is_empty())
+    let name = read_reg_sz(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
+    name.filter(|s| !s.is_empty())
 }
 
 fn windows_version_info() -> (String, String) {
@@ -403,10 +402,9 @@ fn windows_version_info() -> (String, String) {
     if build_num >= 22000 && !product.contains("Server") && product.contains("Windows 10") {
         product = product.replace("Windows 10", "Windows 11");
     }
-    let os = if !display_ver.is_empty() && !product.contains(&display_ver) {
-        format!("{product} {display_ver}")
-    } else {
-        product
+    let os = match !display_ver.is_empty() && !product.contains(&display_ver) {
+        true => format!("{product} {display_ver}"),
+        false => product,
     };
     let kernel = match ubr {
         Some(r) if build_num > 0 => format!("10.0.{build_num}.{r}"),

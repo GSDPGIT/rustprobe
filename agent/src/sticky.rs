@@ -1,18 +1,22 @@
 //! Compact bitmask-driven sticky report codec and JSON/CBOR RPC envelope writer.
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use crate::{cbor_wire, transport::{Message, Serialize}};
-use serde::ser::SerializeMap;
+use serde::ser::SerializeMap as _;
 
 use crate::collect::{
     self, ContainerInfo, DiskMount, GpuInfo, PveInfo, RouteInfo, ServiceStatus,
     SmartInfo, UnlockInfo, UpsInfo, ZfsPool,
 };
 
+fn is_absent<T>(value: &Option<T>) -> bool {
+    value.is_none()
+}
+
 #[derive(Serialize, serde::Deserialize)]
 pub(crate) struct RpcEnvelope<M, P> {
     pub method: M,
-    #[serde(default)]
+    #[serde(default, rename = "params")]
     pub params: P,
 }
 
@@ -72,7 +76,7 @@ impl StickyBit<'_> {
         }
         match slot {
             Some(cached) => self.project(bit, cached, item),
-            None => {
+            Option::None => {
                 *slot = Some(item.clone());
                 *self.sent |= bit;
                 Some(item)
@@ -87,7 +91,10 @@ macro_rules! field_value {
     (copy, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.copy($b, $c, $v) };
     (text, $s:ident, $b:expr, $c:expr, $v:expr) => { $s.project($b, $c, $v.as_ref()) };
     (slice, $s:ident, $b:expr, $c:expr, $v:expr) => {
-        if $v.is_empty() { None } else { $s.project($b, $c, $v.as_slice()) }
+        match $v.is_empty() {
+            true => None,
+            false => $s.project($b, $c, $v.as_slice()),
+        }
     };
     (shared, $s:ident, $b:expr, $c:expr, $v:expr) => {
         $s.opt_ref($b, $c, $v.as_ref()).map(|items| items.as_ref())
@@ -135,7 +142,7 @@ macro_rules! define_sticky_codec {
         ($bit:expr, $field:ident, $store:ty, $view:ty, $kind:ident)
         $(with $extra:ident: $plain:ty)?,
     )+) => {
-        #[derive(Debug, Clone, Default)]
+        #[derive(Clone, Debug, Default)]
         pub struct Metrics {
             $(
                 pub $field: input_type!($kind, $store),
@@ -156,33 +163,34 @@ macro_rules! define_sticky_codec {
                         }
                     )?
                 )+
-                map.end()
+                serde::ser::SerializeMap::end(map)
             }
         }
 
         fn bit_for_key(key: &str) -> u64 {
-            match key {
+            let field = key;
+            match field {
                 $( stringify!($field) => 1u64 << $bit, )+
-                _ => 0,
+                _ => 0u64,
             }
         }
 
-        #[derive(Default)]
+        #[derive(Debug, Default)]
         pub struct StickyEncoder {
             mask: u64,
             sent: u64,
             $( $field: $store, )+
         }
 
-        #[derive(Serialize)]
+        #[derive(Debug, Serialize)]
         struct DeltaReport<'a> {
             $(
-                #[serde(skip_serializing_if = "Option::is_none")]
+                #[serde(skip_serializing_if = "is_absent")]
                 $field: Option<$view>,
             )+
             // Non-sticky observations go last in the delta envelope.
             $($(
-                #[serde(skip_serializing_if = "Option::is_none")]
+                #[serde(skip_serializing_if = "is_absent")]
                 $extra: Option<$plain>,
             )?)+
         }

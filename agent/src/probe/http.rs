@@ -6,7 +6,7 @@ use std::{borrow::Cow, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::x509::{cert_remaining_days, peer_chain_complete};
-use super::{elapsed_ms, endpoints, PingResult, PingTask, MAX_PING_ADDRS};
+use super::{elapsed_ms, endpoints, PingResult, PingTask, MAX_PROBE_ADDRS};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -14,7 +14,7 @@ const HEADER_LIMIT: usize = 8 * 1024;
 const BODY_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, rename_all = "snake_case")]
 pub struct Expectations {
     pub expect_code: i32,
     pub expect_keyword: String,
@@ -31,14 +31,12 @@ pub(super) struct TargetUrl<'a> {
 pub(super) fn parse_target_url(raw: &str) -> Option<TargetUrl<'_>> {
     let input = raw.trim();
     let (scheme, suffix) = input.split_once("://")?;
-    let tls = [("http", false), ("https", true)]
-        .into_iter()
-        .find_map(|(name, secure)| scheme.eq_ignore_ascii_case(name).then_some(secure))?;
+    let schemes = [("http", false), ("https", true)];
+    let tls = schemes.into_iter().find_map(|(name, secure)| scheme.eq_ignore_ascii_case(name).then_some(secure))?;
     let clean = suffix.split('#').next()?;
     let (authority, tail) = clean.split_at(clean.find(['/', '?']).unwrap_or(clean.len()));
-    if authority.contains('@') || suffix.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-        return None;
-    }
+    let rejected = authority.contains('@') || suffix.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace());
+    (!rejected).then_some(())?;
 
     let (host, literal, port_text) = match authority.strip_prefix('[') {
         Some(bracket) => {
@@ -88,7 +86,7 @@ impl<'a> Request<'a> {
     pub(super) async fn run(&self, job: &PingTask, private: bool, tls: &ClientTls) -> Option<PingResult> {
         let resolved = endpoints(self.remote, private, DNS_TIMEOUT).await?;
         let mut fallback = job.result(-1);
-        for addr in resolved.take(MAX_PING_ADDRS) {
+        for addr in resolved.take(MAX_PROBE_ADDRS) {
             let attempt = self.attempt(addr, job, tls);
             if let Ok(Some(sample)) = tokio::time::timeout(ATTEMPT_TIMEOUT, attempt).await {
                 if sample.status_code.is_some() || sample.cert_days.is_some() || sample.latency_ms >= 0 {
@@ -108,25 +106,25 @@ impl<'a> Request<'a> {
         let mut result = job.result(-1);
         let check = &job.http;
         let request = self.bytes.as_bytes();
-        let measured = if self.secure {
-            let name = ServerName::try_from(self.remote.0.to_owned()).ok()?;
-            let connector = TlsConnector::from(config.clone());
-            match connector.connect(name, socket).await {
-                Ok(session) => {
-                    let peers = session.get_ref().1.peer_certificates();
-                    result.cert_days = peers
-                        .and_then(|list| list.first())
-                        .and_then(|leaf| cert_remaining_days(leaf.as_ref()));
-                    result.chain_ok = Some(peers.is_some_and(peer_chain_complete));
-                    check.exchange(session, request, start, &mut result.status_code).await
-                }
-                Err(err) => {
-                    result.chain_ok = is_cert_validation_failure(&err).then_some(false);
-                    None
+        let measured = match self.secure {
+            true => {
+                let name = ServerName::try_from(self.remote.0.to_owned()).ok()?;
+                let connector = TlsConnector::from(config.clone());
+                match connector.connect(name, socket).await {
+                    Ok(session) => {
+                        let peers = session.get_ref().1.peer_certificates();
+                        let leaf = peers.and_then(|list| list.first());
+                        result.cert_days = leaf.and_then(|cert| cert_remaining_days(cert.as_ref()));
+                        result.chain_ok = Some(peers.is_some_and(peer_chain_complete));
+                        check.exchange(session, request, start, &mut result.status_code).await
+                    }
+                    Err(err) => {
+                        result.chain_ok = is_cert_validation_failure(&err).then_some(false);
+                        None
+                    }
                 }
             }
-        } else {
-            check.exchange(socket, request, start, &mut result.status_code).await
+            false => check.exchange(socket, request, start, &mut result.status_code).await,
         };
         result.latency_ms = measured.unwrap_or(-1);
         Some(result)
@@ -142,14 +140,11 @@ fn is_cert_validation_failure(err: &std::io::Error) -> bool {
 impl Expectations {
     // Preserve the TLS diagnostics and parsed status even if the body is
     // missing, truncated or does not contain the requested keyword.
-    async fn exchange(
-        &self,
-        mut io: impl AsyncRead + AsyncWrite + Unpin,
-        request: &[u8],
-        start: Instant,
-        observed: &mut Option<u16>,
-    ) -> Option<i32> {
-        io.write_all(request).await.ok()?;
+    async fn exchange<S>(&self, mut io: S, req: &[u8], start: Instant, obs: &mut Option<u16>) -> Option<i32>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        io.write_all(req).await.ok()?;
         io.flush().await.ok()?;
         let mut raw = Vec::with_capacity(2048);
         let mut block = [0; 2048];
@@ -168,7 +163,7 @@ impl Expectations {
 
         let latency = elapsed_ms(start);
         let status = parse_http_status(&raw[..split])?;
-        *observed = Some(status);
+        *obs = Some(status);
         let valid = match self.expect_code {
             1.. => self.expect_code == i32::from(status),
             _ => (200..400).contains(&status),
@@ -216,10 +211,7 @@ fn has_chunked_transfer(header_bytes: &[u8]) -> bool {
 }
 
 pub(super) fn body_contains_keyword(body: &[u8], needle: &[u8], chunked: bool) -> bool {
-    if needle.is_empty() || has_subslice(body, needle) {
-        return true;
-    }
-    chunked && has_subslice(&unchunk_prefix(body), needle)
+    needle.is_empty() || has_subslice(body, needle) || (chunked && has_subslice(&unchunk_prefix(body), needle))
 }
 
 fn has_subslice(hay: &[u8], needle: &[u8]) -> bool {
@@ -228,12 +220,12 @@ fn has_subslice(hay: &[u8], needle: &[u8]) -> bool {
 
 fn unchunk_prefix(mut rem: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(rem.len());
-    while !rem.is_empty() {
-        let Some(crlf) = rem.windows(2).position(|w| w == b"\r\n") else { break };
+    'chunks: while !rem.is_empty() {
+        let Some(crlf) = rem.windows(2).position(|w| w == b"\r\n") else { break 'chunks };
         let hex_len = std::str::from_utf8(&rem[..crlf]).unwrap_or("").split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(hex_len, 16) else { break };
+        let Ok(size) = usize::from_str_radix(hex_len, 16) else { break 'chunks };
         if size == 0 {
-            break;
+            break 'chunks;
         }
         let body_off = crlf + 2;
         let avail = rem.len().saturating_sub(body_off);
@@ -242,7 +234,7 @@ fn unchunk_prefix(mut rem: &[u8]) -> Vec<u8> {
             decoded.extend_from_slice(chunk);
         }
         if avail < size + 2 {
-            break;
+            break 'chunks;
         }
         rem = &rem[body_off + size + 2..];
     }

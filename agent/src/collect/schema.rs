@@ -35,8 +35,8 @@ fn ser_opt_f64_2dp<S: Serializer>(val: &Option<f64>, ser: S) -> Result<S::Ok, S:
 // field order explicit for both hello and subsequent telemetry frames.
 macro_rules! payloads {
     ($($name:ident $(+ $trait:ident)* {
-        $($key:ident: $ty:ty $(=> $ser:literal)?,)*
-        $(@optional { $($opt:ident: $inner:ty $(=> $format:literal)?,)+ } $($tail:ident: $last:ty,)*)?
+        $($key:ident => $ty:ty $(as $ser:literal)?,)*
+        $(@optional { $($opt:ident => $inner:ty $(as $format:literal)?,)+ } $($tail:ident => $last:ty,)*)?
     })+) => {
         $(
             #[derive(Debug, Clone, PartialEq, Serialize $(, $trait)*)]
@@ -60,41 +60,41 @@ macro_rules! payloads {
 // first hello includes the three flat capacity counters; later
 // identity refreshes omit capacities rather than zeroing them.
 macro_rules! inventory {
-    (system { $($os:ident),+ } hardware { $($hw:ident: $ty:ty,)+ } totals { $($size:ident),+ }) => {
+    (system { $($os:ident),+ } hardware { $($hw:ident => $ty:ty,)+ } totals { $($size:ident),+ }) => {
         payloads! {
             Facts + Default + Eq {
-                hostname: String,
-                $($os: String,)*
-                arch: &'static str,
-                $($hw: $ty,)*
-                agent_version: &'static str,
-                ipv4: String,
-                ipv6: String,
+                hostname => String,
+                $($os => String,)*
+                arch => &'static str,
+                $($hw => $ty,)*
+                agent_version => &'static str,
+                ipv4 => String,
+                ipv6 => String,
             }
             Capacities + Eq {
-                $($size: u64,)*
+                $($size => u64,)*
             }
         }
 
         impl Facts {
             pub(super) fn host($($os: String,)* $($hw: $ty),*) -> Self {
-                Self {
+                Facts {
                     $($os,)*
                     $($hw,)*
                     arch: std::env::consts::ARCH,
                     agent_version: env!("CARGO_PKG_VERSION"),
-                    ..Self::default()
+                    ..Facts::default()
                 }
             }
 
             pub(crate) fn hello(&self, totals: Capacities) -> impl Serialize + '_ {
-                #[derive(Serialize)]
-                struct Snapshot<'a> {
+                #[derive(Debug, Serialize)]
+                struct HelloSnapshot<'a> {
                     #[serde(flatten)]
                     identity: &'a Facts,
                     $($size: u64,)*
                 }
-                Snapshot { identity: self, $($size: totals.$size,)* }
+                HelloSnapshot { identity: self, $($size: totals.$size,)* }
             }
         }
     };
@@ -103,77 +103,77 @@ macro_rules! inventory {
 inventory! {
     system { os, kernel }
     hardware {
-        virt: String,
-        cpu_name: String,
-        cpu_cores: u32,
+        virt => String,
+        cpu_name => String,
+        cpu_cores => u32,
     }
     totals { mem_total, swap_total, disk_total }
 }
 
 payloads! {
     DiskMount + Eq {
-        mount: String,
-        fs: String,
-        total: u64,
-        used: u64,
+        mount => String,
+        fs => String,
+        total => u64,
+        used => u64,
     }
     ContainerInfo {
-        name: String,
-        image: String,
-        state: String,
-        status: String,
-        cpu: f64 => "ser_f64_2dp",
-        mem: u64,
+        name => String,
+        image => String,
+        state => String,
+        status => String,
+        cpu => f64 as "ser_f64_2dp",
+        mem => u64,
     }
     GpuInfo {
-        name: String,
-        util: f64 => "ser_f64_2dp",
-        mem_used: u64,
-        mem_total: u64,
+        name => String,
+        util => f64 as "ser_f64_2dp",
+        mem_used => u64,
+        mem_total => u64,
         @optional {
-            temp: f64 => "ser_opt_f64_2dp",
-            power_w: f64 => "ser_opt_f64_2dp",
+            temp => f64 as "ser_opt_f64_2dp",
+            power_w => f64 as "ser_opt_f64_2dp",
         }
     }
     SmartInfo {
-        device: String,
-        model: String,
-        health: String,
+        device => String,
+        model => String,
+        health => String,
         @optional {
-            temp: f64 => "ser_opt_f64_2dp",
-            wear_pct: u8,
-            power_hours: u64,
+            temp => f64 as "ser_opt_f64_2dp",
+            wear_pct => u8,
+            power_hours => u64,
         }
     }
     PveInfo + Eq {
-        lxc_running: u32,
-        lxc_total: u32,
-        qemu_running: u32,
-        qemu_total: u32,
+        lxc_running => u32,
+        lxc_total => u32,
+        qemu_running => u32,
+        qemu_total => u32,
     }
     UpsInfo + Eq {
         @optional {
-            charge_pct: u8,
-            load_pct: u8,
-            power_w: u32,
-            runtime_secs: u64,
+            charge_pct => u8,
+            load_pct => u8,
+            power_w => u32,
+            runtime_secs => u64,
         }
-        status: String,
+        status => String,
     }
     ZfsPool + Eq {
-        alloc: u64,
-        health: String,
-        name: String,
-        size: u64,
+        alloc => u64,
+        health => String,
+        name => String,
+        size => u64,
     }
     PingResult + Default + Eq {
-        task_id: i64,
-        latency_ms: i32,
+        task_id => i64,
+        latency_ms => i32,
         @optional {
-            jitter_ms: i32,
-            status_code: u16,
-            cert_days: i64,
-            chain_ok: bool,
+            jitter_ms => i32,
+            status_code => u16,
+            cert_days => i64,
+            chain_ok => bool,
         }
     }
 }
