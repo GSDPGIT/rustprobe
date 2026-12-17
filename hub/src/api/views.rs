@@ -579,16 +579,20 @@ pub(crate) fn write_snapshot(app: &App) -> RwLockWriteGuard<'_, [Frame; 2]> {
 }
 
 pub(crate) fn invalidate_snapshot(app: &App) {
-    app.views.generation.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut scoped) = app.views.scoped.write() {
-        scoped.clear();
-    }
-    for slot in write_snapshot(app).iter_mut() {
+    let mut frames = write_snapshot(app);
+    let mut scoped = app.views.scoped.write().unwrap_or_else(|e| e.into_inner());
+    for slot in frames.iter_mut() {
         slot.at = 0;
         slot.json = Utf8Bytes::default();
         slot.gzip = None;
         slot.delta = None;
     }
+    scoped.clear();
+    // Bump generation while both write locks are held so any reader observing
+    // the new generation can only read the cleared slots.
+    app.views.generation.fetch_add(1, Ordering::AcqRel);
+    drop(scoped);
+    drop(frames);
     app.views.availability.expire();
     app.views.diagnostics.expire();
 }

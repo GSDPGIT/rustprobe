@@ -1227,8 +1227,15 @@ scenarios! {
             // Fleet digest
             app.db.set("digest_schedule", "daily")?;
             app.db.set("digest_hour", "8")?;
-            let digest_at = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
-            assert!(Digest::Fleet { hour: 8, weekly: false }.collect_with(&app, digest_at, Some(|_, _| false))?.is_none());
+            let digest_at = chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap().with_timezone(&chrono::Utc);
+            static ENQUEUE_TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            ENQUEUE_TRIED.store(false, std::sync::atomic::Ordering::SeqCst);
+            fn reject_enqueue(_: &App, _: Note) -> bool {
+                ENQUEUE_TRIED.store(true, std::sync::atomic::Ordering::SeqCst);
+                false
+            }
+            assert!(Digest::Fleet { hour: 8, weekly: false }.collect_with(&app, digest_at, Some(reject_enqueue))?.is_none());
+            assert!(ENQUEUE_TRIED.load(std::sync::atomic::Ordering::SeqCst), "digest enqueue callback must run");
             assert!(app.db.get(DIGEST_SENT).is_none(), "failed enqueue must not mark digest sent");
             let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
             assert!(d.message.contains("USD 12.00"));

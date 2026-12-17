@@ -66,6 +66,17 @@ impl Heartbeat {
 
     pub(super) fn persist(self, tx: &Connection, mut row: PushCheckRow) -> Result<PushChange> {
         let previous_down = row.down_since;
+        // Out-of-order older heartbeat: record sample history without regressing live state.
+        if self.ts < row.last_push_at {
+            if self.ts >= row.last_push_at.saturating_sub(7 * 86_400) {
+                apply_sql(
+                    tx,
+                    "INSERT OR REPLACE INTO push_sample (check_id, ts, ok, ping_ms, msg) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (row.id, self.ts, self.ok, self.ping_ms, &self.msg),
+                )?;
+            }
+            return Ok(PushChange { row, previous_down });
+        }
         let status = if self.ok { "ok" } else { "fail" };
         row.fail_streak = if self.ok { 0 } else { row.fail_streak.saturating_add(1) };
         row.down_since = match (self.ok, previous_down) {

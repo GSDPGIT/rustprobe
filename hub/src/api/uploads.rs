@@ -220,9 +220,11 @@ fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
         let _serial = crate::agent_ws::lock_traffic_persist();
         let res = hub.db.restore_from_tracked(&src, &mut replaced);
         if replaced {
-            hub.db.bump_restore_epoch();
-            hub.agents_mut().clear();
+            let mut agents = hub.agents_mut();
+            agents.clear();
             crate::db::lock(&hub.fleet.pending).clear();
+            hub.db.bump_restore_epoch();
+            drop(agents);
             invalidate_snapshot(&hub);
         }
         res

@@ -247,17 +247,19 @@ impl App {
         }
     }
 
-    fn record_transfer(&self, node: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
+    fn record_transfer(&self, node: i64, sample: &Transfer<&str>, booted_at: Option<i64>, restore_epoch: u64) -> Result<()> {
         let ledger = &self.fleet.pending;
-        let (restore_epoch, epoch, plan) = {
+        let (epoch, plan) = {
             let mut held = db::lock(ledger);
-            let restore_epoch = self.db.restore_epoch();
+            if self.db.restore_epoch() != restore_epoch {
+                return Ok(());
+            }
             let epoch = self.db.report_epoch();
             let action = held.get_mut(&node).map_or(Some(Booking::Baseline), |previous| {
                 previous.plan(sample, booted_at, epoch)
             });
             let Some(plan) = action else { return Ok(()) };
-            (restore_epoch, epoch, plan)
+            (epoch, plan)
         };
         run_blocking(|| {
             let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
@@ -506,7 +508,9 @@ fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mu
     if let Some(sid) = state.session_id {
         crate::db::lock(&app.fleet.replies).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
     }
-    if dropped.is_some() || app.agents().contains_key(&node_id) {
+    // Only flush buffered probes when this connection still owns the node;
+    // a superseded session must never overwrite a newer session's probe state.
+    if dropped.is_some() {
         if let Err(err) = state.flush_pings(app, node_id) {
             warn!("node {node_id}: filing its last probe results failed: {err:#}");
         }
@@ -776,16 +780,23 @@ impl<'a> Inbound<'a> {
     fn ingest(&self, session: Option<u64>, mut rep: Report) -> Result<()> {
         let Self { app, node_id, arrival } = *self;
         rep.check_numbers()?;
-        if !app.agents().get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid)) {
-            return Ok(());
-        }
+        let restore_epoch = {
+            let agents = app.agents();
+            if !agents.get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid)) {
+                return Ok(());
+            }
+            app.db.restore_epoch()
+        };
         let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
         let sample = rep.transfer_at(arrival);
         if let Some(reading) = &sample {
-            app.record_transfer(node_id, reading, rep.boot_time(arrival.at.timestamp()))?;
+            app.record_transfer(node_id, reading, rep.boot_time(arrival.at.timestamp()), restore_epoch)?;
         }
         let write = {
             let mut agents = app.agents_mut();
+            if app.db.restore_epoch() != restore_epoch {
+                return Ok(());
+            }
             let Some(live) = agents.get_mut(&node_id).filter(|a| session.is_none_or(|sid| a.session == sid)) else { return Ok(()) };
             let pending = live.observe(node_id, arrival, &rep, sample);
             live.publish_report(rep);
@@ -794,6 +805,11 @@ impl<'a> Inbound<'a> {
         match (write, ssh_ip) {
             (None, None) => Ok(()),
             (heartbeat, source) => run_blocking(|| {
+                if app.db.restore_epoch() != restore_epoch
+                    || !app.agents().get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid))
+                {
+                    return Ok(());
+                }
                 heartbeat.map(|data| app.db.record_report(node_id, data)).transpose().map(|_| {
                     if let Some(ip) = source {
                         self.notify_login(&ip);
@@ -1218,7 +1234,7 @@ scenarios! {
                 };
                 let arr = arrival_sec(sec);
                 let sample = Transfer { epoch: ep, counters: (rx, tx), arrival: arr };
-                app.record_transfer(held, &sample, None)?;
+                app.record_transfer(held, &sample, None, app.db.restore_epoch())?;
                 app.db.accumulate(immediate, sample.ledger(), None)?;
             }
             app.flush_traffic(Some(held));
@@ -1447,6 +1463,14 @@ scenarios! {
             let checks = app.db.push_checks(false)?;
             let hb = checks.iter().find(|c| c.id == pm_id).expect("push check present");
             assert!(hb.last_push_at > 0, "relay ping must commit last_push_at immediately");
+
+            // Stale restore epoch passed to record_transfer must not pollute restored DB or pending
+            let stale_epoch = app.db.restore_epoch();
+            app.db.bump_restore_epoch();
+            let pre_rx = rx_total(&app, id);
+            let stale_transfer = Transfer { epoch: "stale-boot", counters: (99_999, 0), arrival: arrival_sec(400) };
+            app.record_transfer(id, &stale_transfer, None, stale_epoch)?;
+            assert_eq!(rx_total(&app, id), pre_rx);
         }
     }
 }

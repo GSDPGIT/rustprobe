@@ -911,17 +911,16 @@ impl Db {
         &self,
         apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut relays = std::collections::HashSet::new();
-        let outcome = self.publish_settings(|tx, updates| {
-            let result = apply(tx)?;
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let result = apply(&tx)?;
             // Read the post-apply cache delta with one prepared statement.
             let marks = ["node", "ping_task", "domain_watch", "push_check", "status_page"].map(schema::issued_key);
             let sql = "SELECT key, value FROM setting WHERE key IN (?1, ?2, ?3, ?4, ?5) OR key GLOB 'theme_config:*'";
-            *updates = read_rows(tx, sql, rusqlite::params_from_iter(marks), |row| Ok((row.get(0)?, row.get(1)?)))?;
-            relays = read_rows(tx, "SELECT id FROM ping_task WHERE TRIM(chain) LIKE 'push:%'", [], |row| row.get(0))?;
-            Ok(result)
-        })?;
-        *self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner()) = relays;
-        Ok(outcome)
+            let updates: Vec<(String, String)> = read_rows(&tx, sql, rusqlite::params_from_iter(marks), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let relays: std::collections::HashSet<i64> = read_rows(&tx, "SELECT id FROM ping_task WHERE TRIM(chain) LIKE 'push:%'", [], |row| row.get(0))?;
+            self.publish(tx, updates, result).inspect(|_| {
+                *self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner()) = relays;
+            })
+        })
     }
 }

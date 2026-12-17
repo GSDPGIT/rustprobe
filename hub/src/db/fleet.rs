@@ -450,8 +450,10 @@ impl Db {
         if let Some(sample) = minute.as_ref() {
             batch.insert_metric(id, sample)?;
         }
-        let sql = "UPDATE node SET last_seen = ?2, mem_total = COALESCE(?3, mem_total),
-                   swap_total = COALESCE(?4, swap_total), disk_total = COALESCE(?5, disk_total)
+        let sql = "UPDATE node SET last_seen = MAX(last_seen, ?2),
+                   mem_total = CASE WHEN ?2 >= last_seen THEN COALESCE(?3, mem_total) ELSE mem_total END,
+                   swap_total = CASE WHEN ?2 >= last_seen THEN COALESCE(?4, swap_total) ELSE swap_total END,
+                   disk_total = CASE WHEN ?2 >= last_seen THEN COALESCE(?5, disk_total) ELSE disk_total END
                    WHERE id = ?1";
         apply_sql(&batch.writer, sql, (id, ts, memory, swap, disk))
     }

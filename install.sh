@@ -339,6 +339,9 @@ if [ -z "$OPT_INSECURE_SET" ] && [ -n "$OPT_UPGRADE" ] && [ "$saved_insecure" = 
 	OPT_INSECURE=1
 fi
 
+if [ -n "$SAVED_ALLOWLIST" ]; then
+	SAVED_ALLOWLIST=$(printf '%s' "$SAVED_ALLOWLIST" | sed 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+fi
 check_no_ctrl RUSTPROBE_OPS_RESTART_ALLOWLIST "$SAVED_ALLOWLIST"
 check_no_ctrl RUSTPROBE_PATH_CONFIG "$SAVED_PATH_CFG"
 

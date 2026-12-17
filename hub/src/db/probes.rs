@@ -381,13 +381,15 @@ impl Db {
     pub(crate) const MIN_PROBE_INTERVAL: i64 = 5;
 
     pub(crate) fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
-        let save = |tx: &Transaction<'_>| Self::save_ping_task_in(tx, task);
-        let id = match task.id {
-            ..=0 => self.create_record("ping_task", save)?,
-            _ => self.edit(save)?,
-        };
-        self.set_push_relay_task(id, task.chain.trim().starts_with("push:"));
-        Ok(id)
+        let is_relay = task.chain.trim().starts_with("push:");
+        self.with_tx(TransactionBehavior::Deferred, |tx| {
+            let id = Self::save_ping_task_in(&tx, task)?;
+            let outcome = match task.id {
+                ..=0 => self.commit_issued(tx, "ping_task", id),
+                _ => commit_value(tx, id),
+            };
+            outcome.inspect(|&saved| self.set_push_relay_task(saved, is_relay))
+        })
     }
 
     pub(crate) fn save_ping_task_in(tx: &Transaction<'_>, task: &PingTask) -> Result<i64> {
