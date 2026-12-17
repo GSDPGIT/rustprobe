@@ -33,6 +33,7 @@ const MAX_CLOCK_SKEW_SECS: i64 = 30;
 const MAX_TTL_SECS: i64 = 300;
 const MAX_BINARY_BYTES: usize = 16 * 1024 * 1024;
 const UPGRADE_FETCH_DEADLINE: Duration = Duration::from_secs(45);
+#[cfg(any(target_os = "linux", windows))]
 const SELF_RESTART_ERR: &str = "The RustProbe Agent cannot restart its own service through this connection";
 
 /// Pinned Ed25519 Release Signing Key (identical to Hub `AGENT_SIGNING_KEY` and CI signer).

@@ -17,6 +17,7 @@ type SortField = Exclude<FleetOrder, "expiry">
 const TABLE_WINDOW_THRESHOLD = 80
 const TABLE_EAGER_ROWS = 28
 const TABLE_PLACEHOLDER_STYLE = { height: "44px", contain: "layout style" } as const
+const observeTableRow = slotObserver(84)
 
 export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency
@@ -38,10 +39,12 @@ export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare
     () => sortFleet(nodes, sortCol, descending ? -1 : 1, targetCurrency),
     [nodes, sortCol, descending, targetCurrency, fx.updatedAt],
   )
-  const windowed = ordered.length > TABLE_WINDOW_THRESHOLD && !fullDoc
-  useEffect(() => watchFullDocument(windowed, () => setFullDoc(true)), [windowed])
-  const observer = useMemo(() => (windowed ? slotObserver(84) : null), [windowed])
-  useEffect(() => () => observer?.disconnect(), [observer])
+  const large = ordered.length > TABLE_WINDOW_THRESHOLD && typeof IntersectionObserver !== "undefined"
+  useEffect(function syncFullTable() {
+    if (large) return watchFullDocument(setFullDoc)
+    setFullDoc(false)
+  }, [large])
+  const observer = large && !fullDoc ? observeTableRow : null
 
   const columns: [SortField | null, string, string?][] = [
     ["name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5"],
@@ -87,7 +90,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
   useEffect(function trackRowVisibility() {
     if (!observer) { setNear(true); return }
     const rowEl = slotRef.current
-    if (rowEl) return observer.watch(rowEl, (visible) => setNear(visible))
+    if (rowEl) return observer(rowEl, (visible) => setNear(visible))
   }, [observer])
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
   if (observer && !near && !expanded) {

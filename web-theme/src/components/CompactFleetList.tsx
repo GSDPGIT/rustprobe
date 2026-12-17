@@ -1,6 +1,6 @@
 import { Box, Tracks, Flow, Tiles, surfaceBox } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { useCallback, useEffect, useRef, useState } from "@/lib/lifetime"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -17,16 +17,19 @@ const COLS_STD = "lg:grid-cols-[minmax(220px,1.5fr)_minmax(256px,2fr)_160px_176p
 const COMPACT_WINDOW_THRESHOLD = 80
 const COMPACT_EAGER_ROWS = 28
 const COMPACT_PLACEHOLDER_STYLE = { minHeight: "48px", contain: "layout style" } as const
+const observeCompactRow = slotObserver(84)
 
 export function CompactFleetList({ nodes, showBilling, targetCurrency, onOpen, onWarmDetail }: {
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency; onOpen: (id: number) => void; onWarmDetail: () => void
 }) {
   const { lang, t } = useI18n(), cols = showBilling ? COLS_BILL : COLS_STD, isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
   const [fullDoc, setFullDoc] = useState(false)
-  const windowed = nodes.length > COMPACT_WINDOW_THRESHOLD && !fullDoc
-  useEffect(() => watchFullDocument(windowed, () => setFullDoc(true)), [windowed])
-  const observer = useMemo(() => (windowed ? slotObserver(84) : null), [windowed])
-  useEffect(() => () => observer?.disconnect(), [observer])
+  const large = nodes.length > COMPACT_WINDOW_THRESHOLD && typeof IntersectionObserver !== "undefined"
+  useEffect(function syncFullCompact() {
+    if (large) return watchFullDocument(setFullDoc)
+    setFullDoc(false)
+  }, [large])
+  const observer = large && !fullDoc ? observeCompactRow : null
   return surfaceBox({ divided: true },
     <div className={cn("hidden items-center gap-x-3 bg-muted/35 px-3.5 py-2 text-[11px] font-semibold tracking-wide text-muted-foreground lg:grid", cols)}>
       <span>{isEn ? "Node" : isJa ? "ノード" : "节点"}</span>
@@ -47,7 +50,7 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
   useEffect(function trackCompactVisibility() {
     if (!observer) { setNear(true); return }
     const rowEl = slotRef.current
-    if (rowEl) return observer.watch(rowEl, (visible) => setNear(visible))
+    if (rowEl) return observer(rowEl, (visible) => setNear(visible))
   }, [observer])
   const openNode = useCallback(() => onOpen(node.id), [onOpen, node.id])
   if (observer && !near) {
