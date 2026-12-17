@@ -62,6 +62,7 @@ impl Theme {
                     && k.len() <= 64
                     && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             })
+            .take(64)
             .map(str::to_owned)
             .collect()
     }

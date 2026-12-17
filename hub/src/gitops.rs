@@ -112,10 +112,6 @@ fn has_unsafe_custom_css(s: &str) -> bool {
 
 // Consume owned values on both export and import. Unknown keys are ignored;
 // invalid known values are skipped only when reading existing configuration.
-pub(crate) fn sanitize_theme_config(raw: Map<String, Value>, strict: bool) -> Result<Map<String, Value>> {
-    sanitize_theme_config_with_extra(raw, strict, &HashSet::new())
-}
-
 pub(crate) fn sanitize_theme_config_with_extra(
     raw: Map<String, Value>,
     strict: bool,
@@ -132,13 +128,26 @@ pub(crate) fn sanitize_theme_config_with_extra(
                     .then(|| format!("主题配置数值字段 {key} 非法")),
                 Value::String(text) => {
                     let lower_key = key.to_ascii_lowercase();
-                    if key == "wallpaper_url" || (is_extra && (lower_key == "url" || lower_key.ends_with("_url"))) {
+                    let is_url_ext = is_extra
+                        && (lower_key == "url"
+                            || lower_key.ends_with("url")
+                            || lower_key.ends_with("link")
+                            || lower_key.ends_with("href"));
+                    let is_css_ext = is_extra
+                        && (lower_key == "css"
+                            || lower_key.ends_with("css")
+                            || lower_key.ends_with("style"));
+                    if key == "wallpaper_url" || is_url_ext {
                         crate::api::trim(text);
                         (!valid_theme_wallpaper_url(text)).then(|| format!("主题链接字段 {key} 不合法，仅支持 https:// 或站内相对路径"))
-                    } else if key == "custom_css" || (is_extra && (lower_key == "css" || lower_key.ends_with("_css"))) {
+                    } else if key == "custom_css" || is_css_ext {
                         has_unsafe_custom_css(text).then(|| format!("自定义样式字段 {key} 超出 16 KiB 上限或包含禁用规则"))
-                    } else if key == "notice" || is_extra {
-                        (text.len() > 4096 || text.contains('\0')).then(|| format!("主题文本字段 {key} 超出 4 KiB 上限或包含非法字符"))
+                    } else if is_extra {
+                        let bad_ctrl = text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+                        (text.len() > 4096 || bad_ctrl || text.contains(['<', '>', '\0']))
+                            .then(|| format!("主题扩展文本字段 {key} 超出 4 KiB 上限或包含禁用 HTML/控制字符"))
+                    } else if key == "notice" {
+                        (text.len() > 4096 || text.contains('\0')).then(|| "站点公告长度超出 4 KiB 上限".into())
                     } else {
                         (text.len() > 256 || text.chars().any(char::is_control))
                             .then(|| format!("主题配置字段 {key} 包含非法字符或超长"))
@@ -618,7 +627,12 @@ impl From<crate::db::DomainWatchRow> for GitOpsDomainWatch {
     }
 }
 
+#[cfg(test)]
 fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
+    build_export_config_with_extra(db, &HashSet::new())
+}
+
+fn build_export_config_with_extra(db: &Db, extra_keys: &HashSet<String>) -> Result<GitOpsConfig> {
     let fleet = db.nodes()?;
     let names: HashMap<_, _> = fleet.iter().map(|node| (node.id, &node.name)).collect();
     let lookup = |id: i64| names.get(&id).copied().cloned();
@@ -664,7 +678,7 @@ fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
     let theme_key = format!("theme_config:{}", active_theme_name(db));
     let theme_config = db.get(&theme_key)
         .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
-        .and_then(|map| sanitize_theme_config(map, false).ok())
+        .and_then(|map| sanitize_theme_config_with_extra(map, false, extra_keys).ok())
         .filter(|clean| !clean.is_empty());
 
     Ok(GitOpsConfig {
@@ -833,7 +847,12 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
 
         match cfg.theme_config {
             Some(raw) => {
-                let clean = Value::Object(sanitize_theme_config(raw, true)?);
+                let extra = crate::frontend::installed_theme(app, &active_theme)
+                    .ok()
+                    .flatten()
+                    .map(|theme| theme.extra_config_keys())
+                    .unwrap_or_default();
+                let clean = Value::Object(sanitize_theme_config_with_extra(raw, true, &extra)?);
                 crate::db::put_setting(tx, &format!("theme_config:{active_theme}"), &clean.to_string())
             }
             None => Ok(()),
@@ -906,8 +925,8 @@ input_models! {
 }
 
 impl ExportQuery {
-    fn render(self, db: &Db) -> Result<(&'static str, &'static str, String)> {
-        let snapshot = build_export_config(db)?;
+    fn render(self, db: &Db, extra: &HashSet<String>) -> Result<(&'static str, &'static str, String)> {
+        let snapshot = build_export_config_with_extra(db, extra)?;
         match self.format.as_str() {
             fmt if fmt.eq_ignore_ascii_case("json") => {
                 let body = serde_json::to_string_pretty(&snapshot)?;
@@ -919,7 +938,13 @@ impl ExportQuery {
 }
 
 pub async fn export_gitops(Admin(app): Admin, Query(query): Query<ExportQuery>) -> ApiResult {
-    let (mime, file, body) = app.db_task(move |db| query.render(db)).await.map_err(err)?;
+    let active = active_theme_name(&app.db);
+    let extra = crate::frontend::installed_theme(&app, &active)
+        .ok()
+        .flatten()
+        .map(|theme| theme.extra_config_keys())
+        .unwrap_or_default();
+    let (mime, file, body) = app.db_task(move |db| query.render(db, &extra)).await.map_err(err)?;
     let disposition = format!("attachment; filename=\"{file}\"");
     let headers = [(header::CONTENT_TYPE, mime), (header::CONTENT_DISPOSITION, disposition.as_str())];
     Ok((headers, body).into_response())
@@ -1261,7 +1286,7 @@ scenarios! {
             assert_eq!(clean.get("hero_url").and_then(Value::as_str), Some("https://cdn.example.com/hero.webp"));
             assert!(!clean.contains_key("undeclared_key"));
 
-            // Declared URL / CSS extension keys still reject unsafe values
+            // Declared URL / CSS / HTML-like extension keys still reject unsafe values (camelCase included)
             let bad_url: Map<String, Value> = serde_json::from_value(serde_json::json!({
                 "hero_url": "javascript:alert(1)"
             }))?;
@@ -1271,6 +1296,51 @@ scenarios! {
                 "accent_css": "@import url(https://evil.example/x.css);"
             }))?;
             assert!(sanitize_theme_config_with_extra(bad_css, true, &extra).is_err());
+
+            let bad_html: Map<String, Value> = serde_json::from_value(serde_json::json!({
+                "brand_badge": "<script>alert(1)</script>"
+            }))?;
+            assert!(sanitize_theme_config_with_extra(bad_html, true, &extra).is_err());
+
+            // End-to-end GitOps export -> import roundtrip preserves disk-replaced default theme extension keys
+            let themes_root = crate::TempDir::new("gitops-replaced-default");
+            let theme_dir = themes_root.0.join("default");
+            std::fs::create_dir_all(theme_dir.join("dist"))?;
+            std::fs::write(theme_dir.join("dist/index.html"), "<!doctype html>")?;
+            std::fs::write(theme_dir.join("theme.json"), serde_json::json!({
+                "name": "Replaced Default",
+                "short": "default",
+                "description": "",
+                "version": "1.0.0",
+                "author": "test",
+                "url": "",
+                "config": [
+                    { "key": "brandBadge", "type": "string" },
+                    { "key": "heroUrl", "type": "string" }
+                ]
+            }).to_string())?;
+
+            let mut src_app = App::isolated();
+            src_app.web.themes = themes_root.0.clone();
+            src_app.db.set("theme_config:default", &serde_json::json!({
+                "layout": "s317",
+                "brandBadge": "Studio V1",
+                "heroUrl": "https://cdn.example.com/bg.webp"
+            }).to_string())?;
+            let src_extra = crate::frontend::installed_theme(&src_app, "default")?.unwrap().extra_config_keys();
+            let exported = build_export_config_with_extra(&src_app.db, &src_extra)?;
+            assert_eq!(
+                exported.theme_config.as_ref().and_then(|m| m.get("brandBadge")).and_then(Value::as_str),
+                Some("Studio V1")
+            );
+
+            let mut dst_app = App::isolated();
+            dst_app.web.themes = themes_root.0.clone();
+            let dst_shared = std::sync::Arc::new(dst_app);
+            apply_gitops_config(&dst_shared, exported)?;
+            let stored: Map<String, Value> = serde_json::from_str(&dst_shared.db.get("theme_config:default").unwrap())?;
+            assert_eq!(stored.get("brandBadge").and_then(Value::as_str), Some("Studio V1"));
+            assert_eq!(stored.get("heroUrl").and_then(Value::as_str), Some("https://cdn.example.com/bg.webp"));
         }
     }
 }

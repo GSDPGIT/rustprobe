@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import sys
 import tomllib
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,13 +56,23 @@ def npm_components(lock_path: Path, scope: str) -> list[dict]:
         if not name or (name, version) in seen:
             continue
         seen.add((name, version))
-        items.append({
+        entry: dict = {
             "type": "library",
             "group": scope,
             "name": name,
             "version": version,
             "purl": f"pkg:npm/{name.replace('@', '%40')}@{version}",
-        })
+        }
+        integrity = meta.get("integrity")
+        if isinstance(integrity, str) and "-" in integrity:
+            algo, b64_digest = integrity.split("-", 1)
+            alg_map = {"sha512": "SHA-512", "sha384": "SHA-384", "sha256": "SHA-256", "sha1": "SHA-1"}
+            if algo.lower() in alg_map:
+                try:
+                    entry["hashes"] = [{"alg": alg_map[algo.lower()], "content": base64.b64decode(b64_digest).hex()}]
+                except Exception:
+                    pass
+        items.append(entry)
     return items
 
 
@@ -78,6 +90,7 @@ def main() -> int:
     bom = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
         "version": 1,
         "metadata": {
             "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

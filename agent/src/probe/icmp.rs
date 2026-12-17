@@ -24,8 +24,10 @@ pub(super) const ICMP_ECHO_MAGIC: [u8; 8] = *b"RSTPROBE";
 pub(super) const WINDOWS_ICMP_CONCURRENCY: usize = 2;
 
 #[cfg(any(windows, test))]
-static WINDOWS_ICMP_SLOTS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(WINDOWS_ICMP_CONCURRENCY);
+pub(super) fn windows_icmp_slots() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(WINDOWS_ICMP_CONCURRENCY)))
+}
 
 #[cfg(target_os = "linux")]
 static NEXT_ICMP_SEQ: AtomicU16 = AtomicU16::new(1);
@@ -191,8 +193,13 @@ pub(super) async fn run_bounded_icmp<F>(work: F) -> Result<i32, ()>
 where
     F: FnOnce() -> Result<i32, ()> + Send + 'static,
 {
-    let _slot = WINDOWS_ICMP_SLOTS.acquire().await.map_err(|_| ())?;
-    tokio::task::spawn_blocking(work).await.map_err(|_| ())?
+    let permit = windows_icmp_slots().clone().acquire_owned().await.map_err(|_| ())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| ())?
 }
 
 #[cfg(windows)]

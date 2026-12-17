@@ -321,6 +321,27 @@ scenarios! {
             }
             assert!(peak.load(Ordering::SeqCst) <= icmp::WINDOWS_ICMP_CONCURRENCY);
             assert!(peak.load(Ordering::SeqCst) >= 1);
+
+            // Aborting the outer async task must keep the permit held until blocking work exits.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let cancelled = tokio::spawn(icmp::run_bounded_icmp(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(7)
+            }));
+            tokio::task::spawn_blocking(move || entered_rx.recv()).await??;
+            cancelled.abort();
+            let _ = cancelled.await;
+            assert!(icmp::windows_icmp_slots().available_permits() < icmp::WINDOWS_ICMP_CONCURRENCY);
+            let _ = release_tx.send(());
+            for _ in 0..40 {
+                if icmp::windows_icmp_slots().available_permits() == icmp::WINDOWS_ICMP_CONCURRENCY {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(icmp::windows_icmp_slots().available_permits(), icmp::WINDOWS_ICMP_CONCURRENCY);
         }
 
         ssrf_policy_and_http_https_probes_end_to_end {
