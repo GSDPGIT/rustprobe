@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useState } from "react"
-import { flushSync } from "react-dom"
+import { flushSync as commitSync } from "react-dom"
 import { onWindow, slotObserver } from "../../../../web-shared/viewport"
 import { GripVertical, Activity, Bell, Copy, Download, Pencil, Terminal, Trash2 } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
@@ -50,9 +50,7 @@ export const fleetRows = (rowClass: string) => ({
 })
 
 interface FleetRowProps {
-  node: Node
-  rank: number
-  selected: boolean
+  node: Node; rank: number; selected: boolean
   appearance: ReturnType<typeof fleetRows>
   dragged?: true
   observe: ReturnType<typeof slotObserver> | null
@@ -141,7 +139,7 @@ function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetVi
   const expiryTone = n.expires_in === null ? "" : n.expires_in <= 0 ? "text-over font-medium" : n.expires_in <= t.expiryDays ? "text-near" : ""
   const expiryText = n.expires_at ? (n.expires_in !== null && n.expires_in < 0 ? `${n.expires_at}（已过期）` : n.expires_at) : FOREVER
 
-  return {
+  const model = {
     id: n.id, rank, totalCount, selected, name: n.name, country: n.country,
     countryAuto: n.country_auto ?? "", countryPinned: Boolean(n.country_pin), group: n.group ?? "", addresses: n.addresses ?? [],
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
@@ -158,6 +156,7 @@ function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetVi
     priceText: n.price > 0 ? money(n.price, n.currency) : "免费", cycleText: n.price > 0 ? cycleLabel(n.billing_cycle) : "",
     expiryText, expiryTone, filtering, access, handlers,
   }
+  return model
 }
 
 type Addresses = FleetRowModel["addresses"]
@@ -169,14 +168,10 @@ const sameAddresses = (a: Addresses, b: Addresses) => a === b || (
 // Rows only mount references, with the button's current color and size.
 const symbols = { inspect: Activity, ops: Terminal, install: Download, edit: Pencil, delete: Trash2, copy: Copy, grip: GripVertical, bell: Bell }
 export const fleetSymbols = (
-  <svg aria-hidden="true" className="hidden">
-    <defs>{Object.entries(symbols).map(([id, Icon]) => <Icon key={id} id={`fleet-${id}`} />)}</defs>
-  </svg>
+  <svg aria-hidden="true" className="hidden"><defs>{Object.entries(symbols).map(([id, Icon]) => <Icon key={id} id={`fleet-${id}`} />)}</defs></svg>
 )
 const glyph = (id: keyof typeof symbols, className?: string) =>
-  <svg aria-hidden="true" className={className} width="24" height="24" viewBox="0 0 24 24">
-    <use href={`#fleet-${id}`} />
-  </svg>
+  <svg aria-hidden="true" className={className} width="24" height="24" viewBox="0 0 24 24"><use href={`#fleet-${id}`} /></svg>
 
 // A viewport jump can expose dozens of addresses. Keep a native copy
 // button until the first hint request, then let Radix handle dismissal.
@@ -198,7 +193,7 @@ function AddressAction({ address, source }: Addresses[number]) {
       onPointerMove={e => {
         if (e.pointerType !== "touch" && !e.buttons) {
           const mode = e.currentTarget === document.activeElement ? "keyboard" : "pointer"
-          flushSync(() => setHint(mode))
+          commitSync(() => setHint(mode))
         }
       }}
       onFocus={e => { if (e.currentTarget.matches(":focus-visible")) setHint("keyboard") }}
@@ -209,19 +204,14 @@ function AddressAction({ address, source }: Addresses[number]) {
     trigger={{ ...button, autoFocus: hint === "keyboard" }}
     content={{
       side: "right", sideOffset: 6, className: "max-w-xs",
-      children: <>
-        <div className="tnum">{address}</div>
-        <div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div>
-      </>,
+      children: <><div className="tnum">{address}</div><div className="opacity-70">{SOURCE_NOTE[source]}，点击复制</div></>,
     }}
   />
 }
 
 const missingValue = <span className="text-sm text-muted-foreground">—</span>
 const IpColumn = memo(({ items }: { items: Addresses }) => items.length ? (
-  <div className="flex w-fit flex-col gap-y-0.5">
-    {items.map(item => <AddressAction key={item.address} {...item} />)}
-  </div>
+  <div className="flex w-fit flex-col gap-y-0.5">{items.map(item => <AddressAction key={item.address} {...item} />)}</div>
 ) : missingValue, (a, b) => sameAddresses(a.items, b.items))
 
 function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: number; max: number; name: string; onCommit: (id: number, targetRank: number) => void }) {
@@ -234,8 +224,7 @@ function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: numbe
     if (Number.isFinite(parsed) && next >= 1 && next !== rank) onCommit(id, next)
   }
 
-  return (
-    <input
+  return <input
       type="text" inputMode="numeric" pattern="[0-9]*" value={draft ?? String(rank)}
       aria-label={`${name} 排序编号（1-${max}）`} title={`默认排序编号 ${rank}（点击输入 1-${max} 后回车或失焦即可调整）`}
       onFocus={(e) => { setDraft(String(rank)); e.currentTarget.select() }}
@@ -250,7 +239,6 @@ function OrderInput({ id, rank, max, name, onCommit }: { id: number; rank: numbe
       onBlur={finish}
       className="tnum h-7 w-10 rounded-md border border-transparent bg-muted/60 px-1 text-center text-xs font-medium text-foreground transition-colors hover:border-border focus:border-primary focus:bg-background focus:ring-2 focus:ring-primary/20 focus:outline-none"
     />
-  )
 }
 
 function rowEqual(a: FleetRowModel, b: FleetRowModel) {
@@ -333,7 +321,7 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
       if (rows[at].getBoundingClientRect().bottom < start) first = at + 1
       else limit = at
     }
-    flushSync(() => {
+    commitSync(() => {
       for (const row of mounted) {
         const box = row.getBoundingClientRect()
         if (box.bottom < start || box.top > end) slots.get(row)?.(false, box.height)
@@ -345,7 +333,7 @@ function tableSlots(top: number, bottom: number): ReturnType<typeof slotObserver
     })
   }
 
-  const watch = slotObserver(top, flushSync, bottom, slots, () => {
+  const watch = slotObserver(top, commitSync, bottom, slots, () => {
     previousY = undefined
     return onWindow("scroll", revealJump, { passive: true })
   }, row => mounted.delete(row))
@@ -400,13 +388,11 @@ export const FleetRow = memo(function FleetRow(props: FleetRowProps) {
   // Offscreen slots only need their border and height, not a stacking
   // context, transitions or descendant selectors. Keep the same tr on entry.
   const attrs = !mount ? placeholder : selected ? appearance.picked : appearance.plain
-  return (
-    <tr {...attrs} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
+  return <tr {...attrs} ref={observe ? watch : undefined} data-id={node.id} data-dragging={dragged}
       data-selected={selected || undefined} aria-label={mount ? undefined : node.name}
       style={mount ? undefined : spacerStyle(spacer || rowHeight(node))}>
       {mount && <MountedCells slot={props} />}
     </tr>
-  )
 })
 
 function MountedCells({ slot }: { slot: FleetRowProps }) {
@@ -419,9 +405,7 @@ function MountedCells({ slot }: { slot: FleetRowProps }) {
 const iconAction = buttonProps({ variant: "ghost", size: "icon" })
 
 function action(key: FleetRowAction, label: string, disabled = false, title = label) {
-  return <button {...iconAction} data-action={key} disabled={disabled} title={title} aria-label={label}>
-    {glyph(key, key === "delete" ? "text-destructive" : undefined)}
-  </button>
+  return <button {...iconAction} data-action={key} disabled={disabled} title={title} aria-label={label}>{glyph(key, key === "delete" ? "text-destructive" : undefined)}</button>
 }
 const inspect = action("inspect", "实时监控与硬件/容器抽屉")
 const ops = action("ops", "安全轻运维", false, "安全轻运维 (Zero-Trust Ops)")
@@ -448,11 +432,7 @@ function metricReading(title: string, label: string, warn = 80, crit = 92) {
   const prefix = <span className="text-muted-foreground">{label}</span>
   const star = <span className="ml-0.5 text-near">*</span>
   return (pct: number, note?: string) => (
-    <span title={note || title}>
-      {prefix}
-      <span className={levelTextClass(pct, warn, crit, true)}>{pct}%</span>
-      {note && star}
-    </span>
+    <span title={note || title}>{prefix}<span className={levelTextClass(pct, warn, crit, true)}>{pct}%</span>{note && star}</span>
   )
 }
 
@@ -473,8 +453,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
     const color = tone === "crit" ? "bg-over/15 text-over" : "bg-near/15 text-near"
     return <span key={text} className={`rounded ${size} text-[10px] font-medium ${color}`}>{text}</span>
   })
-  return (
-    <>
+  return <>
       {canOp && (
         <td {...cells.select}>
           <input type="checkbox" checked={row.selected} aria-label={`选择 ${row.name}`} onChange={() => {}} onClick={(e) => row.handlers.selectRow(row.id, e.currentTarget.checked, e.shiftKey)} className="size-3.5 rounded accent-primary align-middle" />
@@ -489,8 +468,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         </td>
       )}
       <td {...cells.name}>
-        <div className="min-w-24">
-          {nodeHeading(row.name, row.country, row.countryPinned, isAdmin ? {
+        <div className="min-w-24">{nodeHeading(row.name, row.country, row.countryPinned, isAdmin ? {
             auto: row.countryAuto,
             onPick: pin => row.handlers.pinCountry(row.id, pin),
           } : undefined)}
@@ -499,8 +477,7 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
               {row.group && <span className="text-balance">{row.group}</span>}
               {row.notifyOn && alertBell}
             </Flow>
-          )}
-        </div>
+          )}</div>
       </td>
       <td {...cells.plain}><IpColumn items={row.addresses} /></td>
       <td {...cells.plain}>
@@ -549,5 +526,4 @@ const FleetCells = memo(function FleetCells({ row }: { row: FleetRowModel }) {
         {isAdmin && remove}
       </td>
     </>
-  )
 }, (before, after) => rowEqual(before.row, after.row))

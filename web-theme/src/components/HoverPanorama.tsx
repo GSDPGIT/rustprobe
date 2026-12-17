@@ -1,6 +1,6 @@
 import { useTimeRange } from "@/components/TimeRange"
 import { useEscape, useSeries } from "@/lib/lifetime"
-import { Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren, inlineRow } from "@/components/Layout"
+import { Box, Inline, Tracks, Action, Flow, Columns, Stack, Tiles, type ComponentChildren, inlineRow } from "@/components/Layout"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
 import { hoverHistory, type HoverPanoramaConfig, type TargetCurrency } from "@/lib/appearanceSchema"
 import type { HoverPopoverLayout } from "@/lib/hoverIntent"
@@ -8,18 +8,9 @@ import { carrierName, nodeHeading, IpNativeBadge, ipNativeStatus, isCrossRegionU
 import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconArrowDown, IconArrowUp, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import {
-  liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, FOREVER, isInMaintenance,
-  money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, splitRemarks, trafficResetCountdown,
-} from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, FOREVER, isInMaintenance, money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, splitRemarks, trafficResetCountdown } from "@/lib/readings"
 
-type Reading = {
-  label: string
-  value: ComponentChildren
-  hint?: ComponentChildren
-  mode?: "traffic" | "rate" | "credit"
-  hardware?: { tip?: string; subTip?: string; upper?: boolean }
-}
+type Reading = { label: string; value: ComponentChildren; hint?: ComponentChildren; mode?: "traffic" | "rate" | "credit"; hardware?: { tip?: string; subTip?: string; upper?: boolean } }
 
 const caption = "text-[10px] text-muted-foreground"
 function summary({ label, value, hint, mode, hardware }: Reading) {
@@ -28,50 +19,50 @@ function summary({ label, value, hint, mode, hardware }: Reading) {
   const main = hardware ? "truncate font-medium text-foreground"
     : cn((mode === "traffic" || mode === "rate") && "mt-0.5", inline, "font-semibold", emphasis)
   const sub = hardware ? cn("truncate", caption, hardware.upper && "uppercase") : cn(inline, caption)
-  return <div key={label} className="rounded-md bg-muted/45 px-2.5 py-1.5">
+  return <Box key={label} className="rounded-md bg-muted/45 px-2.5 py-1.5">
     <div className={caption}>{label}</div>
     <div className={main} title={hardware?.tip}>{value}</div>
     {hint && <div className={sub} title={hardware?.subTip}>{hint}</div>}
-  </div>
+  </Box>
 }
 
 const summaryGrid = (rows: Reading[]) =>
   <Tiles className="tnum text-[11px] sm:grid-cols-4">{rows.map(summary)}</Tiles>
 
-const Block = ({ title, badge, extra, children, className }: { title: string; badge?: string | null; extra?: ComponentChildren; children: ComponentChildren; className?: string }) => (
-  <div className={cn("rounded-lg border border-border/70 bg-card/70 p-3", className)}>
+const Block = ({ title, badge, extra, children: body, className }: { title: string; badge?: string | null; extra?: ComponentChildren; children: ComponentChildren; className?: string }) => (
+  <Box className={cn("rounded-lg border border-border/70 bg-card/70 p-3", className)}>
     <Flow wrap split className="mb-2">
       <Flow wrap gap={1.5}>
         <span className="text-[11px] font-semibold tracking-tight text-foreground">{title}</span>{extra}
       </Flow>
       {badge && <span className="tnum text-[10px] text-muted-foreground">{badge}</span>}
     </Flow>
-    {children}
-  </div>
+    {body}
+  </Box>
 )
 
 type Alert = { tone: "danger" | "warn"; title: string; detail: string }
 function collectAlerts(node: Node, m: ReturnType<typeof liveMetrics>) {
-  const out: Alert[] = []
-  if (!node.online) out.push(isInMaintenance(node)
+  const items: Alert[] = []
+  if (!node.online) items.push(isInMaintenance(node)
     ? { tone: "warn", title: "节点维护中", detail: "处于计划维护静音窗口" }
     : { tone: "danger", title: "节点离线", detail: "心跳超时，暂未收到实时上报" })
-  if (node.net_diag === "ip_blocked") out.push({ tone: "danger", title: "跨境 IP 疑似被墙", detail: "ICMP/TCP 跨境不可达，节点本身仍在线" })
-  else if (node.net_diag === "port_blocked") out.push({ tone: "warn", title: "服务端口阻断", detail: "ICMP 可达但目标服务端口不可连接" })
-  if (node.rbl_hits?.length) out.push({ tone: "danger", title: `DNSBL 黑名单命中 ×${node.rbl_hits.length}`, detail: node.rbl_hits.join(", ") })
-  if (!m) return out
-  if ((m.oom_kills ?? 0) > 0) out.push({ tone: "danger", title: `OOM Kill ×${m.oom_kills}`, detail: "内核曾触发内存溢出强制终止进程" })
+  if (node.net_diag === "ip_blocked") items.push({ tone: "danger", title: "跨境 IP 疑似被墙", detail: "ICMP/TCP 跨境不可达，节点本身仍在线" })
+  else if (node.net_diag === "port_blocked") items.push({ tone: "warn", title: "服务端口阻断", detail: "ICMP 可达但目标服务端口不可连接" })
+  if (node.rbl_hits?.length) items.push({ tone: "danger", title: `DNSBL 黑名单命中 ×${node.rbl_hits.length}`, detail: node.rbl_hits.join(", ") })
+  if (!m) return items
+  if ((m.oom_kills ?? 0) > 0) items.push({ tone: "danger", title: `OOM Kill ×${m.oom_kills}`, detail: "内核曾触发内存溢出强制终止进程" })
   const downSvcs = (m.services ?? []).filter((s) => !s.ok)
-  if (downSvcs.length) out.push({ tone: "danger", title: `${downSvcs.length} 项守护服务异常`, detail: downSvcs.map((s) => `${s.name}(${s.detail || "down"})`).join(" · ") })
-  if (m.cpu >= 85) out.push({ tone: m.cpu >= 95 ? "danger" : "warn", title: `CPU 高负载 ${m.cpu.toFixed(1)}%`, detail: `Load ${(m.load ?? []).map((v) => v.toFixed(2)).join(" ")}` })
+  if (downSvcs.length) items.push({ tone: "danger", title: `${downSvcs.length} 项守护服务异常`, detail: downSvcs.map((s) => `${s.name}(${s.detail || "down"})`).join(" · ") })
+  if (m.cpu >= 85) items.push({ tone: m.cpu >= 95 ? "danger" : "warn", title: `CPU 高负载 ${m.cpu.toFixed(1)}%`, detail: `Load ${(m.load ?? []).map((v) => v.toFixed(2)).join(" ")}` })
   const memPct = percent(m.mem_used, m.mem_total), diskPct = percent(m.disk_used, m.disk_total)
-  if (memPct >= 85) out.push({ tone: memPct >= 95 ? "danger" : "warn", title: `内存占用偏高 ${memPct.toFixed(1)}%`, detail: pair(m.mem_used, m.mem_total) })
-  if (diskPct >= 85) out.push({ tone: diskPct >= 95 ? "danger" : "warn", title: `磁盘空间偏紧 ${diskPct.toFixed(1)}%`, detail: pair(m.disk_used, m.disk_total) })
-  if (m.temp && m.temp >= 75) out.push({ tone: m.temp >= 85 ? "danger" : "warn", title: `CPU 温度偏高 ${Math.round(m.temp)}°C`, detail: "请注意散热与功耗" })
+  if (memPct >= 85) items.push({ tone: memPct >= 95 ? "danger" : "warn", title: `内存占用偏高 ${memPct.toFixed(1)}%`, detail: pair(m.mem_used, m.mem_total) })
+  if (diskPct >= 85) items.push({ tone: diskPct >= 95 ? "danger" : "warn", title: `磁盘空间偏紧 ${diskPct.toFixed(1)}%`, detail: pair(m.disk_used, m.disk_total) })
+  if (m.temp && m.temp >= 75) items.push({ tone: m.temp >= 85 ? "danger" : "warn", title: `CPU 温度偏高 ${Math.round(m.temp)}°C`, detail: "请注意散热与功耗" })
   const badZfs = (m.zfs ?? []).filter((z) => (z.health ?? "").toUpperCase() !== "ONLINE")
-  if (badZfs.length) out.push({ tone: "danger", title: "ZFS 存储池降级", detail: badZfs.map((z) => `${z.name}:${z.health}`).join(" · ") })
-  if (m.ups?.status && /OB|LB/i.test(m.ups.status)) out.push({ tone: "warn", title: "UPS 正在电池供电", detail: `${m.ups.status}${m.ups.charge_pct != null ? ` (${Math.round(m.ups.charge_pct)}%)` : ""}` })
-  return out
+  if (badZfs.length) items.push({ tone: "danger", title: "ZFS 存储池降级", detail: badZfs.map((z) => `${z.name}:${z.health}`).join(" · ") })
+  if (m.ups?.status && /OB|LB/i.test(m.ups.status)) items.push({ tone: "warn", title: "UPS 正在电池供电", detail: `${m.ups.status}${m.ups.charge_pct != null ? ` (${Math.round(m.ups.charge_pct)}%)` : ""}` })
+  return items
 }
 
 export default function HoverPanorama({ node, layout, hoverConfig, targetCurrency, popoverRef, onEnter, onLeave, onClose, onOpenDetail }: {
@@ -97,7 +88,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
   const { days: expDays, monthly: moCost, remaining: remVal } = billingSnapshot(node, targetCurrency)
   const remarkTags = splitRemarks(node.public_remark || node.remark)
 
-  return (
+  const dialog = (
     <div ref={popoverRef} role="dialog" aria-label={`${node.name} 全景视图`}
       onMouseEnter={(e) => { e.stopPropagation(); onEnter() }} onMouseLeave={(e) => { e.stopPropagation(); onLeave(e.relatedTarget) }}
       className="fixed z-[45] overflow-visible"
@@ -111,11 +102,8 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
       <Flow column align="stretch" gap={0} className="surface overflow-hidden shadow-2xl ring-1 ring-border/80" style={{ maxHeight: `${layout.maxHeight}px`, backgroundColor: "var(--popover)", backgroundImage: "none" }}>
         <Flow wrap split className="border-b border-border/75 px-4 py-2.5">
           <Flow shrinkable>
-            {nodeHeading(node, "truncate text-sm font-semibold text-foreground")}
-            <StatusBadge node={node} />
-            <span className="hidden truncate text-[11px] text-muted-foreground md:inline">
-              {[distroShort(node.os), node.cpu_name ? `${cpuName(node.cpu_name)} ×${node.cpu_cores}核` : `${node.cpu_cores}核`].filter(Boolean).join(" · ")}
-            </span>
+            {nodeHeading(node, "truncate text-sm font-semibold text-foreground")}<StatusBadge node={node} />
+            <span className="hidden truncate text-[11px] text-muted-foreground md:inline">{[distroShort(node.os), node.cpu_name ? `${cpuName(node.cpu_name)} ×${node.cpu_cores}核` : `${node.cpu_cores}核`].filter(Boolean).join(" · ")}</span>
           </Flow>
           <Flow>
             {needsHistory && (
@@ -281,7 +269,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
             </Block>
           )}
         </Stack>
-      </Flow>
-    </div>
+      </Flow></div>
   )
+  return dialog
 }

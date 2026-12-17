@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { Slot } from "radix-ui"
+import { Slot as RadixSlot } from "radix-ui"
 import { fill, iconRules, cn, focusRing } from "@/lib/mergeClasses"
 
 const baseStyle = [
@@ -24,13 +24,12 @@ const sizeStyles = {
   default: ["h-9 px-4 py-2", "has-[>svg]:px-3"],
   xs: ["h-6 gap-1 rounded-md px-2 text-xs has-[>svg]:px-1.5", "[&_svg:not([class*='size-'])]:size-3"],
   sm: ["h-8 gap-1.5 rounded-md px-3", "has-[>svg]:px-2.5"],
-  icon: "size-9",
+  icon: ["size-9"],
 }
 
 type ButtonProps = ComponentProps<"button"> & {
   variant?: keyof typeof variantStyles | null
-  size?: keyof typeof sizeStyles | null
-  asChild?: boolean
+  size?: keyof typeof sizeStyles | null; asChild?: boolean
 }
 
 export const buttonProps = ({ variant = "default", size = "default", className }: ButtonProps) => ({
@@ -41,7 +40,7 @@ export const buttonProps = ({ variant = "default", size = "default", className }
 })
 
 export function Button({ asChild, className, variant, size, ...rest }: ButtonProps) {
-  const Tag = asChild ? Slot.Root : "button"
+  const Tag = asChild ? RadixSlot.Root : "button"
   return <Tag {...buttonProps({ className, variant, size })} {...rest} />
 }
 

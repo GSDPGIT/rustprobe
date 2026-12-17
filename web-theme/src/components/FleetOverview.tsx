@@ -1,4 +1,4 @@
-import { Inline, drawing, spark, Flow, Columns, Stack } from "@/components/Layout"
+import { Box, Inline, Tracks, drawing, spark, Flow, Columns, Stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useId, useMemo } from "preact/hooks"
 import { speedHistory, type Node } from "@/lib/fleetClient"
@@ -25,7 +25,7 @@ function BandwidthSpark({ samples }: { samples: { rx: number; tx: number }[] }) 
 }
 
 const HealthGauge = ({ pct }: { pct: number }) => (
-  <div className="relative grid size-10 shrink-0 place-items-center">
+  <Tracks className="relative size-10 shrink-0 place-items-center">
     {drawing(36, 36, { className: "size-10 -rotate-90" }, <>
       <circle cx="18" cy="18" r={GAUGE_R} fill="none" stroke="var(--bar-track)" stroke-width="3.2" />
       <circle cx="18" cy="18" r={GAUGE_R} fill="none" stroke={pct >= 95 ? "var(--online)" : pct >= 70 ? "var(--warn)" : "var(--danger)"}
@@ -33,18 +33,18 @@ const HealthGauge = ({ pct }: { pct: number }) => (
         stroke-dashoffset={GAUGE_C * (1 - pct / 100)} className="transition-[stroke-dashoffset,stroke-opacity] duration-500" />
     </>)}
     <span className="tnum absolute text-[10px] font-semibold text-foreground">{Math.round(pct)}%</span>
-  </div>
+  </Tracks>
 )
 
-const KpiTile = ({ shellClass, icon, title, badge, editorial, wide, children }: {
+const KpiTile = ({ shellClass, icon, title, badge: tag, editorial, wide, children: body }: {
   shellClass: string; icon: preact.ComponentChildren; title: string; badge?: preact.ComponentChildren; editorial: boolean; wide?: boolean; children: preact.ComponentChildren
 }) => (
   <Flow column split align="stretch" gap={0} className={cn(shellClass, wide && "col-span-2 lg:col-span-1")}>
     <Flow split className="text-xs text-muted-foreground">
       <Inline gap={1.5} className={cn("font-medium", editorial && "text-[10.5px] uppercase tracking-wider")}>{!editorial && icon}{title}</Inline>
-      {badge}
+      {tag}
     </Flow>
-    {children}
+    {body}
   </Flow>
 )
 
@@ -110,16 +110,16 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
     ? `1 CNY = $${convertCurrency(1, "CNY", "USD").toFixed(4)} · ${fxTag}`
     : `1 USD = ${targetCurrency === "CNY" ? "¥" : `${targetCurrency} `}${convertCurrency(1, "USD", targetCurrency).toFixed(4)} · ${fxTag}`
 
-  return (
+  const overview = (
     <section aria-label={isEn ? "Fleet Overview" : isJa ? "フリート概要" : "全局状态汇总"}
       className={cn("rp-overview", isEditorial ? "grid grid-cols-2 gap-px overflow-hidden rounded-[4px] border border-border bg-border" : "grid grid-cols-2 gap-3", hasCostTile ? "lg:grid-cols-5" : "lg:grid-cols-4")}>
       <KpiTile {...shell} icon={<IconServer className="size-3.5 text-brand" />} title={isTerminal ? "[HEALTH]" : t("healthTitle")}
         badge={meanSla !== null && <span className="tnum rounded-full bg-online/10 px-1.5 py-0.5 text-[10px] font-medium text-online">SLA {meanSla.toFixed(2)}%</span>}>
         <Flow split className="mt-2">
-          <div>
+          <Box>
             <div className="tnum text-xl font-semibold tracking-tight text-foreground">{online} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></div>
             <Flow wrap gap={1} className="mt-1 text-[11px] text-muted-foreground">{statusChips.map((chip, idx) => <span key={chip}>{idx > 0 && " · "}{chip}</span>)}</Flow>
-          </div>
+          </Box>
           <HealthGauge pct={onlineRatio} />
         </Flow>
       </KpiTile>
@@ -164,7 +164,7 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
             <span className="opacity-45">·</span><span>{isEn ? "Day" : isJa ? "日額" : "日均"} {shortMoney(costSummary.daily, targetCurrency)}</span>
           </Flow>
         </KpiTile>
-      )}
-    </section>
+      )}</section>
   )
+  return overview
 })

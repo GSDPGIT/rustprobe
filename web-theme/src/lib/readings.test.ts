@@ -1,5 +1,5 @@
 import { createElement } from "preact"
-import { describe, expect, it } from "vitest"
+import { it, describe, expect } from "vitest"
 import { frameReader, type Metrics } from "./wsMerge"
 import { classifyMatrixTask, computeDegradationHighlights, computeNodeHealth, computeRowAverage, sortMatrixNodes } from "@/components/ProbeMatrix"
 import { readStatusSlug } from "../PublicDashboard"
@@ -73,7 +73,7 @@ function twoSubscriptions() {
 
 describe("FX conversion, monthly cost & residual value", () => {
   it("converts major currencies and renders compact amounts", () => {
-    expect(convertCurrency(100, "CNY", "CNY")).toBe(100)
+    expect(convertCurrency(100, "CNY", "CNY")).toEqual(100)
     expect(convertCurrency(10, "USD", "CNY")).toBeCloseTo(72.4, 1)
     expect(convertCurrency(10, "USD", "HKD")).toBeGreaterThan(75)
     expect([money(100, "CNY"), shortMoney(128.5, "CNY"), shortMoney(1200, "JPY")]).toEqual(["¥100.00", "¥128.5", "JP¥1,200"])
@@ -101,16 +101,17 @@ describe("chart math, gap detection & despike filter", () => {
 
   it("constructs round rate axes, quarter grids, and history windows", () => {
     expect([RATE_FLOOR, axisTop(63, 4, 100)]).toEqual([1024, 80])
-    expect(quarters(32 * 1024 ** 2).map(axisBytes)).toEqual(["0 B", "8 MB", "16 MB", "24 MB", "32 MB"])
+    expect(quarters(32 * 1024 * 1024).map(axisBytes)).toEqual(["0 B", "8 MB", "16 MB", "24 MB", "32 MB"])
     expect(rateAxis(209, 70 * 1024 ** 2).domain.map(axisBytes)).toEqual(["1 KB", "100 MB"])
-    expect(windows(365).at(-1)).toEqual({ hours: 8760, label: "1 年" })
-    expect(timeTicks(Date.now() - 86_400_000, Date.now()).length).toBeLessThanOrEqual(8)
+    expect(windows(365).slice(-1)[0]).toEqual({ hours: 8760, label: "1 年" })
+    const dayAgo = Date.now() - 86_400_000
+    expect(timeTicks(dayAgo, Date.now()).length).toBeLessThanOrEqual(8)
   })
 
   it("filters single-point spikes via Hampel while keeping sustained jumps and nulls", () => {
-    const flat = [20, 21, 20, 22, 21, 20, 21]
+    const baseline = [20, 21, 20, 22, 21, 20, 21]
     const series = [
-      { samples: flat, expected: flat },
+      { samples: baseline, expected: baseline },
       { samples: [20, null, 900, null, 21], expected: [20, null, 21, null, 21] },
     ]
     for (const { samples, expected } of series) expect(despike(samples)).toEqual(expected)
@@ -136,7 +137,7 @@ function sampleHost(changes: Partial<Metrics>, fields: Partial<Node>) {
   return { id: 1, online: true, cpu_cores: 2, mem_total: metrics.mem_total, ...fields, metrics } as Node
 }
 
-describe("api safety, fleet status & theme config validation", () => {
+describe("api safety, fleet status and theme config validation", () => {
   const host = { group: "亚太", last_seen: 10, last_seen_ago: 90 }
 
   it.each([{ cpu: Number.NaN }, { net_tx: -1 }, { mem_used: Infinity }])(
@@ -151,10 +152,7 @@ describe("api safety, fleet status & theme config validation", () => {
       try {
         sample([good])
         expect(speedHistory.get(host.group)?.at(-1)?.rx).toBe(500)
-      } finally {
-        speedHistory.clear()
-        history.forEach((points, key) => speedHistory.set(key, points))
-      }
+      } finally { speedHistory.clear(); history.forEach((points, key) => speedHistory.set(key, points)) }
       expect(sinceSeen(good)).toBe(90)
       expect(deployed(good)).toBe(true)
       expect(fleetParts([good])).toEqual(["全部在线"])
@@ -171,7 +169,7 @@ describe("api safety, fleet status & theme config validation", () => {
     expect(seen).toEqual([1, "dropped", 2])
   })
 
-  it("validates theme.json config values against select options", () => {
+  it("validates theme.json config against select options", () => {
     const preferences = { show_summary: false, default_view: "matrix", show_billing: true, target_currency: "USD" }
     const clean = normalizeConfig({ ...preferences, notice: "  系统升级维护中  " })
     expect(clean).toEqual({ ...DEFAULT_CONFIG, ...preferences, notice: "系统升级维护中" })
@@ -240,8 +238,7 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
       traffic_limit: 1024 ** 4, traffic_mode: "sum", traffic_reset_day: 1,
       month_used: 3000,
       month_start: "2026-12-01", day_rx: 100, day_tx: 200,
-      metrics: {
-        ...totals,
+      metrics: { ...totals,
         ...usage(24, 6, 105),
         uptime: 3600, cpu: 10.5, cpu_steal: 0.2, cpu_iowait: 0.4, load: [0.42, 0.38, 0.31],
         mem_used: 2 * 1024 ** 3, mem_cached: 1024 ** 3, swap_used: 0, disk_used: 20 * 1024 ** 3,
@@ -366,9 +363,7 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
 
     expect(isIncidentActive({ id: 1, title: "A", status: "investigating", created_at: 1000 })).toBe(true)
     expect(isIncidentActive({ id: 2, title: "B", status: "resolved", created_at: 1000 })).toBe(false)
-    expect(
-      isIncidentActive({ id: 3, title: "C", status: "watching", created_at: 1000, resolved_at: 1200 }),
-    ).toBe(false)
+    expect(isIncidentActive({ id: 3, title: "C", status: "watching", created_at: 1000, resolved_at: 1200 })).toBe(false)
     expect(incidentBody({ id: 1, title: "A", status: "watching", created_at: 1, body: "  hello  " })).toBe("hello")
     expect(incidentStatusMeta("investigating").label).toBe("正在排查")
     expect(incidentSeverityMeta("critical")?.label).toBe("严重故障")
@@ -481,8 +476,7 @@ describe("v5.0 i18n dynamic dictionaries, wallpaper safety, progressive disclosu
         mem_used: 600,
         net_rx: 4096,
         net_tx: 2048,
-        disk_used: 8192,
-        swap_used: 0,
+        disk_used: 8192, swap_used: 0,
         ...usage(14, 3, 52),
       },
     }))
@@ -559,8 +553,7 @@ describe("v5.2.0 live FX, annual/daily billing, traffic reset countdown & chart 
           task_id: 1,
           name: "OpenAI 响应",
           kind: "http",
-          chain: "HK -> US",
-          interval: 60,
+          chain: "HK -> US", interval: 60,
           latest_ms: 120,
           fail_rate: 0,
           bars: [{ ts: 1765000000, ms: 120, ok: true }],
@@ -823,10 +816,7 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
 
   it("selectTopStripChecks hides card-only checks and deduplicates whichever standby exit is active", () => {
     const mk = (id: number, name: string, group_name: string, node_id: number | null = null) => ({
-      id,
-      name,
-      group_name,
-      node_id,
+      id, name, group_name, node_id,
       chain: "",
       interval_secs: 60,
       grace_secs: 60,

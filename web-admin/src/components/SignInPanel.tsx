@@ -1,14 +1,14 @@
 import { ActionForm } from "@/components/FieldKit"
 import { Flow, Stack } from "@/components/ui/layout"
 import { Button, Input, Label, panelCard } from "@/components/ui"
-import { useEffect, useRef, useState } from "react"
+import { useState, useRef, useEffect } from "react"
 import { Fingerprint, KeyRound, ShieldCheck, UserRound } from "lucide-react"
 import { ApiError, login, type Me } from "@/lib/controlClient"
 import { loginWithPasskey } from "@/lib/webauthn"
 
 const GH_MARK = "M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
 
-export default function Login({ me, onDone, notice, clearNotice }: {
+export default function Login({ me, onDone: completeLogin, notice, clearNotice }: {
   me: Me; onDone: () => void; notice: string; clearNotice: () => void
 }) {
   const ghOn = Boolean(me.github_enabled ?? me.github)
@@ -31,27 +31,24 @@ export default function Login({ me, onDone, notice, clearNotice }: {
   const showTotp = totpAsked || (Boolean(me.totp_enabled) && !subMode)
 
   useEffect(clearNotice, [clearNotice])
-  useEffect(() => () => {
-    if (focusTimer.current !== null) clearTimeout(focusTimer.current)
-  }, [])
+  useEffect(() => () => { if (focusTimer.current !== null) clearTimeout(focusTimer.current) }, [])
 
   async function authenticate(method: NonNullable<typeof pending>) {
-    setPending(method)
-    setErr("")
+    setPending(method); setErr("")
     try {
       if (method === "passkey") await loginWithPasskey()
       else await login(pass, subMode ? user : undefined, showTotp ? totp : undefined)
-      onDone()
-    } catch (e) {
-      if (method === "password" && e instanceof ApiError && (e.status === 428 || e.data?.totp_required === true)) {
+      completeLogin()
+    } catch (failure) {
+      if (method === "password" && failure instanceof ApiError && (failure.status === 428 || failure.data?.totp_required === true)) {
         setTotpAsked(true)
-        setTotpNote(e.message || "密码验证通过，请输入 6 位动态口令或一次性恢复码")
+        setTotpNote(failure.message || "密码验证通过，请输入 6 位动态口令或一次性恢复码")
         if (focusTimer.current !== null) clearTimeout(focusTimer.current)
         focusTimer.current = setTimeout(() => {
           focusTimer.current = null
           totpInput.current?.focus()
         }, 20)
-      } else setErr((e as Error).message)
+      } else setErr((failure as Error).message)
     } finally { setPending(null) }
   }
 
@@ -81,14 +78,12 @@ export default function Login({ me, onDone, notice, clearNotice }: {
         {totpNote && <p className="text-xs text-muted-foreground">{totpNote}</p>}
       </Stack>
     )}
-    <Button type="submit" variant={pkOn ? "secondary" : "default"} className="w-full" disabled={!!pending || !pass || (subMode && !user.trim()) || (totpAsked && !totp.trim())}>
-      {busy ? "验证中…" : showTotp ? "验证并登录" : "登录"}
-    </Button>
+    <Button type="submit" variant={pkOn ? "secondary" : "default"} className="w-full" disabled={!!pending || !pass || (subMode && !user.trim()) || (totpAsked && !totp.trim())}>{busy ? "验证中…" : showTotp ? "验证并登录" : "登录"}</Button>
   </ActionForm>
 
   return panelCard({ className: "w-full max-w-sm gap-5 p-6" },
     <Stack space={1}>
-      <h1 className="text-lg font-semibold">登录后台</h1>
+      <h1 className="font-semibold text-lg">登录后台</h1>
       {me.site_name && <p className="text-xs text-muted-foreground">{me.site_name}</p>}
     </Stack>,
     err && <p role="alert" className="rounded-md bg-destructive/10 px-3 py-2 text-sm text-destructive">{err}</p>,

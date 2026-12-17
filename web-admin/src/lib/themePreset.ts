@@ -39,14 +39,13 @@ function validEntry(item: unknown, seen: Set<string>): item is Entry {
   if (!isOptString(label) || !isOptString(help) || !optionalNumber(min) || !optionalNumber(max)) return false
   if (type === "select" && !(Array.isArray(options) && options.every(option))) return false
   if (!fits(item as unknown as ConfigField, item.default)) return false
-  seen.add(key)
-  return true
+  seen.add(key); return true
 }
 
 export function configForm(config: unknown): Entry[] {
-  const seen = new Set<string>()
-  if (!Array.isArray(config)) return []
-  const valid = config.filter((item): item is Entry => validEntry(item, seen))
+  if (!Array.isArray(config)) return [] as Entry[]
+  const keys = new Set<string>()
+  const valid = config.filter((item): item is Entry => validEntry(item, keys))
   return valid.filter((item, idx) =>
     item.type !== "title" || (idx + 1 < valid.length && valid[idx + 1].type !== "title"))
 }
@@ -58,10 +57,10 @@ export function configSections(form: Entry[]): Section[] {
   for (const item of form) {
     if (item.type === "title") {
       groups.push({ label: item.label, fields: [] })
-      continue
+    } else {
+      if (!groups.length) groups.push({ label: "通用", fields: [] })
+      groups[groups.length - 1].fields.push(item)
     }
-    if (!groups.length) groups.push({ label: "通用", fields: [] })
-    groups[groups.length - 1].fields.push(item)
   }
   return groups
 }
@@ -156,10 +155,7 @@ export function parseThemePresetImport(
   for (const [key, val] of Object.entries(payload)) {
     if (PROTO_KEYS.has(key)) continue
     const field = fieldMap.get(key)
-    if (!field) {
-      if (!META_KEYS.has(key)) ignoredKeys.push(key)
-      continue
-    }
+    if (!field) { if (!META_KEYS.has(key)) ignoredKeys.push(key); continue }
     let value = field.type === "number" ? parseStrictNumber(val) : val
     if (!fits(field, value) || (field.type === "select" && typeof value !== "string")) {
       const problem = field.type === "number" ? "数值超出有效范围"

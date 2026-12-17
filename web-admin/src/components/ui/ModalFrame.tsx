@@ -1,7 +1,7 @@
 import { Button } from "./ActionButton"
 import { Flow } from "./layout"
 import type { ComponentProps, ReactNode } from "react"
-import { XIcon } from "lucide-react"
+import { XIcon as CloseIcon } from "lucide-react"
 import { Dialog as RadixDialog } from "radix-ui"
 import { iconRules, zoomMotion, cn } from "@/lib/mergeClasses"
 
@@ -62,30 +62,20 @@ export const Modal = ({ children, title, titleClass, description, descriptionCla
   <DialogFrame {...frame}>
     <Flow data-slot="dialog-header" column align="stretch" gap={tabs ? 3 : 2}
       className={cn("text-center sm:text-left", tabs && "border-b px-6 pt-6 pb-4")}>
-      <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>
-        {title}
-      </RadixDialog.Title>
+      <RadixDialog.Title data-slot="dialog-title" className={cn("text-lg leading-none font-semibold", titleClass)}>{title}</RadixDialog.Title>
       {description && (
         <RadixDialog.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", descriptionClass)}>
           {description}
         </RadixDialog.Description>
       )}
       {tabs}
-    </Flow>
-    {children}
-    <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}>
-      <XIcon />
-      <span className="sr-only">关闭</span>
-    </RadixDialog.Close>
+    </Flow>{children}
+    <RadixDialog.Close data-slot="dialog-close" className={cn(CLOSE_BTN_CLS)}><CloseIcon /><span className="sr-only">关闭</span></RadixDialog.Close>
   </DialogFrame>
 )
 
 export const DialogFooter = ({ className, ...props }: ComponentProps<"div">) => (
-  <div
-    data-slot="dialog-footer"
-    className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)}
-    {...props}
-  />
+  <div {...props} data-slot="dialog-footer" className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end", className)} />
 )
 
 type CloseActions = React.PropsWithChildren<Dismiss & {
@@ -103,9 +93,5 @@ const footers = {
 export const CloseFooter = ({ onClose, locked, variant, tools, children }: CloseActions) => (
   <DialogFooter className={tools ? "flex-row flex-wrap items-center gap-1.5 border-t pt-4" : footers[variant]}>
     {tools}
-    <Button type={variant === "deployment" ? undefined : "button"} variant="ghost" disabled={locked} onClick={onClose}>
-      {variant === "editor" || variant === "inset" ? "取消" : "关闭"}
-    </Button>
-    {children}
-  </DialogFooter>
+    <Button type={variant === "deployment" ? undefined : "button"} variant="ghost" disabled={locked} onClick={onClose}>{variant === "editor" || variant === "inset" ? "取消" : "关闭"}</Button>{children}</DialogFooter>
 )

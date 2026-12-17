@@ -65,8 +65,7 @@ function ChannelEditorDialog({ initial, editing, knownGroups, onClose, onSaved }
     const path = editing ? `/notify-channels/${initial.id}` : "/notify-channels"
     return commit(
       () => api(path, { method: editing ? "PUT" : "POST", body: JSON.stringify(body) }),
-      `通道「${body.name}」已${editing ? "更新" : "创建"}`,
-      onSaved,
+      `通道「${body.name}」已${editing ? "更新" : "创建"}`, onSaved,
     )
   })
 
@@ -155,8 +154,7 @@ export function MultiChannelMatrix() {
     return mutateChannel(toDelete.id, async () => {
       await api(`/notify-channels/${toDelete.id}`, { method: "DELETE" })
       savedNotice(`已删除通道「${toDelete.name}」`)
-      setToDelete(null)
-      refresh()
+      setToDelete(null); refresh()
     })
   }
 
@@ -173,8 +171,7 @@ export function MultiChannelMatrix() {
       <Columns gap={3}>
         {channels.map((ch) => {
           const spec = PLATFORMS[ch.kind] ?? PLATFORMS.webhook, grps = splitCsvList(ch.groups), evLabels = splitCsvList(ch.events).map((k) => EVENT_NAMES.get(k) ?? k)
-          return (
-            <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
+          return <div key={ch.id} className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition-opacity ${ch.enabled ? "bg-muted/15" : "bg-muted/5 opacity-65"}`}>
               <Stack space={2.5}>
                 <Flow split align="start">
                   <Stack space={1} className="min-w-0">
@@ -192,9 +189,7 @@ export function MultiChannelMatrix() {
                 <Button size="xs" variant="outline" disabled={testingId === ch.id} onClick={() => sendProbe(ch)}><Send className="size-3" /> {testingId === ch.id ? "发送中…" : "测试"}</Button>
                 <Button size="xs" variant="ghost" onClick={() => setDraft(ch)}><Pencil className="size-3" /> 编辑</Button>
                 <Button size="xs" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setToDelete(ch)}><Trash2 className="size-3" /> 删除</Button>
-              </Flow>
-            </div>
-          )
+              </Flow></div>
         })}
       </Columns>
     ) : channels ? <div className="rounded-xl border border-dashed py-7 text-center text-xs text-muted-foreground">暂未添加多命名路由通道。点击右上角「添加通道」可创建飞书、钉钉、Bark、Discord、企微或分组专属 TG 机器人。</div> : null,

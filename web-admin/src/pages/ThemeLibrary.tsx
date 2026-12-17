@@ -2,7 +2,7 @@ import { savedNotice, showFailure, useCollection, usePendingAction, useState } f
 import { Badge, Button, Columns, FlexItem, Flow, Input, Stack, panelCard } from "@/components/ui"
 import { Modal } from "@/components/ui/ModalFrame"
 import { writeSettings } from "@/lib/siteOptions"
-import { Download, Palette, RefreshCw, SlidersHorizontal, Trash2, Upload } from "lucide-react"
+import { Palette, Download, Upload, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react"
 import { useFileChoice, ConfirmDialog, Help, ActionForm, SettingsPanel } from "@/components/FieldKit"
 import { api, configFields, upload } from "@/lib/controlClient"
 import { type ThemeItem, ThemeSettingsDialog } from "@/pages/themes/ThemeSettingsDialog"
@@ -64,9 +64,7 @@ export default function Themes() {
         tight
         adornment={<>
           <Help width="max-w-64 min-[480px]:max-w-112">{installNotes.map((line, i) => <p key={i}>{line}</p>)}</Help>
-          <Button size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7" asChild>
-            <a href="https://rustprobe.com/themes" target="_blank" rel="noreferrer"><Palette /> 浏览主题</a>
-          </Button>
+          <Button asChild size="sm" variant="ghost" className="-my-1 -mr-2.5 ml-auto h-7"><a href="https://rustprobe.com/themes" target="_blank" rel="noreferrer"><Palette /> 浏览主题</a></Button>
         </>}
         description="主题代码在访客浏览器中执行，请只安装可信来源。"
       >
@@ -83,9 +81,7 @@ export default function Themes() {
           const httpSrc = it.url && /^https?:\/\//i.test(it.url.trim())
           return panelCard({ key: it.short, className: "gap-4 p-5 wrap-anywhere" },
             it.preview && (
-              <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(it)}>
-                <img src={`/api/themes/${encodeURIComponent(it.short)}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" />
-              </button>
+              <button type="button" title="查看完整预览图" className="cursor-zoom-in" onClick={() => setZoomed(it)}><img src={`/api/themes/${encodeURIComponent(it.short)}/preview`} alt={`${it.name} 预览图`} className="aspect-video w-full rounded-md border object-cover object-top" /></button>
             ),
             <Flow align="start" gap={3}>
               <FlexItem grow>
@@ -100,14 +96,12 @@ export default function Themes() {
                 <Button size="sm" variant={it.selected ? "secondary" : "default"} disabled={it.selected} onClick={() => void pickTheme(it.short)}>{it.selected ? "使用中" : "使用"}</Button>
                 {configFields(it.config).length > 0 && <Button size="icon" variant="ghost" title="主题设置" aria-label="主题设置" onClick={() => void loadSettings(it)}><SlidersHorizontal /></Button>}
                 {!it.builtin && /^https:\/\/github\.com\//i.test(it.url.trim()) && (
-                  <Button size="icon" variant="ghost" title="从 GitHub 更新" aria-label="从 GitHub 更新" disabled={Boolean(job)} onClick={() => checkUpgrade(it)}>
-                    <RefreshCw className={job === `update:${it.short}` ? "animate-spin" : ""} />
-                  </Button>
+                  <Button size="icon" variant="ghost" title="从 GitHub 更新" aria-label="从 GitHub 更新" disabled={Boolean(job)} onClick={() => checkUpgrade(it)}><RefreshCw className={job === `update:${it.short}` ? "animate-spin" : ""} /></Button>
                 )}
                 {!it.builtin && <Button size="icon" variant="ghost" title="删除主题" aria-label="删除主题" disabled={Boolean(job)} onClick={() => setRemoving(it)}><Trash2 /></Button>}
               </Flow>
             </Flow>,
-            <p className="tnum text-xs text-muted-foreground">
+            <p className="text-xs text-muted-foreground tnum">
               {it.author} · {it.version}
               {httpSrc && <>{" · "}<a className="hover:underline" href={it.url.trim()} target="_blank" rel="noreferrer">源码</a></>}
             </p>,
@@ -115,23 +109,19 @@ export default function Themes() {
         })}
       </Columns>
 
-      {zoomed && (
-        <Modal
+      {zoomed && <Modal
           onClose={() => setZoomed(null)} className="sm:max-w-4xl"
           title={<>{zoomed.name} 预览图</>}
           description={<>{zoomed.author} · {zoomed.version}</>}
         >
           <img src={`/api/themes/${encodeURIComponent(zoomed.short)}/preview`} alt={`${zoomed.name} 预览图`} className="max-h-[80vh] w-full rounded-md border object-contain" />
-        </Modal>
-      )}
+        </Modal>}
       {editing && <ThemeSettingsDialog theme={editing.theme} saved={editing.saved} onClose={() => setEditing(null)} />}
-      {removing && (
-        <ConfirmDialog
+      {removing && <ConfirmDialog
           title={`删除 ${removing.name}？`}
           description={removing.short === "default" ? "装上的这份会从磁盘上删掉，公开页回到 hub 内置的那份默认主题。" : removing.selected ? "这是当前使用的主题，删除后公开页会回到内置的默认主题。" : "主题目录会从磁盘上删掉，重新上传主题包可以装回来。"}
           confirmLabel="删除" busy={Boolean(job)} onClose={() => setRemoving(null)} onConfirm={() => deleteTheme(removing)}
-        />
-      )}
+        />}
     </Stack>
   )
 }

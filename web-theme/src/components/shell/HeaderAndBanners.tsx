@@ -1,12 +1,9 @@
-import { drawing, Surface, Action, Flow, Stack } from "@/components/Layout"
+import { Box, drawing, Surface, Action, Flow, Stack } from "@/components/Layout"
 import { useEffect, useRef, useState } from "@/lib/lifetime"
 import { incidentBody, type Incident, type MeResponse } from "@/lib/fleetClient"
 import { resolveStudioSkin, type LayoutId, type ViewMode } from "@/lib/appearanceSchema"
 import { ThemeSwitch, LangSwitcher } from "@/components/NodeSignals"
-import {
-  IconAlert, IconChevronDown, IconChevronRight, IconGlobe, IconGrid, IconMatrix, IconMegaphone,
-  IconMoon, IconRefresh, IconRows, IconSettings, IconShare, IconSun, IconTable, IconX,
-} from "@/components/Glyphs"
+import { IconAlert, IconChevronDown, IconChevronRight, IconGlobe, IconGrid, IconMatrix, IconMegaphone, IconMoon, IconRefresh, IconRows, IconSettings, IconShare, IconSun, IconTable, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
 import { SkinDrawerTrigger } from "./SkinDrawer"
@@ -51,7 +48,7 @@ export function AppHeader({
   const closeMenu = () => setMenuOpen(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => {
+  useEffect(function bindMenuDismiss() {
     if (!menuOpen) return
     const events = new AbortController()
     const { signal } = events
@@ -67,7 +64,7 @@ export function AppHeader({
   const shareLabel = t("statusBadge")
   const views = [["grid", t("viewGrid"), IconGrid], ["compact", t("viewCompact"), IconRows], ["table", t("viewTable"), IconTable], ["matrix", t("viewMatrix"), IconMatrix], ["map", t("viewMap"), IconGlobe]] as const
 
-  return (
+  const header = (
     <header className="skin-header sticky top-0 z-30 border-b border-border/80 bg-background/80 backdrop-blur-md">
       <Flow wrap split gap={0} className="mx-auto max-w-[1440px] gap-x-2.5 gap-y-2 px-3 py-2 sm:flex-nowrap sm:gap-3 sm:px-6 sm:py-2.5">
         <Flow shrinkable className="max-w-[55vw] sm:max-w-none">
@@ -125,24 +122,21 @@ export function AppHeader({
                   <IconSettings className="size-3.5 text-muted-foreground" /><span>{accountLabel}</span>
                 </a>
               </Stack>
-            )}
-          </div>
+            )}</div>
         </Flow>
-      </Flow>
-    </header>
+      </Flow></header>
   )
+  return header
 }
 
-const BANNER_THEMES = [
+const BANNER_THEMES: readonly { wrap: string; icon: string; badge: string; label: string }[] = [
   { wrap: "border-danger/35 bg-danger/[0.06]", icon: "text-danger", badge: "bg-danger/16 text-danger", label: "严重故障" },
   { wrap: "border-maint/35 bg-maint/[0.06]", icon: "text-maint", badge: "bg-maint/16 text-maint", label: "计划维护" },
   { wrap: "border-brand/35 bg-brand/[0.06]", icon: "text-brand", badge: "bg-brand/14 text-brand", label: "常规通知" },
-] as const
+]
 
 const dismiss = (title: string, onClick: () => void) => (
-  <Action title={title} onClick={onClick} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground">
-    <IconX className="size-3.5" />
-  </Action>
+  <Action title={title} onClick={onClick} className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"><IconX className="size-3.5" /></Action>
 )
 
 export function SystemBanners({
@@ -161,7 +155,7 @@ export function SystemBanners({
     : activeIncidents.every((i) => low(i.severity) === "info") ? BANNER_THEMES[2]
     : { wrap: "border-warn/35 bg-warn/[0.06]", icon: "text-warn", badge: "bg-warn/18 text-warn", label: low(head.severity) === "warning" ? "部分降级" : "实时事件" }) : null
 
-  return (
+  const banners = (
     <>
       {hasNodes && (syncDegraded || error) && (
         <Flow wrap split role="alert" gap={2.5} className="surface border-warn/40 bg-warn/[0.08] px-4 py-2.5 text-xs text-foreground">
@@ -190,10 +184,10 @@ export function SystemBanners({
           {!collapsed && (
             <Stack space={1.5} className="mt-2 border-t border-border/60 pt-2">
               {activeIncidents.map((inc) => (
-                <div key={inc.id} className="leading-relaxed text-muted-foreground">
+                <Box key={inc.id} className="leading-relaxed text-muted-foreground">
                   {activeIncidents.length > 1 && <span className="mr-1.5 font-semibold text-foreground">{inc.title}：</span>}
                   <span>{incidentBody(inc) || "运维团队正在跟进处理中。"}</span>
-                </div>
+                </Box>
               ))}
             </Stack>
           )}
@@ -210,6 +204,7 @@ export function SystemBanners({
       {!hasNodes && error && <div role="alert" className="rounded-lg border border-danger/30 bg-danger/10 px-3.5 py-2 text-xs text-danger">{error}</div>}
     </>
   )
+  return banners
 }
 
 export const SiteFooter = () => (
@@ -231,19 +226,18 @@ export const SiteFooter = () => (
         <span className="font-mono text-[11px] tracking-tight">GSDPGIT/rustprobe</span>
         <span aria-hidden="true" className="text-[11px] leading-none text-muted-foreground transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-brand">↗</span>
       </a>
-    </Flow>
-  </footer>
+    </Flow></footer>
 )
 
 export function DemoBannerPill({ onClose }: { onClose: () => void }) {
   const { en, ja } = useI18n()
-  return (
+  const pill = (
     <aside aria-label={en ? "Demo Environment Notice" : ja ? "デモ環境の案内" : "模拟演示站提示"}
       className="fixed right-3.5 bottom-3.5 z-40 flex items-center gap-2 rounded-full border border-border/80 bg-card/90 px-3 py-1.5 text-[11.5px] text-foreground shadow-lg backdrop-blur-md">
       <span className="size-1.5 shrink-0 rounded-full bg-brand dot-pulse" aria-hidden="true" />
       <span className="font-medium">{en ? "Simulated Demo · Sample Fleet Data" : ja ? "デモ環境 · サンプルデータ表示中" : "仅为模拟演示站 · 非真实服务器数据"}</span>
       <a href={en ? "https://rustprobe.com/en/" : "https://rustprobe.com/"} target="_blank" rel="noopener noreferrer" className="text-[11px] font-semibold text-brand hover:underline">{en ? "Website ↗" : ja ? "公式サイト ↗" : "返回官网 ↗"}</a>
-      <Action onClick={onClose} aria-label={en ? "Dismiss notice" : ja ? "案内を閉じる" : "关闭提示"} className="ml-0.5 inline-flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">×</Action>
-    </aside>
+      <Action onClick={onClose} aria-label={en ? "Dismiss notice" : ja ? "案内を閉じる" : "关闭提示"} className="ml-0.5 inline-flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">×</Action></aside>
   )
+  return pill
 }

@@ -1,4 +1,4 @@
-import { Tracks, Action, Flow, Stack, Tiles, type ComponentChildren, stack } from "@/components/Layout"
+import { Box, Tracks, Action, Flow, Stack, Tiles, type ComponentChildren, stack } from "@/components/Layout"
 import { useMemo } from "preact/hooks"
 import type { Node, PublicPushCheck } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -22,10 +22,10 @@ const summaryTitle = (Icon: typeof IconCpu, label: string, detail: ComponentChil
 )
 
 const StatMini = ({ label, value, level }: { label: string; value: string; level?: "warn" | "danger" | null }) => (
-  <div className="rounded-md bg-muted/55 px-2 py-1">
+  <Box className="rounded-md bg-muted/55 px-2 py-1">
     <div className="text-[10px] text-muted-foreground">{label}</div>
     <div className={cn("font-semibold", level === "danger" ? "text-danger" : level === "warn" ? "text-warn" : "text-foreground")}>{value}</div>
-  </div>
+  </Box>
 )
 
 export default function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
@@ -34,7 +34,7 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
   useLiveRates()
 
   const m = liveMetrics(node)
-  const base = baseOf(node)
+  const unitBase = baseOf(node)
   const used = monthUsage(node)
   const { days: leftDays, remaining: rem, monthly } = billingSnapshot(node, targetCurrency)
   const gpus = m?.gpus ?? []
@@ -47,13 +47,11 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
         <Action layout="compact" onClick={onBack} className="border bg-muted/50 px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted">
           <IconArrowLeft className="size-3.5" />{t("backToList")}
         </Action>
-        <CountryFlag code={node.country} className="h-4 w-6" />
-        <h1 className="truncate text-base font-semibold tracking-tight text-foreground sm:text-lg" title={node.name}>{node.name}</h1>
+        <CountryFlag code={node.country} className="h-4 w-6" /><h1 className="truncate text-base font-semibold tracking-tight text-foreground sm:text-lg" title={node.name}>{node.name}</h1>
         <StatusBadge node={node} /><IpNativeBadge node={node} compact />{m?.temp && <TempBadge temp={m.temp} />}<WorkloadBadges node={node} /><EdgeTelemetryPills node={node} />
         {node.agent_version && <span className="tnum rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">Agent v{node.agent_version}</span>}
       </Flow>
-      <Flow wrap gap={2.5}>
-        <RemarkPills node={node} />
+      <Flow wrap gap={2.5}><RemarkPills node={node} />
         <Action layout="label" onClick={() => onShare(node)} className="bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground shadow-xs transition-opacity hover:opacity-92">
           <IconShare className="size-3.5" />{t("sharePoster")}
         </Action>
@@ -99,10 +97,10 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
 
       <Stack {...summaryCell}>
         {summaryTitle(IconActivity, t("netCard"), node.traffic_reset_day > 0 && <span className="tnum rounded bg-muted px-1.5 py-px text-[10px]">每月 {node.traffic_reset_day} 日重置</span>, "text-online")}
-        <Meter label="当月套餐流量" pct={node.traffic_limit > 0 ? percent(used, node.traffic_limit) : null} empty={FOREVER} foot={node.traffic_limit > 0 ? pair(used, node.traffic_limit, base) : `${bytes(used, undefined, base)} / 无上限`} />
+        <Meter label="当月套餐流量" pct={node.traffic_limit > 0 ? percent(used, node.traffic_limit) : null} empty={FOREVER} foot={node.traffic_limit > 0 ? pair(used, node.traffic_limit, unitBase) : `${bytes(used, undefined, unitBase)} / 无上限`} />
         <Stack space={1.5} className="tnum border-t border-border/60 pt-2 text-[11px]">
           <Flow split align="stretch" gap={0}><span className="text-muted-foreground">连接与进程</span><span className="font-medium text-foreground">{m ? `TCP ${m.tcp} · UDP ${m.udp} · ${m.procs} 进程` : "—"}</span></Flow>
-          <Flow split align="stretch" gap={0}><span className="text-muted-foreground">今日 / 总流量</span><span className="font-medium text-foreground">{bytes(node.day_rx + node.day_tx, undefined, base)} / {bytes(node.total_rx + node.total_tx, undefined, base)}</span></Flow>
+          <Flow split align="stretch" gap={0}><span className="text-muted-foreground">今日 / 总流量</span><span className="font-medium text-foreground">{bytes(node.day_rx + node.day_tx, undefined, unitBase)} / {bytes(node.total_rx + node.total_tx, undefined, unitBase)}</span></Flow>
           {showBilling && <Flow wrap split gap={1} className="pt-0.5"><span className="text-muted-foreground">{node.price > 0 ? `${money(node.price, node.currency)}/${cycle(node.billing_cycle)}` : "免费节点"}</span><span className="font-semibold text-online">{billNote}</span></Flow>}
         </Stack>
       </Stack>

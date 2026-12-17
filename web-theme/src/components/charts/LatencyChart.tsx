@@ -1,13 +1,10 @@
 import { useHoverKey, useMemo, useState } from "@/lib/lifetime"
-import { Action, Flow, Columns, Stack, Tiles, type ComponentChildren, stack, actionButton } from "@/components/Layout"
+import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack, actionButton } from "@/components/Layout"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
-import {
-  chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption,
-  PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow,
-} from "./plotKit"
+import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
   const [minV, maxV] = Number.isFinite(lo) && Number.isFinite(hi) ? [lo, hi] : [0, fallbackHi]
@@ -72,7 +69,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
     }
     return Array.from(byTask, ([id, raw], index) => {
       raw.sort((a, b) => a.ts - b.ts)
-      const name = probes[id] ?? `探测 ${id}`
+      const label = probes[id] ?? `探测 ${id}`
       const meta = probeMeta?.[String(id)]
       const win = despikeWindow(raw)
       const smLat = despike(raw.map((p) => p.latency), win)
@@ -85,11 +82,12 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           ? ([Math.min(smLo[i]!, smHi[i]!, smLat[i]!), Math.max(smLo[i]!, smHi[i]!, smLat[i]!)] as [number, number]) : null,
       }))
       const windowLoss = loss?.[id] ?? 0
-      return {
-        id, name, kind: meta?.kind ?? "", chain: meta?.chain ?? "", metaInterval: meta?.interval,
-        color: probeColor(name, index, nextColor), windowLoss, visiblePoints: points,
+      const entry = {
+        id, name: label, kind: meta?.kind ?? "", chain: meta?.chain ?? "", metaInterval: meta?.interval,
+        color: probeColor(label, index, nextColor), windowLoss, visiblePoints: points,
         stats: computeSeriesStats(points, windowLoss, meta?.interval),
       }
+      return entry
     })
   }, [ping, probes, loss, probeMeta])
 
@@ -181,8 +179,8 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
     return <div className={cn(embedded ? "rounded-lg border border-border/60 bg-card/60 py-8" : "surface py-12", "text-center text-sm text-muted-foreground")}>当前时间窗口内暂无延迟探测数据</div>
   }
 
-  return (
-    <div className={cn(embedded ? "rounded-lg border border-border/70 bg-card/85 p-3" : "surface space-y-3 p-4")}>
+  const chart = (
+    <Box className={cn(embedded ? "rounded-lg border border-border/70 bg-card/85 p-3" : "surface space-y-3 p-4")}>
       <Flow gap={2.5} wrap split align="start" className={cn(compact && "mb-2")}>
         <Stack space={1} className="min-w-0">
           {chartTitle("多线路 TCP / HTTP 延迟与丢包监测")}
@@ -193,7 +191,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           )}
         </Stack>
         <Flow wrap gap={1.5}>
-          {headerExtra}
+          {headerExtra ?? null}
           <ToggleChip checked={smooth} label={compact ? "曲线平滑" : "削峰平滑"} onChange={setSmooth} />
           {!compact && (
             <>
@@ -286,7 +284,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               })}
               {geos.map((s) => {
                 const dimmed = focusedId !== null && focusedId !== s.id, solo = focusedId === s.id || geos.length === 1
-                return (
+                const group = (
                   <g key={s.id} style={{ opacity: dimmed ? 0.16 : 1, transition: "opacity 160ms ease" }}>
                     {s.band && <path d={s.band} fill={s.color} fill-opacity={0.15} />}
                     {solo && s.geo.area && <path d={s.geo.area} fill={`url(#grad-probe-${uid}-${s.id})`} />}
@@ -295,6 +293,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                     {s.failedXs.map((fx, i) => <FailCross key={`f-${i}`} x={fx} y={baseY - 5} half={2.6} strokeW={1.5} />)}
                   </g>
                 )
+                return group
               })}
               <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
               {syncX !== null && markers.map(({ series: { id, color }, sample }) => sample?.ms == null ? null : (
@@ -322,11 +321,25 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
           })}
         </Flow>
       )}
-    </div>
+    </Box>
   )
+  return chart
 }
 
 export interface E2EChartProps { samples: PushCheckSample[]; hours: number; name: string; color?: string }
+
+function summarizeE2ERows(rows: { ts: number; ok: boolean; val: number | null }[]) {
+  const failures: number[] = []
+  let min = Infinity, max = -Infinity
+  for (const { ts, ok, val } of rows) {
+    if (!ok) failures.push(ts)
+    if (val !== null) {
+      min = Math.min(min, val)
+      max = Math.max(max, val)
+    }
+  }
+  return { yScale: computeMsScale(min, max, 200, 10, 10), failures }
+}
 
 export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" }: E2EChartProps) {
   const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(samples, hours, 720)
@@ -338,18 +351,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   )
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const height = 256
-  const { yScale, failures } = useMemo(() => {
-    const failures: number[] = []
-    let min = Infinity, max = -Infinity
-    for (const { ts, ok, val } of rows) {
-      if (!ok) failures.push(ts)
-      if (val !== null) {
-        min = Math.min(min, val)
-        max = Math.max(max, val)
-      }
-    }
-    return { yScale: computeMsScale(min, max, 200, 10, 10), failures }
-  }, [rows])
+  const { yScale, failures } = useMemo(() => summarizeE2ERows(rows), [rows])
   const {
     minTs, maxTs, spanTs, plotW, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
   } = useMillisPlot({ rows, ...view }, width, height, yScale)
@@ -377,9 +379,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
         <PlotTip detail={popover.check} left={flipLeft} ts={activePoint.ts}>
           <Flow split gap={3} className="tnum">
             <span className="inline-flex items-center gap-1.5 text-foreground/85"><span className="size-2 rounded-full" style={{ backgroundColor: activePoint.ok ? color : "var(--danger)" }} />{name}</span>
-            <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>
-              {activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}
-            </span>
+            <span className={cn("font-semibold", activePoint.ok ? "text-foreground" : "text-danger")}>{activePoint.ok ? (activePoint.val !== null ? `${Math.round(activePoint.val)} ms` : "正常") : "请求失败"}</span>
           </Flow>
           {activePoint.msg && <div className="mt-1 truncate border-t border-border/50 pt-1 text-[10px] text-muted-foreground">{activePoint.msg}</div>}
         </PlotTip>
@@ -392,11 +392,11 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
         {geo.dots.map((d, i) => <circle key={i} cx={d.x} cy={d.y} r={2.2} fill={color} />)}
         {failedXs.map((fx, i) => <FailCross key={`ef-${i}`} x={fx} y={baseY - 6} half={3} strokeW={1.7} />)}
         <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
-        {activePoint && syncX !== null && (
+        {activePoint && syncX !== null ? (
           activePoint.ok
             ? <circle cx={syncX} cy={activePoint.val !== null ? yOf(activePoint.val) : baseY - 6} r={activePoint.val !== null ? 3.8 : 3.5} fill={activePoint.val !== null ? color : "var(--online)"} stroke="var(--card)" stroke-width={1.6} />
             : <circle cx={syncX} cy={baseY - 6} r={4} fill="var(--danger)" fill-opacity={0.25} stroke="var(--danger)" stroke-width={1.4} />
-        )}
+        ) : null}
       </Plot>
     </PlotBox>,
   )

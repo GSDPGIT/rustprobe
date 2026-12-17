@@ -74,8 +74,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
   const signPreview = tab === "inspect" ? "inspect_top" : tab === "restart" ? `restart_unit ${svcKind}:${UNIT_RE.test(svcName.trim()) ? svcName.trim() : "服务名称"}` : `upgrade_agent${cleanVer(targetVer) ? ` ${cleanVer(targetVer)}` : ""}`
   const canRun = !busy && Boolean(identity) && Boolean(envelopeText.trim()) && node.online
 
-  return (
-    <Modal
+  return <Modal
       onClose={onClose}
       preventAutoFocus
       className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-3xl"
@@ -161,7 +160,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                 value={svcName}
                 onValue={setSvcName}
                 placeholder={svcKind === "docker" ? "nginx-proxy" : svcKind === "systemd" ? "nginx" : "Spooler"}
-                className="bg-background font-mono text-xs"
+                className="font-mono text-xs bg-background"
               />
             </Tracks>
             <div>
@@ -169,8 +168,7 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
                 const clean = svcName.trim()
                 if (!UNIT_RE.test(clean)) return void toast.error("名称只能包含字母、数字、点、下划线、@ 或连字符")
                 void runSigned("restart_unit", `${svcKind}:${clean}`)
-              }}><RotateCcw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在签名并重启…" : `Ed25519 签名重启 ${svcKind}:${svcName.trim() || "..."}`}</Button>
-            </div>
+              }}><RotateCcw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在签名并重启…" : `Ed25519 签名重启 ${svcKind}:${svcName.trim() || "..."}`}</Button></div>
           </Stack>
         )}
 
@@ -186,19 +184,15 @@ export function OpsModal({ node, onClose }: { node: Node; onClose: () => void })
               value={targetVer}
               onValue={setTargetVer}
               placeholder="留空默认最新签名版（如 0.1.0）"
-              className="bg-background font-mono text-xs"
+              className="font-mono text-xs bg-background"
             />
             <div>
-              <Button size="sm" disabled={!canRun} onClick={() => runSigned("upgrade_agent", cleanVer(targetVer))}>
-                <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在下发并校验签名升级…" : "Ed25519 签名远程自升级"}
-              </Button>
-            </div>
+              <Button size="sm" disabled={!canRun} onClick={() => runSigned("upgrade_agent", cleanVer(targetVer))}><RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />{busy ? "正在下发并校验签名升级…" : "Ed25519 签名远程自升级"}</Button></div>
           </Stack>
         )}
       </Stack>
       <CloseFooter variant="operations" onClose={onClose} />
     </Modal>
-  )
 }
 
 function parseBatchEnvelopes(raw: string): SignedOpsEnvelope[] | null {
@@ -250,8 +244,7 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
     if (succeeded > 0) onDone()
   }
 
-  return (
-    <Modal
+  return <Modal
       onClose={onClose}
       locked={executing}
       className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:max-w-2xl"
@@ -260,17 +253,17 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
     >
       <Stack space={3} className="min-h-0 flex-1 overflow-y-auto pr-1 text-xs">
         <SettingsList variant="bordered">
-          {nodes.map((node) => {
-            const id = identities?.[node.id], st = rowStates[node.id]
-            return flow({ wrap: true, split: true, key: node.id, className: "px-3 py-2" },
+          {nodes.map(item => {
+            const id = identities?.[item.id], st = rowStates[item.id]
+            return flow({ wrap: true, split: true, key: item.id, className: "px-3 py-2" },
               <FlexItem>
-                <Flow><span className="font-medium text-foreground">{nameText(node.name)}</span><span className="tnum text-[11px] text-muted-foreground">{node.agent_version ? `v${node.agent_version}` : "未知版本"}</span></Flow>
+                <Flow><span className="font-medium text-foreground">{nameText(item.name)}</span><span className="tnum text-[11px] text-muted-foreground">{item.agent_version ? `v${item.agent_version}` : "未知版本"}</span></Flow>
                 {st?.message && <p className={`mt-0.5 text-[11px] ${st.status === "error" ? "text-destructive" : "text-muted-foreground"}`}>{st.message}</p>}
               </FlexItem>,
               <div className="shrink-0">
                 {st ? <StatusPill tone={st.status === "ok" ? "ok" : st.status === "error" ? "crit" : "info"}>{st.status === "queued" ? "排队中" : st.status === "running" ? "升级中…" : st.status === "ok" ? "已完成" : "失败"}</StatusPill>
                   : probing ? <Badge variant="outline" className="text-[10px]">检测中…</Badge>
-                  : !node.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
+                  : !item.online ? <Badge variant="secondary" className="text-[10px]">离线</Badge>
                   : id ? <StatusPill tone="ok">就绪</StatusPill> : <Badge variant="secondary" className="text-[10px]">未配签名公钥</Badge>}
               </div>,
             )
@@ -282,5 +275,4 @@ export function BatchOpsUpgradeModal({ nodes, onClose, onDone }: { nodes: Node[]
         <Button type="button" disabled={executing || probing || !readyNodes.length || !batchText.trim()} onClick={executeBatch}><RefreshCw className={`size-3.5 ${executing ? "animate-spin" : ""}`} />{executing ? "灰度升级执行中…" : "开始并发灰度升级 (×2)"}</Button>
       </CloseFooter>
     </Modal>
-  )
 }

@@ -1,13 +1,13 @@
 import { observeSize, useEffect, useId, useMemo, useState } from "@/lib/lifetime"
 import { cn } from "@/lib/classNames"
-import { Action, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
+import { Action, Box, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
 import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12
 
-export const PROBE_PALETTE = [
+export const PROBE_PALETTE: readonly string[] = [
   "oklch(0.60 0.20 255)", "oklch(0.70 0.18 52)", "oklch(0.65 0.17 156)", "oklch(0.62 0.21 300)",
   "oklch(0.65 0.20 352)", "oklch(0.68 0.15 202)", "oklch(0.74 0.17 86)", "oklch(0.58 0.19 278)",
   "oklch(0.64 0.16 132)", "oklch(0.66 0.18 28)", "oklch(0.64 0.15 180)", "oklch(0.66 0.20 326)",
@@ -44,8 +44,7 @@ export const ToggleChip = ({ checked, label, resource, compactPadding = false, o
   checked: boolean; label: string; resource?: boolean; compactPadding?: boolean; onChange: (next: boolean) => void
 }) => (
   <label className={cn("inline-flex cursor-pointer items-center gap-1.5 rounded-lg border py-1 text-xs font-medium text-foreground select-none hover:bg-muted", resource ? "bg-muted/45" : "bg-muted/50", compactPadding ? "px-2" : "px-2.5")}>
-    <input type="checkbox" checked={checked} onChange={(e) => onChange((e.target as HTMLInputElement).checked)} className="accent-brand" />{label}
-  </label>
+    <input type="checkbox" checked={checked} onChange={(e) => onChange((e.target as HTMLInputElement).checked)} className="accent-brand" />{label}</label>
 )
 
 type BoxProps = { measure?: Ref<HTMLDivElement>; children: ComponentChildren }
@@ -107,8 +106,7 @@ function monotoneCurve(pts: XY[], smooth: boolean): string {
       const b = nextSpan + 2 * span
       tang[i] = (a + b) / (a / slope + b / nextSlope)
     }
-    if (Math.abs(slope) < 1e-9) tang[i - 1] = tang[i] = 0
-    else {
+    if (Math.abs(slope) < 1e-9) { tang[i - 1] = tang[i] = 0 } else {
       const left = tang[i - 1] / slope
       const right = tang[i] / slope
       const squared = left * left + right * right
@@ -172,8 +170,7 @@ export function buildCurveAndArea<T extends Timed>(
 }
 
 export function buildBand<T extends Timed>(
-  rows: T[], xOf: (ts: number) => number, rangeOf: (row: T) => [number, number] | null, bridgeGaps = false,
-): string {
+  rows: T[], xOf: (ts: number) => number, rangeOf: (row: T) => [number, number] | null, bridgeGaps = false): string {
   const bands: string[] = []
   segments(rows, bridgeGaps, row => {
     const range = rangeOf(row)
@@ -209,8 +206,7 @@ export function logY(value: number, domain: [number, number], baseY: number, plo
 export const AreaGradient = ({ id, color, topOpacity = 0.24, baseY }: { id: string; color: string; topOpacity?: number; baseY: number }) => (
   <linearGradient id={id} x1="0" y1={PLOT_PAD.t} x2="0" y2={baseY} gradientUnits="userSpaceOnUse">
     <stop offset="0%" stop-color={color} stop-opacity={String(topOpacity)} />
-    <stop offset="100%" stop-color={color} stop-opacity="0" />
-  </linearGradient>
+    <stop offset="100%" stop-color={color} stop-opacity="0" /></linearGradient>
 )
 
 export const PlotAxes = ({ width, height, xTicks, fmtX, xOf, yTicks }: {
@@ -218,7 +214,7 @@ export const PlotAxes = ({ width, height, xTicks, fmtX, xOf, yTicks }: {
 }) => (
   <>
     {yTicks.map((tick, idx) => (
-      <g key={idx}>
+      <g key={`${idx}-${tick.label}`}>
         <line x1={PLOT_PAD.l} x2={width - PLOT_PAD.r} y1={tick.y} y2={tick.y} stroke="var(--border)" stroke-dasharray={idx === 0 ? undefined : "3 3"} />
         <text x={PLOT_PAD.l - 8} y={tick.y + 3.5} text-anchor="end" className="tnum fill-muted-foreground text-[10px]">{tick.label}</text>
       </g>
@@ -237,9 +233,7 @@ export const PlotOverlays = ({ dragRect, syncX, baseY }: { dragRect?: { x: numbe
     {dragRect && dragRect.w >= 2 && (
       <rect x={dragRect.x} y={PLOT_PAD.t} width={dragRect.w} height={baseY - PLOT_PAD.t} fill="var(--brand)" fill-opacity={0.16} stroke="var(--brand)" stroke-opacity={0.65} stroke-width={1} />
     )}
-    {syncX !== null && (
-      <line x1={syncX} x2={syncX} y1={PLOT_PAD.t} y2={baseY} stroke="var(--foreground)" stroke-opacity={0.35} stroke-width={1} stroke-dasharray="3 2" />
-    )}
+    {syncX !== null ? <line x1={syncX} x2={syncX} y1={PLOT_PAD.t} y2={baseY} stroke="var(--foreground)" stroke-opacity={0.35} stroke-width={1} stroke-dasharray="3 2" /> : null}
   </>
 )
 
@@ -253,11 +247,11 @@ type TipLayout = typeof popover[keyof typeof popover]
 export const PlotTip = ({ detail: { inset, box, clock, space }, left, ts, children: body }: {
   detail: TipLayout; left: boolean; ts: number; children: ComponentChildren
 }) => (
-  <div style={left ? { left: `${PLOT_PAD.l + inset}px` } : { right: `${PLOT_PAD.r + inset}px` }}
+  <Box style={left ? { left: `${PLOT_PAD.l + inset}px` } : { right: `${PLOT_PAD.r + inset}px` }}
     className={cn("pointer-events-none absolute z-10 rounded-lg border bg-popover/95 text-[11px] backdrop-blur-xs", box)}>
     <div className={cn("tnum font-medium text-muted-foreground", space)}>{clock.format(ts)}</div>
     {body}
-  </div>
+  </Box>
 )
 
 export const chartTitle = (title: string) => <h4 className="text-xs font-semibold text-foreground">{title}</h4>
@@ -284,7 +278,7 @@ export const tipLine = (
 
 export function SyncChartCard({
   measureRef, title, readout, headerExtra, panelW, height, xTicks, fmtX, xOf, yTicks,
-  syncX, dragRect, tooltip, activeTs, onPointerDown, onPointerMove, onPointerUp, onPointerLeave, onDblClick, children,
+  syncX, dragRect, tooltip, activeTs, onPointerDown, onPointerMove, onPointerUp, onPointerLeave, onDblClick, children: series,
 }: {
   measureRef?: Ref<HTMLDivElement>; title: string; readout: string; headerExtra?: ComponentChildren
   panelW: number; height: number; xTicks: number[]; fmtX: (ms: number) => string; xOf: (ts: number) => number
@@ -296,11 +290,8 @@ export function SyncChartCard({
   const baseY = height - PLOT_PAD.b
   return flow({ column: true, align: "stretch", gap: 0, className: "surface p-3.5" },
     <Flow split align="start" className="mb-2">
-      <FlexItem>
-        {chartTitle(title)}
-        <p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p>
-      </FlexItem>
-      {headerExtra}
+      <FlexItem>{chartTitle(title)}<p className="tnum truncate text-[11px] text-muted-foreground">{readout}</p></FlexItem>
+      {headerExtra ?? null}
     </Flow>,
     <PlotBox measure={measureRef}>
       {tooltip && syncX !== null && activeTs !== undefined && !dragRect && (
@@ -314,7 +305,7 @@ export function SyncChartCard({
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
         onPointerCancel={onPointerLeave} onPointerLeave={onPointerLeave} onDblClick={onDblClick}>
         <PlotAxes width={panelW} height={height} xTicks={xTicks} fmtX={fmtX} xOf={xOf} yTicks={yTicks} />
-        {children}
+        {series}
         <PlotOverlays dragRect={dragRect} syncX={syncX} baseY={baseY} />
       </Plot>
     </PlotBox>,
@@ -413,8 +404,9 @@ export function useTimePlot<T extends { ts: number }>(
     const { dragRect, handlers } = controls(key)
     return { panelW: width, height, xTicks, fmtX, xOf, syncX, activeTs: activePoint?.ts, dragRect, ...handlers }
   }
-  return {
+  const state = {
     minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, xTicks, fmtX, activePoint, syncX, flipLeft,
     activeKey, drag, controls, panelProps,
   }
+  return state
 }

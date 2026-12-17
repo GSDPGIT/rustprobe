@@ -1,5 +1,5 @@
 import { Badge, Button, Columns, Flow, stack } from "@/components/ui"
-import { useState } from "react"
+import { useState as useFieldState } from "react"
 import { Copy, ShieldAlert } from "lucide-react"
 import { copy, TextField, SettingsPanel } from "@/components/FieldKit"
 import { useSettings } from "@/lib/siteOptions"
@@ -16,9 +16,9 @@ const RedirectUriLine = ({ lead, url, toastText }: { lead: string; url: string; 
 
 export default function Security({ site, totpEnabled, reloadMe }: { site: string; totpEnabled: boolean; reloadMe: () => void }) {
   const { s, get, text, secret, save } = useSettings()
-  const sessions = useSessions()
-  const [pwd, setPwd] = useState("")
-  if (!s || !sessions.rows) return null
+  const sessionList = useSessions()
+  const [pwd, setPwd] = useFieldState("")
+  if (!s || !sessionList.rows) return null
 
   const oidcActive = get("oidc_issuer").trim() !== "" && get("oidc_client_id").trim() !== "" && (get("oidc_client_secret") !== "" || Boolean(s.oidc_client_secret_set)) && get("oidc_admin_subjects").split(",").some((x) => x.trim() !== "")
 
@@ -35,7 +35,7 @@ export default function Security({ site, totpEnabled, reloadMe }: { site: string
   }
 
   return stack({},
-    <SessionsCard rows={sessions.rows} reload={sessions.load} />,
+    <SessionsCard rows={sessionList.rows} reload={sessionList.load} />,
     <PasskeysCard onChanged={reloadMe} />,
     <TotpCard enabled={totpEnabled} onChanged={reloadMe} />,
     <RbacUsersFold />,
@@ -102,7 +102,7 @@ export default function Security({ site, totpEnabled, reloadMe }: { site: string
       description="单点登录或 Passkey 不可用时的备用入口。修改后其它设备登录立即失效，当前设备不受影响。"
     >
       <TextField label="新密码" hint="至少 12 位" type="password" value={pwd} onValue={setPwd} autoComplete="new-password" />
-      <div><Button size="sm" disabled={pwd.length < 12} onClick={() => void save({ admin_password: pwd }, "密码已修改").then((ok) => { if (ok) { setPwd(""); sessions.load() } })}>修改密码</Button></div>
+      <div><Button size="sm" disabled={pwd.length < 12} onClick={() => void save({ admin_password: pwd }, "密码已修改").then((ok) => { if (ok) { setPwd(""); sessionList.load() } })}>修改密码</Button></div>
     </SettingsPanel>,
   )
 }

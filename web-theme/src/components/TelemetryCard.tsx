@@ -1,6 +1,6 @@
 import type { FocusProbesMap, PublicPushCheck } from "@/lib/fleetClient"
 import { Component } from "preact"
-import { useEffect, useState } from "preact/hooks"
+import { useEffect, useState } from "@/lib/lifetime"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard, type Card } from "@/components/StudioNodeCard"
 
@@ -15,7 +15,7 @@ export const densityOf = (value: string): Density =>
 export function useCardWindow(count: number) {
   const large = count > 36 && typeof IntersectionObserver !== "undefined"
   const [full, setFull] = useState(false)
-  useEffect(() => {
+  useEffect(function syncFullWindow() {
     if (large) return watchFullDocument(setFull)
     setFull(false)
   }, [large])
@@ -94,7 +94,6 @@ export class TelemetryCard extends Component<Slot, Visibility> {
       onClick={mounted ? undefined : this.openDormant}
       style={mounted ? MOUNTED_STYLE : { minHeight, contain: "layout style" }}>
       {mounted ? <StudioNodeCard {...view} node={node}
-        focusProbes={options.probes[node.id]} pushChecks={options.pushByNode.get(node.id)} /> : node.name}
-    </div>
+        focusProbes={options.probes[node.id]} pushChecks={options.pushByNode.get(node.id)} /> : node.name}</div>
   }
 }

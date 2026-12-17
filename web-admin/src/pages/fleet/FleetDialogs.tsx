@@ -1,6 +1,6 @@
 import { useAssignment, useDraft, useFormSave, useMemo, useState, useTextField } from "@/lib/editor"
 import { uninstallCommand, type CommandPlatform } from "@/lib/agentCommands"
-import { Copy } from "lucide-react"
+import { Copy as CopyIcon } from "lucide-react"
 import { Button, Columns, FlexItem, Flow, Input, Label, SettingsSection, Stack, Tiles, Tracks } from "@/components/ui"
 import { Modal } from "@/components/ui/ModalFrame"
 import { Choice, choices } from "@/components/ui/ChoiceMenu"
@@ -9,9 +9,7 @@ import { copy, Command, ConfirmDialog, SegmentField, ChoiceField, fieldBody, Opt
 import { CountryPicker, nameText, NodePicker } from "@/components/ScopePickers"
 import { adornedInput, SuggestInput, ZoneInput } from "@/components/CompletionField"
 import { api, batchNodes, groupCounts, jsonInit, type Node } from "@/lib/controlClient"
-import {
-  COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList,
-} from "@/lib/nodeDraft"
+import { COUNTER_FIELDS, editNode, prepareNode, renewalMonths, switchMeter, watchList } from "@/lib/nodeDraft"
 import { addMonths, displayNames, uptime, utcOffset } from "@/lib/displayUnits"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/siteOptions"
 import { MUTE_WINDOWS } from "./fleetUi"
@@ -40,14 +38,13 @@ export function RemoveNodes({ site, platform, onPlatformChange, batch, ...dialog
           <Label className="text-sm font-medium">{heading}</Label>
           <Flow gap={1.5}>
             <Segments label="卸载平台" value={platform} onPick={onPlatformChange} options={[{ key: "unix", label: "Linux/BSD" }, { key: "windows", label: "Windows" }]} />
-            <Button variant="ghost" size="sm" onClick={() => copy(command)}><Copy className="size-4" /> 复制</Button>
+            <Button variant="ghost" size="sm" onClick={() => copy(command)}><CopyIcon className="size-4" /> 复制</Button>
           </Flow>
         </Flow>
         <Command>{command}</Command>
         {!batch && <p className="text-xs text-muted-foreground">{platform === "windows" ? "在管理员 PowerShell 执行，停止并移除 Windows 服务与二进制文件。" : "在这台机器上以 root 执行，停止 agent，删除二进制、env 文件和服务文件。"}</p>}
       </Stack>
-    )}
-  </ConfirmDialog>
+    )}</ConfirmDialog>
 }
 
 const splitField = "col-span-2 sm:col-span-1"
@@ -117,7 +114,9 @@ export function BatchGroupModal({ ids, nodes, onClose, onDone }: BatchForm & { n
   )
 }
 
-export function GroupDialog({ nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void }) {
+export function GroupDialog(
+  { nodes, onClose, onSaved }: { nodes: Node[]; onClose: () => void; onSaved: (id: number, group: string) => void },
+) {
   const { chosen, ids, toggle } = useAssignment(nodes, () => [])
   const { input, label, busy, submit } = useGroupEdit(ids, onClose, group => {
     const first = nodes.find(n => chosen.has(n.id) && n.group !== group)
@@ -223,8 +222,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
         <Stack space={2} className="rounded-lg border bg-muted/30 px-3 py-2.5 text-sm">
           <div>
             <div className="font-medium">计划维护静默窗口</div>
-            <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div>
-          </div>
+            <div className="tnum text-xs text-muted-foreground">{muteLeft > 0 ? `维护静默中（剩余 ${uptime(muteLeft)}），期间抑制所有告警` : "未开启维护窗口；变更系统或重启机器前可临时静默告警"}</div></div>
           <Flow wrap align="stretch" gap={1.5} className="pt-1">
             {MUTE_WINDOWS.filter(({ hours }) => hours > 0 || muteLeft > 0).map(({ hours, label }) => (
               <Button key={hours} type="button" size="xs" variant={hours ? "outline" : "ghost"} onClick={() => setField("mute_until", hours ? Math.floor(Date.now() / 1000) + hours * 3600 : 0)}>{label}</Button>
@@ -263,7 +261,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           {fieldBody({ label: "每月重置", hint: "按商家时区，可精确到秒；改后本月重算", className: splitField },
             <Flow>
               <Input type="number" min={1} max={31} aria-label="重置日" className="w-16 shrink-0" {...input("dayStr")} />
-              <span className="shrink-0 text-sm text-muted-foreground">号</span>
+              <span className="text-sm text-muted-foreground shrink-0">号</span>
               <Input type="time" step={1} aria-label="重置时刻" className="min-w-0 flex-1" {...input("timeStr")} />
             </Flow>
           )}
@@ -274,8 +272,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
           </>
           )}
         </Tiles>
-        <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
-          <summary className="cursor-pointer text-sm font-medium">流量校正</summary>
+        <details className="rounded-lg border px-3 py-2.5 bg-muted/30">
+          <summary className="text-sm font-medium cursor-pointer">流量校正</summary>
           <p className="mt-2 text-xs leading-relaxed text-muted-foreground">按 GB 填入需要校正的值，未修改的计数器继续正常累计。</p>
           <Tiles gap={4} className="mt-3">
             {COUNTER_FIELDS.map(([key, caption]) => (
@@ -283,8 +281,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
                 value={counters[key]} onValue={value => setCounter(key, value)}
               />
             ))}
-          </Tiles>
-        </details>
+          </Tiles></details>
       </Stack>
     ),
     billing: () => (
@@ -313,11 +310,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
     ),
   }
 
-  return (
-    <Modal
+  return <Modal
       onClose={onClose}
       preventAutoFocus
-      className="flex flex-col gap-0 overflow-hidden p-0 sm:h-[min(42rem,calc(100dvh-2rem))] sm:max-w-2xl"
+      className="flex flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl sm:h-[min(42rem,calc(100dvh-2rem))]"
       title={nameText(node.name)}
       titleClass="pr-6"
       tabs={<Flow align="stretch" gap={0} className="justify-center sm:justify-start"><Segments label="设置分页" options={TAB_ITEMS} value={tab} onPick={setTab} /></Flow>}
@@ -329,5 +325,4 @@ export function NodeForm({ node, nodes, onClose, onSaved }: { node: Node; nodes:
         </FlexItem>
       </EditorForm>
     </Modal>
-  )
 }

@@ -1,6 +1,6 @@
 import { IconSun, IconMoon, IconSystem } from "./Glyphs"
 import { type ThemePref } from "./shell/appearance"
-import { Inline, actionButton, Flow, flow, inlineRow, type ComponentChildren } from "@/components/Layout"
+import { Box, Inline, actionButton, Flow, flow, inlineRow, type ComponentChildren } from "@/components/Layout"
 import { useState } from "@/lib/lifetime"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -36,14 +36,11 @@ export function CountryFlag({ code, className }: FlagProps) {
 
 // Preserve the same country fallback and pairing in tables and popovers.
 // Only the clipped table headings need a native tooltip.
-export const nodeHeading = (node: Node, className: string, tooltip = false) => <>
-  <CountryFlag code={node.country} />
-  <span className={className} title={tooltip ? node.name : undefined}>{node.name}</span>
-</>
+export const nodeHeading = (node: Node, className: string, tooltip = false) => (
+  <><CountryFlag code={node.country} /><span className={className} title={tooltip ? node.name : undefined}>{node.name}</span></>
+)
 
-const modes = [
-  ["light", "themeLight", IconSun], ["dark", "themeDark", IconMoon], ["system", "themeSystem", IconSystem],
-] as const
+const modes = [["light", "themeLight", IconSun], ["dark", "themeDark", IconMoon], ["system", "themeSystem", IconSystem]] as const
 
 function preferenceButtons<T extends string>(current: T, choose: (value: T) => void, size: string) {
   return (key: T, title: string, content: ComponentChildren) => {
@@ -59,9 +56,9 @@ function preferenceButtons<T extends string>(current: T, choose: (value: T) => v
 type Preference = { value: ThemePref; onChange: (value: ThemePref) => void; desktop?: boolean }
 export function ThemeSwitch({ value, onChange, desktop }: Preference) {
   const option = preferenceButtons(value, onChange, desktop ? "h-full w-7" : "size-7")
-  return <div role="group" aria-label="Theme" className={cn(desktop ? "hidden h-8 sm:inline-flex" : "inline-flex", "items-center rounded-lg border bg-muted/60 p-0.5")}>
+  return <Box role="group" aria-label="Theme" className={cn(desktop ? "hidden h-8 sm:inline-flex" : "inline-flex", "items-center rounded-lg border bg-muted/60 p-0.5")}>
     {modes.map(([mode, tip, Icon]) => option(mode, translate(tip), <Icon className="size-3.5" />))}
-  </div>
+  </Box>
 }
 
 export function LangSwitcher() {
@@ -133,7 +130,7 @@ export function TempBadge({ temp }: { temp?: number | null }) {
 
 export function WorkloadBadges({ node, compact = false }: BadgeProps) {
   const m = liveMetrics(node)
-  if (!m) return null
+  if (m === null) return null
   const gpus = m.gpus ?? []
   const svcs = m.services ?? []
   const cTot = m.containers_total ?? m.containers?.length ?? 0
@@ -142,7 +139,7 @@ export function WorkloadBadges({ node, compact = false }: BadgeProps) {
   const ooms = m.oom_kills ?? 0
   if (!gpus.length && !hasC && !svcs.length && ooms <= 0) return null
   const badSvcs = svcs.filter((s) => !s.ok)
-  return (
+  const badges = (
     <>
       {ooms > 0 && <span title={`内核/容器自启动以来累计触发 ${ooms} 次 OOM Kill`} className="tnum inline-flex shrink-0 items-center gap-0.5 rounded bg-danger/14 px-1.5 py-0.5 text-[10px] font-semibold text-danger ring-1 ring-inset ring-danger/32">OOM ×{ooms}</span>}
       {svcs.length > 0 && (
@@ -162,6 +159,7 @@ export function WorkloadBadges({ node, compact = false }: BadgeProps) {
       )}
     </>
   )
+  return badges
 }
 
 export const carrierName = (c: string) => ISP_MAP[c.toUpperCase()] ?? c
@@ -189,15 +187,15 @@ export function isCrossRegionUnlock(node: Pick<Node, "country">, u: Pick<UnlockI
 export const hasDnsCrossRegionUnlock = (node: Pick<Node, "country">, unlocks?: UnlockInfo[]) => (unlocks ?? []).some((u) => isCrossRegionUnlock(node, u))
 
 export function IpNativeBadge({ node, compact = false }: { node: Pick<Node, "country" | "ip_rir_country">; compact?: boolean }) {
-  const info = ipNativeStatus(node)
-  if (!info) return null
-  const st = NATIVE_STYLE[info.kind]
+  const status = ipNativeStatus(node)
+  if (!status) return null
+  const st = NATIVE_STYLE[status.kind]
   return inlineRow({
-    title: info.detail,
+    title: status.detail,
     className: cn("rounded-full font-semibold ring-1 ring-inset", compact ? "px-1.5 py-px text-[10px]" : "px-2 py-0.5 text-[10.5px]", st.pill),
   },
     <span className={cn("size-1.5 shrink-0 rounded-full", st.dot)} />,
-    compact ? info.shortLabel : info.label,
+    compact ? status.shortLabel : status.label,
   )
 }
 

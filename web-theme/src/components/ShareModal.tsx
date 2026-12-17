@@ -1,15 +1,12 @@
 import { useCurrent, useEscape, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { download, FONT_SANS, posterText, traceRounded } from "@/lib/canvasReport"
-import { Action, Flow, Stack } from "@/components/Layout"
+import { Action, Flow, Stack, Tracks } from "@/components/Layout"
 import { api, type LatencyMatrixResponse, type Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { carrierName, ipNativeStatus, unlockShortLabel } from "@/components/NodeSignals"
 import { IconCheck, IconCopy, IconDownload, IconShare, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import {
-  liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, expiresIn, FOREVER, isInMaintenance,
-  money, billingSnapshot, monthUsage, osName, pair, remainingValue, shortMoney, splitRemarks, useLiveRates,
-} from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, expiresIn, FOREVER, isInMaintenance, money, billingSnapshot, monthUsage, osName, pair, remainingValue, shortMoney, splitRemarks, useLiveRates } from "@/lib/readings"
 
 const CURRENCIES: TargetCurrency[] = ["CNY", "USD", "HKD", "EUR", "GBP", "JPY"]
 type ProbeSnap = { name: string; ms: number | null; jitter?: number | null; loss: number }
@@ -232,15 +229,16 @@ export default function ShareModal({ node, siteName, defaultCurrency, onClose }:
 
   const snippets = useMemo(() => {
     const title = node ? `${node.name} 状态` : `${siteName || "Server"} 状态总览`
-    return [
+    const items = [
       { key: "md", label: "Markdown (GitHub / 博客)", code: `![${title}](${fullBadgeUrl})` },
       { key: "bb", label: "BBCode (NodeSeek / HostLoc 论坛签名档)", code: `[img]${fullBadgeUrl}[/img]` },
       { key: "html", label: "HTML 嵌入代码", code: `<img src="${fullBadgeUrl}" alt="${title}" />` },
     ]
+    return items
   }, [node, siteName, fullBadgeUrl])
 
-  return (
-    <div role="dialog" aria-modal="true" onClick={onClose} className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4 backdrop-blur-xs">
+  const modal = (
+    <Tracks role="dialog" aria-modal="true" onClick={onClose} className="fixed inset-0 z-50 place-items-center bg-black/60 p-4 backdrop-blur-xs">
       <Stack onClick={(e) => e.stopPropagation()} className="surface w-full max-w-[710px] overflow-hidden p-5 shadow-2xl">
         <Flow wrap split className="border-b border-border/70 pb-3">
           <Flow><IconShare className="size-4 text-brand" /><h3 className="text-sm font-semibold text-foreground">{node ? `${node.name} · 体检海报与状态徽章` : "全站动态 SVG 状态徽章"}</h3></Flow>
@@ -266,9 +264,7 @@ export default function ShareModal({ node, siteName, defaultCurrency, onClose }:
                   {CURRENCIES.map((c) => <Action key={c} onClick={() => setCurrency(c)} className={cn("rounded px-1.5 py-0.5 font-medium transition-colors", currency === c ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{c}</Action>)}
                 </Flow>
               </Flow>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-                <input type="checkbox" checked={includeWatermark} onChange={(e) => setIncludeWatermark((e.target as HTMLInputElement).checked)} className="size-3.5 accent-brand" /><span>保留 RustProbe 水印</span>
-              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-muted-foreground"><input type="checkbox" checked={includeWatermark} onChange={(e) => setIncludeWatermark((e.target as HTMLInputElement).checked)} className="size-3.5 accent-brand" /><span>保留 RustProbe 水印</span></label>
             </Flow>
             <div className="overflow-hidden rounded-2xl border border-border/80 bg-[#0b0e17] shadow-inner"><canvas ref={canvasRef} className="block h-auto w-full" /></div>
             <Flow wrap gap={2.5} className="justify-end pt-1">
@@ -293,9 +289,9 @@ export default function ShareModal({ node, siteName, defaultCurrency, onClose }:
                 ))}
               </Flow>
             </Flow>
-            <div className={cn("grid min-h-24 place-items-center rounded-xl border p-5 transition-colors", badgeTheme === "dark" ? "bg-[#0d1117]" : "bg-[#f8fafc]")}>
+            <Tracks className={cn("min-h-24 place-items-center rounded-xl border p-5 transition-colors", badgeTheme === "dark" ? "bg-[#0d1117]" : "bg-[#f8fafc]")}>
               <img src={svgPreviewUrl || badgePath} alt="Live SVG Status Badge" className="max-h-16 w-auto" />
-            </div>
+            </Tracks>
             <Stack space={2.5}>
               {snippets.map((s) => (
                 <Stack key={s.key} space={1}>
@@ -312,6 +308,7 @@ export default function ShareModal({ node, siteName, defaultCurrency, onClose }:
           </Stack>
         )}
       </Stack>
-    </div>
+    </Tracks>
   )
+  return modal
 }

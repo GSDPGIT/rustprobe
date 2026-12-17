@@ -1,15 +1,12 @@
 import { matrixRow, Refresh } from "./MatrixCells"
 import { type ThemePref } from "./shell/appearance"
-import { lazyWidget, usePolling, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { lazyWidget, useOnMount, usePolling, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { isValidWallpaperUrl } from "@/lib/appearanceSchema"
 import { download, reportContext, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
-import { Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
+import { Box, Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
 import { api, displayOrder, matrixScope, incidentBody, isIncidentActive, safeNodes, type Incident, type Node, type StatusPageData } from "@/lib/fleetClient"
 import { nodeHeading, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills, RouteUnlockPills, StatusBadge } from "@/components/NodeSignals"
-import {
-  IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock,
-  IconRss, IconShield, OsIcon,
-} from "@/components/Glyphs"
+import { IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock, IconRss, IconShield, OsIcon } from "@/components/Glyphs"
 import { Meter, nodeUptime } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
 import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
@@ -21,10 +18,10 @@ function fleetAvailability(sla: number | null) {
   const score = sla ?? 100
   const tone = score >= 99.5 ? "text-online" : score >= 98 ? "text-warn" : "text-danger"
   const value = sla == null ? "—" : `${sla.toFixed(2)}%`
-  return <div>
+  return <Box>
     <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">30d Fleet SLA</div>
     <div className={cn("tnum mt-0.5 text-2xl font-extrabold tracking-tight sm:text-3xl", tone)}>{value}</div>
-  </div>
+  </Box>
 }
 
 const useSubscription = lazyWidget(() => import("@/components/StatusSubscribeModal"))
@@ -213,9 +210,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   const { cellMap: matrixCellMap, tracked: matrixNodes, tasks: matrixTasks } = report.matrix
 
   const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(() => () => {
-    if (exportTimerRef.current !== null) clearTimeout(exportTimerRef.current)
-  }, [])
+  useOnMount(() => () => { if (exportTimerRef.current !== null) clearTimeout(exportTimerRef.current) })
 
   const triggerExport = (kind: "png" | "csv") => {
     if (!data || err) return
@@ -232,17 +227,15 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   const rssUrl = `/api/status-pages/${encodeURIComponent(slug)}/rss.xml`
   const safeLogoUrl = isValidWallpaperUrl(data?.page.logo_url) ? data!.page.logo_url : ""
 
-  return (
-    <div className="min-h-svh pb-14">
+  const page = (
+    <Box className="min-h-svh pb-14">
       <header className="sticky top-0 z-30 border-b border-border/80 bg-background/85 backdrop-blur-md">
         <Flow wrap split gap={3} className="mx-auto max-w-[1120px] px-4 py-3 sm:px-6">
           <Flow shrinkable gap={3}>
             {safeLogoUrl && !logoFailed ? (
               <img src={safeLogoUrl} alt={data?.page.title} onError={() => setLogoFailed(true)} className="size-8 shrink-0 rounded-lg object-contain ring-1 ring-border/60" />
             ) : (
-              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-brand to-online text-white shadow-xs">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" className="size-4"><path stroke-linecap="round" stroke-linejoin="round" d="M4 13.5h3l2.2-6.5 3.4 10 2.3-5.5H19" /></svg>
-              </span>
+              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-brand to-online text-white shadow-xs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" className="size-4"><path stroke-linecap="round" stroke-linejoin="round" d="M4 13.5h3l2.2-6.5 3.4 10 2.3-5.5H19" /></svg></span>
             )}
             <FlexItem>
               <h1 className="truncate text-base font-semibold tracking-tight text-foreground">{data?.page.title || "基础设施状态中心"}</h1>
@@ -276,8 +269,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             <Refresh title={t("spRefreshTitle")} loading={loading} onClick={() => fetchStatus()} />
             <ThemeSwitch value={themePref} onChange={onThemeChange} />
           </Flow>
-        </Flow>
-      </header>
+        </Flow></header>
 
       <main className="mx-auto max-w-[1120px] space-y-5 px-4 pt-5 sm:px-6">
         {err && !data ? (
@@ -289,12 +281,10 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
           <Stack><Skeleton height="h-28" /><Skeleton height="h-72" /></Stack>
         ) : (
           <>
-            {err ? (
-              <Surface section role="alert" className="space-y-2 border-warn/35 p-5 sm:p-6">
+            {err ? <Surface section role="alert" className="space-y-2 border-warn/35 p-5 sm:p-6">
                 <h2 className="font-semibold text-warn">{t("spStale")}</h2>
                 {summaryText(`${t("spLastSuccess")} ${lastSuccess?.toLocaleString() ?? ""} · ${err}`)}
-              </Surface>
-            ) : (
+              </Surface> : (
             <Surface section className={cn("relative overflow-hidden p-5 sm:p-6", hero.border)}>
               <Flow column split align="stretch" gap={4} className="sm:flex-row sm:items-center">
                 <Stack space={1.5}>
@@ -327,7 +317,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                   {incidents.map((inc: Incident) => {
                     const st = incidentStatusMeta(inc.status), sev = incidentSeverityMeta(inc.severity), active = isIncidentActive(inc)
                     const body = incidentBody(inc), created = formatIncidentTimestamp(inc.created_at), resolved = formatIncidentTimestamp(inc.resolved_at)
-                    return (
+                    const card = (
                       <article key={inc.id} className={cn("relative rounded-xl border p-3.5 text-xs transition-colors", active ? "border-warn/35 bg-warn/[0.03] dark:bg-warn/[0.05]" : "border-border/70 bg-muted/20")}>
                         <span className={cn("absolute top-4 -left-[13.5px] size-2.5 rounded-full ring-4 ring-card", st.dot)} />
                         <Flow wrap split>
@@ -338,9 +328,9 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                           </Flow>
                           <span className="tnum text-[11px] text-muted-foreground">{created}{resolved ? ` → ${t("spResolvedAt")} (${resolved})` : ""}</span>
                         </Flow>
-                        {body && <p className="mt-2 whitespace-pre-wrap leading-relaxed text-muted-foreground">{body}</p>}
-                      </article>
+                        {body && <p className="mt-2 whitespace-pre-wrap leading-relaxed text-muted-foreground">{body}</p>}</article>
                     )
+                    return card
                   })}
                 </Stack>
               )}
@@ -352,7 +342,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                   <Flow><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">{t("spSslSection")}</span></Flow>
                   <span className="tnum text-[11px] text-muted-foreground">{t("spSslHealthy")} {data.domain_watches.filter((w) => w.ok).length} / {data.domain_watches.length}</span>
                 </Flow>
-                <div className="divide-y divide-border/60">
+                <Box className="divide-y divide-border/60">
                   {data.domain_watches.map((w) => (
                     <Flow wrap split key={w.id} className="px-4 py-3 text-xs">
                       <Flow shrinkable>
@@ -367,7 +357,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                       </Flow>
                     </Flow>
                   ))}
-                </div>
+                </Box>
               </Surface>
             )}
 
@@ -385,11 +375,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                         <Flow wrap>
                           {nodeHeading(node, "truncate text-[13.5px] font-semibold text-foreground")}
                           {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
-                          {services.length > 0 && (
-                            <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>
-                              {downSvc > 0 ? `${downSvc} ${t("spSvcDownSuffix")}` : `${services.length}/${services.length} ${t("spSvcOkSuffix")}`}
-                            </span>
-                          )}
+                          {services.length > 0 && <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>{downSvc > 0 ? `${downSvc} ${t("spSvcDownSuffix")}` : `${services.length}/${services.length} ${t("spSvcOkSuffix")}`}</span>}
                           <RemarkPills node={node} max={3} />
                           <EdgeTelemetryPills node={node} compact />
                         </Flow>
@@ -398,12 +384,10 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                           <Flow wrap gap={3} className="tnum text-[11px] text-muted-foreground">
                             <span>{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}核` : `${node.cpu_cores} 核`}</span>
                             {node.mem_total > 0 && <span>内存 {bytes(node.mem_total)}</span>}
-                            {m && (
-                              <Inline gap={2} className="text-foreground/85">
+                            {m && <Inline gap={2} className="text-foreground/85">
                                 <span className="inline-flex items-center gap-0.5"><IconArrowDown className="size-3 text-online" />{compactRate(m.net_rx)}</span>
                                 <span className="inline-flex items-center gap-0.5"><IconArrowUp className="size-3 text-brand" />{compactRate(m.net_tx)}</span>
-                              </Inline>
-                            )}
+                              </Inline>}
                           </Flow>
                         )}
                       </Stack>
@@ -435,8 +419,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                     <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">{t("spMatrixNodeCol")} ({matrixNodes.length})</th>
                     {matrixTasks.map((task) => (
                       <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
-                        <Flow column gap={0.5}>
-                          <span>{task.name}</span>
+                        <Flow column gap={0.5}><span>{task.name}</span>
                           {task.cert_days !== null && <span className="tnum inline-flex items-center gap-0.5 text-[10px] font-normal text-muted-foreground"><IconLock className="size-2.5" />SSL {task.cert_days}天</span>}
                         </Flow>
                       </th>
@@ -450,9 +433,9 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
 
             <footer className="pt-2 text-center text-[11px] text-muted-foreground">Powered by RustProbe · © 2026 GSDP</footer>
           </>
-        )}
-      </main>
+        )}</main>
       {subOpen && SubModal && <SubModal slug={slug} pageTitle={data?.page.title || slug} rssUrl={rssUrl} onClose={() => setSubOpen(false)} />}
-    </div>
+    </Box>
   )
+  return page
 }

@@ -12,12 +12,8 @@ type GridProps = ComponentProps<"table"> & {
 export const DataGrid = ({ className, columns, headRef, children, ...attrs }: GridProps) => (
   <div data-slot="table-container" className="relative w-full overflow-x-auto">
     <table data-slot="table" className={cn("w-full caption-bottom text-sm", className)} {...attrs}>
-      <thead data-slot="table-header" className="[&_tr]:border-b">
-        <TableRow ref={headRef}>{columns}</TableRow>
-      </thead>
-      <tbody data-slot="table-body" className="[&_tr:last-child]:border-0">{children}</tbody>
-    </table>
-  </div>
+      <thead data-slot="table-header" className="[&_tr]:border-b"><TableRow ref={headRef}>{columns}</TableRow></thead>
+      <tbody data-slot="table-body" className="[&_tr:last-child]:border-0">{children}</tbody></table></div>
 )
 
 export const rowProps = (className?: string) => ({
@@ -51,8 +47,7 @@ type Column = [label: string, header?: string, cell?: string]
 export function tableView<K extends string>(columns: Record<K, Column>, action: Column) {
   const compile = (key: string, [label, width, style]: Column) => {
     const attributes = cellProps(style, true)
-    return {
-      header: <TableHead key={key} className={width}>{label}</TableHead>,
+    return { header: <TableHead key={key} className={width}>{label}</TableHead>,
       cell: (value: ReactNode) => <td key={key} {...attributes}>{value}</td>,
     }
   }
@@ -62,17 +57,14 @@ export function tableView<K extends string>(columns: Record<K, Column>, action: 
   const all = [...headers, controls.header]
   const Table = ({ actions, empty, children }: { actions: boolean; empty: ReactNode; children: ReactNode }) => (
     <Card variant="table">
-      <DataGrid columns={actions ? all : headers}>
-        {children}
+      <DataGrid columns={actions ? all : headers}>{children}
         {empty && <TableRow><TableCell colSpan={actions ? all.length : headers.length} className="py-10 text-center text-sm text-muted-foreground">{empty}</TableCell></TableRow>}
-      </DataGrid>
-    </Card>
+      </DataGrid></Card>
   )
   const row = (id: number, values: Record<K, ReactNode>, actions: ReactNode, attrs?: ComponentProps<"tr">) => (
     <TableRow key={id} {...attrs}>
       {fields.map(field => field.cell(values[field.key]))}
-      {actions && controls.cell(actions)}
-    </TableRow>
+      {actions && controls.cell(actions)}</TableRow>
   )
   return { Table, row }
 }

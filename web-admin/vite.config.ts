@@ -1,6 +1,6 @@
-import react from "@vitejs/plugin-react"
-import tailwindcss from "@tailwindcss/vite"
-import { defineConfig } from "vite"
+import reactPlugin from "@vitejs/plugin-react"
+import tailwindPlugin from "@tailwindcss/vite"
+import { defineConfig as buildConfig } from "vite"
 import { dashboard } from "../web-shared/dashboard.ts"
 
 const preferred = "CN HK TW MO JP SG KR US DE GB NL FR CA AU RU".split(" ")
@@ -15,10 +15,7 @@ const groups = [
   { name: "node-actions", test: /\/(AgentSetup|OpsModal|FleetDialogs|BatchActions|NodeAdvancedTab)\.tsx$/ },
 ]
 
-export default defineConfig({
-  ...configure(react(), tailwindcss()),
-  build: {
-    rolldownOptions: { output: { codeSplitting: { groups } } },
-    chunkSizeWarningLimit: 900,
-  },
+export default buildConfig({
+  ...configure(reactPlugin(), tailwindPlugin()),
+  build: { rolldownOptions: { output: { codeSplitting: { groups } } }, chunkSizeWarningLimit: 900 },
 })

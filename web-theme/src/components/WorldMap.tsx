@@ -1,5 +1,5 @@
 import { useOnMount, useId, useMemo, useRef, useState } from "@/lib/lifetime"
-import { Inline, drawing, tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
+import { Box, Inline, drawing, tracks, Action, FlexItem, Flow, Stack } from "@/components/Layout"
 import { bucketBy, type Node } from "@/lib/fleetClient"
 import { CountryFlag, compactSignals, linkRates, StatusBadge } from "@/components/NodeSignals"
 import { IconArrowDown, IconArrowUp, IconChevronRight, IconGlobe, IconShare, IconX } from "@/components/Glyphs"
@@ -162,19 +162,14 @@ const graticule = [
   <line {...coords} stroke="var(--border)" stroke-opacity={opacity} stroke-dasharray={dashed ? "4 4" : undefined} />
 ))
 
-const legend = [
-  ["online", "bg-online"],
-  ["maint", "bg-maint"],
-  ["offline", "bg-danger"],
-] as const
+const legend = [["online", "bg-online"], ["maint", "bg-maint"], ["offline", "bg-danger"]] as const
 
 function region(code: string, nodes: Node[], offset: number) {
   const hub = COUNTRY_HUBS[code]
   const [x, y] = hub ? proj(hub.lon, hub.lat) : [80 + offset % 6 * 42, H - 34]
   const entry = {
     code, x, y, name: hub?.name ?? (code === "UN" ? "未定位区域" : code),
-    region: hub?.region ?? "其他",
-    nodes,
+    region: hub?.region ?? "其他", nodes,
     online: 0, maint: 0, offline: 0,
     rx: 0, tx: 0,
   }
@@ -269,7 +264,7 @@ export type MapProps = {
 const regionNode = (
   node: Node, metrics: Node["metrics"], warm: MapProps["onWarmDetail"], open: MapProps["onOpen"], share: MapProps["onShare"],
 ) => (
-  <div key={node.id} onPointerEnter={warm} onClick={() => open(node.id)}
+  <Box key={node.id} onPointerEnter={warm} onClick={() => open(node.id)}
     className="group cursor-pointer rounded-xl border border-border/70 bg-muted/25 p-2.5 transition-colors hover:border-brand/45 hover:bg-accent/50">
     <Flow split>
       <span className="truncate text-xs font-semibold text-foreground group-hover:text-brand">{node.name}</span>
@@ -289,7 +284,7 @@ const regionNode = (
       </Flow>
       <Flow gap={1.5} className="tnum font-medium text-foreground">{linkRates(metrics)}</Flow>
     </Flow>
-  </div>
+  </Box>
 )
 
 export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapProps) {
@@ -298,16 +293,13 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
   const arcGradId = `arc-pulse-${uid}`
   const geography = useMemo(() => (
     <>
-      <defs>
-        <pattern id={dotsPatternId} width="8" height="8" patternUnits="userSpaceOnUse">
+      <defs><pattern id={dotsPatternId} width="8" height="8" patternUnits="userSpaceOnUse">
           <circle cx="2" cy="2" r="1" fill="currentColor" fill-opacity="0.22" />
         </pattern>
         <linearGradient id={arcGradId} x1="0" y1="0" x2={W} y2="0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="var(--brand)" stop-opacity="0.85" />
           <stop offset="50%" stop-color="var(--online)" stop-opacity="0.95" />
-          <stop offset="100%" stop-color="var(--brand)" stop-opacity="0.85" />
-        </linearGradient>
-      </defs>
+          <stop offset="100%" stop-color="var(--brand)" stop-opacity="0.85" /></linearGradient></defs>
 
       {graticule}
 
@@ -397,14 +389,9 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
   })
 
   const stage = (
-    <div className="relative w-full overflow-hidden rounded-xl border border-border/60 bg-[oklch(0.968_0.006_255)] dark:bg-[oklch(0.145_0.012_262)]">
-      <canvas
-        ref={canvasRef}
-        width={W}
-        height={H}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-      />
+    <Box className="relative w-full overflow-hidden rounded-xl border border-border/60 bg-[oklch(0.968_0.006_255)] dark:bg-[oklch(0.145_0.012_262)]">
+      <canvas ref={canvasRef} width={W} height={H} aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-10 h-full w-full" />
       {drawing(W, H, { className: "relative z-20 block h-auto w-full select-none" }, <>
         {geography}
 
@@ -424,7 +411,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
         {/* Glowing Country Cluster Beacons */}
         {markers.map(marker => drawBeacon(marker, marker.code === selectedCode, toggle))}
       </>)}
-    </div>
+    </Box>
   )
 
   return tracks({ gap: 3.5, className: "xl:grid-cols-[1fr_360px]" },
@@ -435,9 +422,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
             <IconGlobe className="size-4 text-brand" />
             {t("mapTitle")}
           </Inline>
-          <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">
-            {clusters.length} · {arcs.length}
-          </span>
+          <span className="tnum rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium text-brand">{clusters.length} · {arcs.length}</span>
         </Flow>
         <Flow gap={3} className="text-[11px] text-muted-foreground">
           {legend.map(([status, tone]) => (
@@ -453,10 +438,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
       {/* Bottom Global Throughput Bar */}
       <Flow wrap split className="tnum mt-2.5 text-xs text-muted-foreground">
         <span>点击地图上的发光信标或右侧地区卡片可钻取查看单区域节点明细</span>
-        <span className="font-medium text-foreground">
-          跨洲总吞吐: <span className="text-online">↓ {rate(totalRx)}</span> ·{" "}
-          <span className="text-brand">↑ {rate(totalTx)}</span>
-        </span>
+        <span className="font-medium text-foreground">跨洲总吞吐: <span className="text-online">↓ {rate(totalRx)}</span> · <span className="text-brand">↑ {rate(totalTx)}</span></span>
       </Flow>
     </Flow>,
     <aside className="surface flex max-h-[560px] flex-col overflow-hidden p-4">
@@ -491,10 +473,10 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
         </>
       ) : (
         <>
-          <div className="border-b border-border/70 pb-2.5">
+          <Box className="border-b border-border/70 pb-2.5">
             <h4 className="text-xs font-semibold text-foreground">{t("mapRankingTitle")}</h4>
             <p className="text-[11px] text-muted-foreground">按实时跨境吞吐与节点规模排序</p>
-          </div>
+          </Box>
 
           <Stack space={1.5} className="mt-2.5 flex-1 overflow-y-auto pr-1 pb-2">
             {clusters.map((c) => (
@@ -508,19 +490,14 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
                   <FlexItem>
                     <Flow gap={1.5} className="font-medium text-foreground">
                       <span className="truncate">{c.name}</span>
-                      <span className="shrink-0 whitespace-nowrap rounded bg-card px-1 py-px text-[10px] text-muted-foreground">
-                        {c.region}
-                      </span>
+                      <span className="shrink-0 whitespace-nowrap rounded bg-card px-1 py-px text-[10px] text-muted-foreground">{c.region}</span>
                     </Flow>
-                    <div className="tnum text-[10px] text-muted-foreground">
-                      在线 {c.online}/{c.nodes.length}
-                      {c.maint > 0 ? ` · ${c.maint} 维护` : ""}
-                    </div>
+                    <div className="tnum text-[10px] text-muted-foreground">在线 {c.online}/{c.nodes.length}{c.maint > 0 ? ` · ${c.maint} 维护` : ""}</div>
                   </FlexItem>
                 </Flow>
 
                 <Flow fixed gap={1.5}>
-                  <div className="tnum text-right text-[11px] font-medium">
+                  <Box className="tnum text-right text-[11px] font-medium">
                     <Flow inline gap={0.5} className="text-online">
                       <IconArrowDown className="size-2.5" />
                       {compactRate(c.rx)}
@@ -529,7 +506,7 @@ export default function WorldMap({ nodes, onOpen, onShare, onWarmDetail }: MapPr
                       <IconArrowUp className="size-2.5" />
                       {compactRate(c.tx)}
                     </Flow>
-                  </div>
+                  </Box>
                   <IconChevronRight className="size-3.5 text-muted-foreground" />
                 </Flow>
               </Action>

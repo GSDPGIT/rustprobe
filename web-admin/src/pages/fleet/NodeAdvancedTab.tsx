@@ -9,8 +9,7 @@ const EXTRA_FLAGS = [
   { bit: 1, title: "三网回程路由", hint: "自动识别电信 (CT) / 联通 (CU) / 移动 (CM) 回程线路（如 CN2 GIA / 9929 / CMIN2），每 12 小时低频巡检" },
   { bit: 2, title: "流媒体/AI 解锁", hint: "检测 Netflix、YouTube、ChatGPT、Claude、Disney+、TikTok 解锁状态与落地区域，每 12 小时低频巡检" },
   { bit: 4, title: "SSH 登录爆破审计", hint: "低频统计 /var/log/btmp 与 auth.log 失败登录次数，检测到新外部 Root 登录时立即触发安全告警" },
-  { bit: 8, title: "Homelab 宿主机深采: Proxmox / ZFS / UPS", hint: "零子进程读取 PVE LXC/QEMU 实例数、ZFS 存储池健康容量与 NUT / APCUPSD 电池负载续航" },
-] as const
+  { bit: 8, title: "Homelab 宿主机深采: Proxmox / ZFS / UPS", hint: "零子进程读取 PVE LXC/QEMU 实例数、ZFS 存储池健康容量与 NUT / APCUPSD 电池负载续航" }] as const
 
 const DDNS_META: Record<DdnsProvider, { label: string; zoneLbl: string; zonePh: string; tokenLbl: string; tokenPh: string }> = {
   cloudflare: { label: "Cloudflare", zoneLbl: "Zone ID", zonePh: "32 位区域 ID", tokenLbl: "API Token", tokenPh: "具备 DNS:Edit 权限的令牌" },
@@ -82,8 +81,7 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
         {EXTRA_FLAGS.map(({ bit, title, hint }) => (
           <label key={bit} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background/80 px-3 py-2.5 text-sm transition-colors hover:bg-background">
             <input type="checkbox" checked={(probeExtra & bit) !== 0} onChange={(e) => onProbeChange(bit, e.target.checked)} className="mt-0.5 size-4 shrink-0 rounded accent-primary" />
-            <span className="min-w-0 flex-1"><span className="block text-xs font-medium">{title}</span><span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">{hint}</span></span>
-          </label>
+            <span className="min-w-0 flex-1"><span className="block text-xs font-medium">{title}</span><span className="mt-0.5 block text-[11px] leading-relaxed text-muted-foreground">{hint}</span></span></label>
         ))}
       </Tracks>
     </Stack>
@@ -153,10 +151,9 @@ export function NodeAdvancedSecurityAndDdns({ node, probeExtra, onProbeChange, o
                   <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{rule.ip_mode}</Badge>
                   {!active && <StatusPill>已暂停</StatusPill>}
                 </Flow>
-                <div className="tnum text-[11px] text-muted-foreground">
+                <div className="text-[11px] text-muted-foreground tnum">
                   {rule.last_ip ? `最近同步 ${rule.last_ip}` : "尚未同步"}{rule.last_sync_at > 0 ? ` · ${new Date(rule.last_sync_at * 1000).toLocaleString("zh-CN")}` : ""}
-                  {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}
-                </div>
+                  {rule.last_error && <span className="ml-1.5 text-over">错误: {rule.last_error}</span>}</div>
               </Stack>,
               <Flow gap={1}>
                 <Button type="button" size="xs" variant="outline" disabled={syncingId === rule.id} onClick={() => syncRule(rule)}>{syncingId === rule.id ? "同步中…" : "立即同步"}</Button>

@@ -4,10 +4,7 @@ import type { MetricPoint } from "@/lib/fleetClient"
 import { cn } from "@/lib/classNames"
 import { bytes, rate } from "@/lib/readings"
 import { axisBytes, axisTop, clipWindow, prepareResources, quarters, RATE_FLOOR, rateAxis, withGaps, type ResourceRow } from "@/lib/plotScales"
-import {
-  AreaGradient, buildBand, buildCurveAndArea, timeCaption,
-  linearY, logY, SyncChartCard, TIME_SHORT, ToggleChip, type ChartControls, useChartFrame, useContainerWidth, useTimePlot, type TimeWindow,
-} from "./plotKit"
+import { AreaGradient, buildBand, buildCurveAndArea, timeCaption, linearY, logY, SyncChartCard, TIME_SHORT, ToggleChip, type ChartControls, useChartFrame, useContainerWidth, useTimePlot, type TimeWindow } from "./plotKit"
 
 interface ResourceWindow extends TimeWindow<ResourceRow> {
   gapped: ReturnType<typeof withGaps<ResourceRow>>
@@ -51,6 +48,28 @@ export interface ResourceChartsProps extends ChartControls {
   renderExtended?: (window: ResourceWindow) => ComponentChildren
 }
 
+function summarizeResourceScales(rows: ResourceRow[], memTotal: number, diskTotal: number) {
+  let peak = false, rx = 0, tx = 0
+  let maxCpu = 0, maxMem = memTotal, maxDisk = diskTotal, loNet = Infinity, hiNet = RATE_FLOOR, loIo = Infinity, hiIo = RATE_FLOOR
+  for (const row of rows) {
+    peak ||= row.net_rx_max !== undefined
+    rx = Math.max(rx, row.net_rx_max ?? 0)
+    tx = Math.max(tx, row.net_tx_max ?? 0)
+    maxCpu = Math.max(maxCpu, row.cpu_max ?? row.cpu, row.cpu_steal ?? 0)
+    maxMem = Math.max(maxMem, row.mem_used); maxDisk = Math.max(maxDisk, row.disk_used)
+    loNet = Math.min(loNet, row.rxLift, row.txLift); hiNet = Math.max(hiNet, row.rxMaxLift, row.txMaxLift)
+    loIo = Math.min(loIo, row.drLift, row.dwLift); hiIo = Math.max(hiIo, row.drLift, row.dwLift)
+  }
+  const scales = {
+    cpu: linearScale(axisTop(maxCpu, 4, 100)),
+    mem: linearScale(Math.max(maxMem, 1)),
+    disk: linearScale(Math.max(maxDisk, 1)),
+    net: rateAxis(loNet, hiNet),
+    io: rateAxis(loIo, hiIo),
+  }
+  return { scales, peakNet: peak ? { rx, tx } : null }
+}
+
 export function ResourceCharts(props: ResourceChartsProps) {
   const { points, hours, memTotal, diskTotal, compact = false, showControls = !compact, renderExtended } = props
   const { uid, boxRef: measureRef, width: panelW, view, connectGaps, setConnectGaps } =
@@ -69,32 +88,12 @@ export function ResourceCharts(props: ResourceChartsProps) {
   const yLin = (v: number, top: number) => linearY(v, top, baseY, plotH)
   const yLog = (v: number, dom: [number, number]) => logY(v, dom, baseY, plotH)
 
-  const { scales, peakNet } = useMemo(() => {
-    let peak = false, rx = 0, tx = 0
-    let maxCpu = 0, maxMem = memTotal, maxDisk = diskTotal, loNet = Infinity, hiNet = RATE_FLOOR, loIo = Infinity, hiIo = RATE_FLOOR
-    for (const r of rows) {
-      peak ||= r.net_rx_max !== undefined
-      rx = Math.max(rx, r.net_rx_max ?? 0)
-      tx = Math.max(tx, r.net_tx_max ?? 0)
-      maxCpu = Math.max(maxCpu, r.cpu_max ?? r.cpu, r.cpu_steal ?? 0)
-      maxMem = Math.max(maxMem, r.mem_used); maxDisk = Math.max(maxDisk, r.disk_used)
-      loNet = Math.min(loNet, r.rxLift, r.txLift); hiNet = Math.max(hiNet, r.rxMaxLift, r.txMaxLift)
-      loIo = Math.min(loIo, r.drLift, r.dwLift); hiIo = Math.max(hiIo, r.drLift, r.dwLift)
-    }
-    const scales = {
-      cpu: linearScale(axisTop(maxCpu, 4, 100)),
-      mem: linearScale(Math.max(maxMem, 1)),
-      disk: linearScale(Math.max(maxDisk, 1)),
-      net: rateAxis(loNet, hiNet),
-      io: rateAxis(loIo, hiIo),
-    }
-    return { scales, peakNet: peak ? { rx, tx } : null }
-  }, [rows, memTotal, diskTotal])
+  const { scales, peakNet } = useMemo(() => summarizeResourceScales(rows, memTotal, diskTotal), [rows, memTotal, diskTotal])
 
   const geos = useMemo(() => {
     const curve = (fn: (r: (typeof gapped)[number]) => number | null) => buildCurveAndArea(gapped, xOf, fn, baseY, true, connectGaps)
     const band = (fn: (r: (typeof gapped)[number]) => [number, number] | null) => buildBand(gapped, xOf, fn, connectGaps)
-    return {
+    const curves = {
       cpu: {
         main: curve((r) => ("cpu" in r ? yLin(r.cpu, scales.cpu.top) : null)),
         steal: curve((r) => ("cpu" in r && (r.cpu_steal ?? 0) > 0 ? yLin(r.cpu_steal!, scales.cpu.top) : null)),
@@ -114,6 +113,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
         ? { mode: "io" as const, read: curve((r) => ("drLift" in r ? yLog(r.drLift, scales.io.domain) : null)), write: curve((r) => ("dwLift" in r ? yLog(r.dwLift, scales.io.domain) : null)) }
         : { mode: "usage" as const, used: curve((r) => ("disk_used" in r ? yLin(r.disk_used, scales.disk.top) : null)) },
     }
+    return curves
   }, [gapped, diskMode, scales, plotW, minTs, spanTs, connectGaps])
 
   const panels = (
@@ -168,10 +168,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
             { color: C.rx, label: "下行吞吐", val: activeRow.net_rx_max !== undefined ? `${rate(activeRow.net_rx)} (峰 ${rate(activeRow.net_rx_max)})` : rate(activeRow.net_rx) },
             { color: C.tx, label: "上行吞吐", val: activeRow.net_tx_max !== undefined ? `${rate(activeRow.net_tx)} (峰 ${rate(activeRow.net_tx_max)})` : rate(activeRow.net_tx) },
           ] : null}>
-          <defs>
-            <AreaGradient id={`grad-rx-${uid}`} color={C.rx} topOpacity={0.22} baseY={baseY} />
-            <AreaGradient id={`grad-tx-${uid}`} color={C.tx} topOpacity={0.2} baseY={baseY} />
-          </defs>
+          <defs><AreaGradient id={`grad-rx-${uid}`} color={C.rx} topOpacity={0.22} baseY={baseY} /><AreaGradient id={`grad-tx-${uid}`} color={C.tx} topOpacity={0.2} baseY={baseY} /></defs>
           {geos.net.rxBand && <path d={geos.net.rxBand} fill="oklch(0.68 0.17 160 / 0.14)" stroke="oklch(0.68 0.17 160 / 0.45)" stroke-width={0.8} stroke-dasharray="2 2" />}
           {geos.net.txBand && <path d={geos.net.txBand} fill="oklch(0.62 0.19 255 / 0.14)" stroke="oklch(0.62 0.19 255 / 0.45)" stroke-width={0.8} stroke-dasharray="2 2" />}
           {area(geos.net.rx, `rx-${uid}`)}
@@ -224,18 +221,19 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
 
   const scales = useMemo(() => {
     let maxConn = 0, maxProcs = 0, maxSwap = 0, maxTemp = 0, maxSteal = 0
-    for (const r of rows) {
-      maxConn = Math.max(maxConn, r.tcp ?? 0, r.udp ?? 0); maxProcs = Math.max(maxProcs, r.procs ?? 0)
-      maxSwap = Math.max(maxSwap, r.swap_used ?? 0); maxTemp = Math.max(maxTemp, r.temp ?? 0)
-      maxSteal = Math.max(maxSteal, r.cpu_max ?? r.cpu, r.cpu_steal ?? 0)
+    for (const row of rows) {
+      maxConn = Math.max(maxConn, row.tcp ?? 0, row.udp ?? 0); maxProcs = Math.max(maxProcs, row.procs ?? 0)
+      maxSwap = Math.max(maxSwap, row.swap_used ?? 0); maxTemp = Math.max(maxTemp, row.temp ?? 0)
+      maxSteal = Math.max(maxSteal, row.cpu_max ?? row.cpu, row.cpu_steal ?? 0)
     }
-    return {
+    const axis = {
       conn: linearScale(axisTop(maxConn, 8, Math.max(maxConn * 1.25, 16))),
       procs: linearScale(axisTop(maxProcs, 20, Math.max(maxProcs * 1.25, 40))),
       swap: linearScale(Math.max(swapTotal, maxSwap, 1024 ** 2)),
       temp: linearScale(axisTop(maxTemp, 40, Math.max(100, Math.ceil(maxTemp / 10) * 10))),
       steal: linearScale(axisTop(maxSteal, 8, 100)),
     }
+    return axis
   }, [rows, swapTotal])
 
   const geos = useMemo(() => {
@@ -245,12 +243,13 @@ export function ExtendedResourceCharts({ window, swapTotal = 0 }: { window: Reso
       : thirdMode === "temp"
         ? { primary: curve((r) => ("temp" in r && (r.temp ?? 0) > 0 ? yLin(r.temp!, scales.temp.top) : null)), secondary: null }
         : { primary: curve((r) => ("cpu" in r ? yLin(r.cpu_max ?? r.cpu, scales.steal.top) : null)), secondary: curve((r) => ("cpu_steal" in r && (r.cpu_steal ?? 0) > 0 ? yLin(r.cpu_steal!, scales.steal.top) : null)) }
-    return {
+    const curves = {
       tcp: curve((r) => ("tcp" in r && r.tcp !== undefined ? yLin(r.tcp, scales.conn.top) : null)),
       udp: curve((r) => ("udp" in r && r.udp !== undefined ? yLin(r.udp, scales.conn.top) : null)),
       procs: curve((r) => ("procs" in r && r.procs !== undefined ? yLin(r.procs, scales.procs.top) : null)),
       third,
     }
+    return curves
   }, [gapped, thirdMode, scales, plotW, minTs, spanTs, connectGaps])
 
   const thirdStroke = thirdMode === "temp" ? C.hot : C.amber

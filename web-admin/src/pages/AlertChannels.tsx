@@ -50,14 +50,12 @@ function PreviewBox({ tpl, site, isJson = false }: { tpl: string; site: string; 
 }
 
 const LegacyFold = ({ title, active, children }: { title: string; active: boolean; children: React.ReactNode }) => (
-  <Card className="p-5">
-    <Disclosure selectable heading={<>
+  <Card className="p-5"><Disclosure selectable heading={<>
         <span className="flex items-center gap-2 text-sm font-medium"><ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />{title}</span>
         <Badge variant={active ? "secondary" : "outline"}>{active ? "已配置" : "未配置"}</Badge>
     </>}>
       <Stack className="mt-4">{children}</Stack>
-    </Disclosure>
-  </Card>
+    </Disclosure></Card>
 )
 
 function NodeNotifyMatrix({ nodes, refresh }: ReturnType<typeof useStaticNodes>) {
@@ -99,7 +97,7 @@ export default function Notify() {
   const [view, setView] = useState<"config" | "logs">("config")
   const [testing, testNotification] = useDialogSave()
   const [digestTesting, testDigest] = useDialogSave()
-  if (!s) return null
+  if (s == null) return null
 
   const secretPatch = (...ks: string[]) => Object.fromEntries(ks.filter((k) => typeof s[k] === "string" && s[k] !== "").map((k) => [k, get(k)]))
   const digestSched = (["off", "daily", "weekly"].includes(get("digest_schedule")) ? get("digest_schedule") : "off") as "off" | "daily" | "weekly"
@@ -179,10 +177,7 @@ export default function Notify() {
           <Columns columns={3}>
             {fields(NOTIFY_BASE_RULES)}
           </Columns>
-          <Flow className="text-sm">
-            <Switch aria-labelledby="notify-login-label" checked={login.checked} onCheckedChange={login.onChange} />
-            <span id="notify-login-label">登录管理后台时发送安全提醒</span>
-          </Flow>
+          <Flow className="text-sm"><Switch aria-labelledby="notify-login-label" checked={login.checked} onCheckedChange={login.onChange} /><span id="notify-login-label">登录管理后台时发送安全提醒</span></Flow>
           <div><Button size="sm" onClick={saveBase}>保存基础提醒</Button></div>
         </SettingsPanel>
 
@@ -226,9 +221,7 @@ export default function Notify() {
         <Stack space={3} className="pt-2">
           <Flow wrap split className="px-1">
             <span className="text-xs font-medium text-muted-foreground">全局默认兼容渠道（支持自定义消息模板，接收全站全类别事件）</span>
-            <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}>
-              <Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}
-            </Button>
+            <Button size="xs" variant="outline" disabled={testing} onClick={sendNotificationTest}><Send className="size-3" /> {testing ? "发送中…" : "测试全部生效渠道"}</Button>
           </Flow>
           <LegacyFold title="默认 Telegram（模板自定义）" active={Boolean(s.notify_telegram_token_set) && get("notify_telegram_chat") !== ""}>
             <Columns>
@@ -236,12 +229,7 @@ export default function Notify() {
                 label="Bot Token"
                 {...secret("notify_telegram_token", "123456:ABC-DEF…")}
               />
-              <TextField
-                label="Chat ID"
-                hint="数字 ID，群组是负数；公开频道可填 @频道名"
-                {...text("notify_telegram_chat")}
-                placeholder="-1001234567890"
-              />
+              <TextField label="Chat ID" hint="数字 ID，群组是负数；公开频道可填 @频道名" placeholder="-1001234567890" {...text("notify_telegram_chat")} />
             </Columns>
             <MultilineField label="消息模板" hint={`纯文本。占位符 ${VARS_HINT}`} rows={3} {...text("notify_telegram_text")} />
             <PreviewBox tpl={get("notify_telegram_text")} site={get("site_name") || "RustProbe"} />

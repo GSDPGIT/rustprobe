@@ -20,8 +20,7 @@ export type GuideBlock =
 export interface GuideSection {
   id: string
   group: "快速上手" | "核心配置" | "运维与排障"
-  title: string
-  shortTitle: string
+  title: string; shortTitle: string
   summary: string
   githubFile: string
   entryBreadcrumbs?: string[]
@@ -80,9 +79,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
         "你可以随时点击顶部或左侧「使用指南」离线查阅、搜索关键字，并直接点击页面内的跳转按钮前往对应配置项；文中的命令模板会自动填入你当前的面板域名。"),
       heading("高频隐藏功能精准速查",
         "为了保持默认页面清爽，部分高级功能收进了折叠面板或下拉模式里"),
-      {
-        type: "shortcuts",
-        items: [
+      { type: "shortcuts", items: [
           shortcut("/admin/nodes", "修改节点国旗（广播 IP / 地区识别不准）",
             "节点列表直接点节点旁的国旗图标（或 编辑节点 → 基本信息 → 国旗 / 国家地区）",
             "支持中文搜索或代码（HK/JP/US/SG/TW/KR/CN），也可一键恢复按 IP 自动识别"),
@@ -246,26 +243,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
     githubFile: "network-probes.md",
     entryBreadcrumbs: ["后台 → 探测 → 主动探测 / 展开「关键链路 / 被动心跳监控」"],
     primaryActions: [{ label: "前往探测页配置监控", path: "/admin/ping" }],
-    keywords: [
-      "网络监控",
-      "探测",
-      "顶栏",
-      "关键链路",
-      "卡片监控",
-      "card",
-      "active",
-      "exit",
-      "push",
-      "节点互测",
-      "桥接",
-      "软路由",
-      "openwrt",
-      "mihomo",
-      "title",
-      "node",
-      "三网矩阵",
-      "链路测速",
-    ],
+    keywords: ["网络监控", "探测", "顶栏", "关键链路", "卡片监控", "card", "active", "exit", "push", "节点互测", "桥接", "软路由", "openwrt", "mihomo", "title", "node", "三网矩阵", "链路测速"],
     blocks: [
       heading("顶部关键链路 vs 节点卡片专属监控（4 种展示模式）",
         "在「探测 → 关键链路 / 被动心跳监控 → 新增/编辑」里通过「首页展示位置与模式」一键控制"),
@@ -406,9 +384,9 @@ export function renderGuideCode(template: string, site: string): string {
 }
 
 export function filterGuideSections(query: string): GuideSection[] {
-  const q = query.trim().toLowerCase()
-  if (!q) return GUIDE_SECTIONS
-  const match = (text?: string) => text?.toLowerCase().includes(q)
+  const needle = query.trim().toLowerCase()
+  if (!needle) return GUIDE_SECTIONS
+  const match = (text?: string) => text?.toLowerCase().includes(needle)
   function inBlock(block: GuideBlock): boolean | undefined {
     switch (block.type) {
       case "heading": return match(block.title) || match(block.subtitle)

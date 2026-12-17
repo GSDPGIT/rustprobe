@@ -33,11 +33,9 @@ export type Node = Capacity & Accounting & Machine & {
   id: number; name: string; sort: number; public: boolean; online: boolean; country: string
   ip_rir_country?: string; group?: string; public_remark?: string; remark?: string; mute_until?: number
   sla_30d?: number | null; uptime_bars?: number[] | null; net_diag?: NetDiagState; rbl_hits?: string[]
-  last_seen: number; last_seen_ago?: number | null; metrics: Metrics | null
-  cpu_cores: number
+  last_seen: number; last_seen_ago?: number | null; metrics: Metrics | null; cpu_cores: number
   price: number; currency: string; billing_cycle: string; expires_at: string | null; expires_in?: number | null
-  traffic_limit: number; traffic_base?: number; traffic_mode: string; traffic_reset_day: number
-  month_start: string
+  traffic_limit: number; traffic_base?: number; traffic_mode: string; traffic_reset_day: number; month_start: string
 }
 
 export type Incident = {
@@ -90,14 +88,12 @@ const sanitizeNode = (node: Node) =>
 
 export const safeNodes = (nodes: Node[]): Node[] => nodes.map(sanitizeNode)
 
-function counters(base: Traffic, next: Traffic): Traffic {
-  return {
-    total_rx: next.total_rx ?? base.total_rx,
-    total_tx: next.total_tx ?? base.total_tx,
-    month_rx: next.month_rx ?? base.month_rx,
-    month_tx: next.month_tx ?? base.month_tx,
-  }
-}
+const counters = (base: Traffic, next: Traffic): Traffic => ({
+  total_rx: next.total_rx ?? base.total_rx,
+  total_tx: next.total_tx ?? base.total_tx,
+  month_rx: next.month_rx ?? base.month_rx,
+  month_tx: next.month_tx ?? base.month_tx,
+})
 
 function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
   if (!patch.online || patch.fast === null) return null
@@ -108,7 +104,7 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
     ...counters(prev, patch), net_rx: 0, net_tx: 0, tcp: 0, udp: 0, procs: 0,
   }
   const load = Array.isArray(patch.fast.load) && patch.fast.load.length === 3 ? patch.fast.load : seed.load
-  return {
+  const merged: Metrics = {
     ...seed,
     ...patch.fast,
     load,
@@ -117,6 +113,7 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
     disk_total: seed.disk_total || prev.disk_total,
     ...counters(seed, patch),
   }
+  return merged
 }
 
 export function applyWsFrame(prevNodes: Node[] | null, raw: unknown): { nodes: Node[]; incidents?: Incident[] } {

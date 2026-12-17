@@ -36,7 +36,7 @@ export const byName = <T extends NamedRow>(rows: T[]) => [...rows].sort(compareR
 export const inNameOrder = (rows: NamedRow[]) =>
   rows.every((row, i) => i === 0 || compareRows(rows[i - 1], row) <= 0)
 
-export function keepOrder<T extends { id: number }>(ids: number[], items: T[]): T[] {
+export function keepOrder<T extends { id: number }>(ids: readonly number[], items: T[]): T[] {
   if (!ids.length) return items
   // Remember the position and membership in the same index. New arrivals
   // between known rows follow the preceding row through a reorder.
@@ -74,8 +74,8 @@ export function moveIdToRank(ids: number[], id: number, targetRank: number): num
 }
 
 export function inGroup<T extends Pick<Contract.Node, "group">>(nodes: T[], filter: string): T[] {
-  const group = filter === "none" ? "" : filter.slice(1)
-  return filter === "all" ? nodes : nodes.filter(row => (row.group ?? "") === group)
+  const target = filter === "none" ? "" : filter.slice(1)
+  return filter === "all" ? nodes : nodes.filter(row => (row.group ?? "") === target)
 }
 
 export function isDomesticOrHkNode(node: Pick<Contract.Node, "country" | "country_pin">): boolean {
@@ -114,10 +114,9 @@ export function assignment(base: number[], roster?: { id: number }[]) {
 }
 
 export function matchingIds(rows: { id: number }[], members: ReadonlySet<number>, present: boolean) {
-  return rows.reduce<number[]>((result, { id }) => {
-    if (members.has(id) === present) result.push(id)
-    return result
-  }, [])
+  const matched: number[] = []
+  for (const { id } of rows) if (members.has(id) === present) matched.push(id)
+  return matched
 }
 
 export function withArrivals(
@@ -135,10 +134,10 @@ export function withArrivals(
   }
 }
 
-export function changes<T extends object>(initial: T, values: Partial<T>): Partial<T> {
+export function changes<T extends object>(base: T, next: Partial<T>): Partial<T> {
   const diff: Partial<T> = {}
-  for (const [k, v] of Object.entries(values) as [keyof T, T[keyof T]][]) {
-    if (v !== initial[k]) diff[k] = v
+  for (const [k, v] of Object.entries(next) as [keyof T, T[keyof T]][]) {
+    if (v !== base[k]) diff[k] = v
   }
   return diff
 }
@@ -158,13 +157,13 @@ export function trafficCorrection(pristine: MeterFields, typed: MeterFields, gb:
   return patch
 }
 
-export function shortAddress(address: string): string {
-  if (address.length <= 22) return address
-  const segments = [...address.matchAll(/[^:]+/g)]
-  if (segments.length < 5) return address
+export function shortAddress(addr: string): string {
+  if (addr.length <= 22) return addr
+  const segments = [...addr.matchAll(/[^:]+/g)]
+  if (segments.length < 5) return addr
   const leftEnd = segments[1].index! + segments[1][0].length
   const rightStart = segments[segments.length - 2].index!
-  return `${address.slice(0, leftEnd)}…${address.slice(rightStart)}`
+  return `${addr.slice(0, leftEnd)}…${addr.slice(rightStart)}`
 }
 
 // Parse one candidate once: the UI needs both the canonical public
@@ -200,12 +199,9 @@ function versionCheck(latest: string) {
     if (!current || !latest || current === latest) return false
     if (!target || !DOTTED_NUM.test(current)) return true
     const parts = current.split(".")
-    for (let i = 0; i < Math.max(target.length, parts.length); i++) {
-      const actual = Number(parts[i] ?? 0)
-      const wanted = target[i] ?? 0
-      if (actual !== wanted) return actual < wanted
-    }
-    return false
+    const len = Math.max(target.length, parts.length)
+    const diffIdx = Array.from({ length: len }, (_, i) => i).find(i => Number(parts[i] ?? 0) !== (target[i] ?? 0))
+    return diffIdx !== undefined && Number(parts[diffIdx] ?? 0) < (target[diffIdx] ?? 0)
   }
 }
 
@@ -249,8 +245,7 @@ export const currentIface = ({ metrics }: Pick<Contract.Node, "metrics">) => met
 const staticColumns = [
   "id", "name", "public", "online", "agent_version", "group", "country",
   "ip", "ipv4", "ipv6", "ipv4_pin", "ipv6_pin", "notify",
-  "mute_until", "watch_targets", "probe_extra",
-] as const
+  "mute_until", "watch_targets", "probe_extra"] as const
 
 export const staticNodeKey = (node: Pick<Contract.Node, (typeof staticColumns)[number]>): string =>
   staticColumns.map((field) => {

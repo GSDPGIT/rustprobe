@@ -1,19 +1,15 @@
-import { render } from "preact"
+import { render as mount } from "preact"
 import { App } from "@/PublicDashboard"
 import "@/dashboard.css"
 
-render(<App />, document.getElementById("root")!)
+const rootEl = document.getElementById("root")
+if (rootEl) mount(<App />, rootEl)
 
 try {
-  if (
-    "serviceWorker" in navigator &&
-    location.origin !== "null" &&
-    (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")
-  ) {
+  const secureOrigin = location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1"
+  if ("serviceWorker" in navigator && location.origin !== "null" && secureOrigin) {
     addEventListener("load", () => {
-      try {
-        navigator.serviceWorker.register("/sw.js").catch(() => {})
-      } catch {}
+      try { navigator.serviceWorker.register("/sw.js").catch(() => undefined) } catch { /* ignore */ }
     })
   }
-} catch {}
+} catch { /* ignore */ }

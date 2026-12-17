@@ -19,10 +19,7 @@ export function useSessions() {
 
 export function SessionsCard({ rows, reload }: { rows: SessionRecord[]; reload: () => void }) {
   const [revokingId, runRevoke] = usePendingAction("")
-  const revoke = (id: string) => runRevoke(id, async () => {
-    await api(`/sessions/${id}`, { method: "DELETE" })
-    savedNotice("已删除会话", reload)
-  })
+  const revoke = (id: string) => runRevoke(id, async () => { await api(`/sessions/${id}`, { method: "DELETE" }); savedNotice("已删除会话", reload) })
   return settingsPanel({ title: "登录会话", description: "每次登录一条，14 天后过期。删除后该设备下一次请求就被登出。" },
     <SettingsList variant="plain">
       {rows.map((sess) => (
@@ -42,9 +39,7 @@ function QrMatrix({ payload }: { payload: string }) {
   const path = useMemo(() => { try { return qrSvgPath(encodeQr(payload), 2) } catch { return null } }, [payload])
   return !path ? null : (
     <Flow fixed inline align="stretch" gap={0} className="rounded-xl border bg-white p-2.5 shadow-xs">
-      <svg viewBox={`0 0 ${path.size} ${path.size}`} className="size-40 text-black" shapeRendering="crispEdges" role="img" aria-label="两步验证扫码二维码">
-        <rect width={path.size} height={path.size} fill="#ffffff" /><path d={path.d} fill="#000000" />
-      </svg>
+      <svg viewBox={`0 0 ${path.size} ${path.size}`} className="size-40 text-black" shapeRendering="crispEdges" role="img" aria-label="两步验证扫码二维码"><rect width={path.size} height={path.size} fill="#ffffff" /><path d={path.d} fill="#000000" /></svg>
     </Flow>
   )
 }
@@ -174,8 +169,7 @@ export function TotpCard({ enabled, onChanged }: { enabled: boolean; onChanged: 
         <Tiles className="rounded-xl border bg-muted/40 p-3.5">{backupCodes.map((code) => <code key={code} className="tnum rounded bg-background px-2.5 py-1.5 text-center font-mono text-xs font-medium select-all">{code}</code>)}</Tiles>
         <DialogFooter className="flex-row justify-between border-t pt-4 sm:justify-between">
           <Button type="button" variant="outline" onClick={() => copy(backupCodes.join("\n"), "已复制全部 8 个恢复码")}><Copy className="size-4" /> 一键复制全部</Button>
-          <Button type="button" onClick={() => setBackupCodes(null)}>我已安全保存</Button>
-        </DialogFooter>
+          <Button type="button" onClick={() => setBackupCodes(null)}>我已安全保存</Button></DialogFooter>
       </Modal>
     ),
   )

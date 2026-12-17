@@ -1,6 +1,6 @@
 import { useTimeRange } from "@/components/TimeRange"
 import { useSeries, useEffect, useMemo, useState } from "@/lib/lifetime"
-import { EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, flow, sectionStack, stack } from "@/components/Layout"
+import { Box, EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, flow, sectionStack, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
 import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
@@ -22,11 +22,25 @@ export type DetailTab = "all" | "system" | "ping" | "e2e"
 const fmtMs = (v: number | null) => (v !== null && Number.isFinite(v) ? `${Math.round(v)} ms` : "—")
 
 const E2EKpiTile = ({ label, value, valueClass }: { label: string; value: string; valueClass?: string }) => (
-  <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+  <Box className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
     <div className="text-[11px] text-muted-foreground">{label}</div>
     <div className={cn("mt-1 text-base font-bold", valueClass ?? "text-foreground")}>{value}</div>
-  </div>
+  </Box>
 )
+
+function summarizePushSamples(samples: NonNullable<PublicPushCheck["samples"]>, target: PublicPushCheck | null) {
+  const okMs: number[] = []
+  let fails = 0
+  for (const s of samples) { if (!s.ok) fails++; else if (s.ping_ms !== null && Number.isFinite(s.ping_ms)) okMs.push(s.ping_ms) }
+  const last = samples.at(-1)
+  return {
+    failRate: samples.length ? (fails / samples.length) * 100 : (target?.fail_rate_1h ?? 0),
+    avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : (target?.avg_ms_1h ?? null),
+    p99: okMs.length ? percentile(okMs, 0.99) : (target?.p99_ms_1h ?? null),
+    min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
+    latest: last ? (last.ok ? last.ping_ms : null) : (target?.last_ping_ms ?? null), count: samples.length,
+  }
+}
 
 function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; hours: number; refreshSeq: number }) {
   const [selectedId, setSelectedId] = useState<number>(() => checks[0]?.id ?? 0)
@@ -34,19 +48,7 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
   const { data: rows, loading } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
   const samples = target ? rows ?? (Array.isArray(target.samples) ? target.samples : []) : []
-  const summary = useMemo(() => {
-    const okMs: number[] = []
-    let fails = 0
-    for (const s of samples) { if (!s.ok) fails++; else if (s.ping_ms !== null && Number.isFinite(s.ping_ms)) okMs.push(s.ping_ms) }
-    const last = samples.at(-1)
-    return {
-      failRate: samples.length ? (fails / samples.length) * 100 : (target?.fail_rate_1h ?? 0),
-      avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : (target?.avg_ms_1h ?? null),
-      p99: okMs.length ? percentile(okMs, 0.99) : (target?.p99_ms_1h ?? null),
-      min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
-      latest: last ? (last.ok ? last.ping_ms : null) : (target?.last_ping_ms ?? null), count: samples.length,
-    }
-  }, [samples, target])
+  const summary = useMemo(() => summarizePushSamples(samples, target), [samples, target])
 
   if (!target) return null
   const pending = !target.stale && target.last_status === "pending" && !target.last_push_at
@@ -87,7 +89,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
   const [reloadTick, setReloadTick] = useState(0), [showExtended, setShowExtended] = useState(true)
   const [syncTs, setSyncTs] = useState<number | null>(null), [zoomRange, setZoomRange] = useState<[number, number] | null>(null), [connectGaps, setConnectGaps] = useState(false)
 
-  useEffect(() => {
+  useEffect(function syncInitialTab() {
     if (initialTab === "e2e" && nodePushChecks.length > 0) setTab("e2e")
     else if (initialTab && initialTab !== "e2e") setTab(initialTab)
   }, [initialTab, nodeId, nodePushChecks.length])
@@ -140,7 +142,6 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
             </Stack>
           ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
           {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
-        </Stack>
-      ) : null,
+        </Stack>) : null,
   )
 })

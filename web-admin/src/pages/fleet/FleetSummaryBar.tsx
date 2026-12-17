@@ -9,8 +9,7 @@ import { bytes, estimateMonthlySpend, monthlyCharges, rate } from "@/lib/display
 import type { summarizeFleet } from "@/pages/fleet/FleetRow"
 
 type SummaryProps = {
-  label: string
-  action: ReactNode
+  label: string; action: ReactNode
   title?: string
   value: ReactNode
   detail: ReactNode
@@ -20,8 +19,7 @@ type SummaryProps = {
 
 const SummaryCard = ({ label, action, title, value, detail, detailTitle, truncate }: SummaryProps) =>
   panelCard({ className: "gap-1.5 px-4 py-3.5", title },
-    flow({ split: true, gap: 0, className: "text-xs text-muted-foreground" }, <span>{label}</span>, action),
-    value,
+    flow({ split: true, gap: 0, className: "text-xs text-muted-foreground" }, <span>{label}</span>, action), value,
     <div className={truncate ? "tnum truncate text-xs text-muted-foreground" : "tnum text-xs text-muted-foreground"} title={detailTitle}>{detail}</div>,
   )
 
@@ -49,9 +47,7 @@ export function FleetSummaryBar({ nodes, site, fxRates, stats }: SummaryInput) {
       label: "在线节点",
       action: (
         <button type="button" onClick={copyBadge} title="复制全站状态 SVG 徽章 Markdown"
-          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] hover:bg-muted hover:text-foreground">
-          <Share2 className="size-3" /> 徽章
-        </button>
+          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] hover:bg-muted hover:text-foreground"><Share2 className="size-3" /> 徽章</button>
       ),
       value: amount(<>{nodes.length - stats.offline} <span className="text-sm font-normal text-muted-foreground">/ {nodes.length}</span></>),
       detail: <>公开 {nodes.length - stats.private} · 私有 {stats.private}

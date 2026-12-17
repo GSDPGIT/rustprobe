@@ -1,6 +1,6 @@
 import { lazyWidget, poll, useSearchText, useShortcut, useOnMount, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { onWindow, whileVisible } from "../../web-shared/viewport"
-import { EmptyPanel, Skeleton, Action, Flow, Columns, Stack, sectionStack, stack } from "@/components/Layout"
+import { Box, EmptyPanel, Skeleton, Action, Flow, Columns, Stack, Tracks, sectionStack, stack } from "@/components/Layout"
 import type { CSSProperties } from "preact"
 import { api, bucketBy, displayOrder, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
 import { hoverHistory, resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
@@ -29,8 +29,7 @@ export function readStatusSlug(pathname = location.pathname, doc: Pick<Document,
   const hit = pathname.match(/^\/s\/([a-z0-9-]+)\/?$/i)?.[1]
   if (hit) return hit
   const meta = (pathname === "/" || !pathname)
-    ? doc?.querySelector('meta[name="rustprobe-status-slug"]')?.getAttribute("content")?.trim()
-    : undefined
+    ? doc?.querySelector('meta[name="rustprobe-status-slug"]')?.getAttribute("content")?.trim() : undefined
   return meta && /^[a-z0-9-]+$/i.test(meta) ? meta : null
 }
 
@@ -46,7 +45,7 @@ function useDashboardRoute() {
     const url = next === null ? "/" : `/node/${next}`
     if (location.pathname !== url) history.pushState({}, "", url)
     navigate(route => route.id === next ? route : { ...route, id: next })
-    scrollTo({ top: 0, behavior: "instant" as ScrollBehavior })
+    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior })
   }, [navigate])
   return [slug, id, nav] as const
 }
@@ -96,14 +95,14 @@ function useQuickSearch(enabled: boolean) {
 }
 
 const pendingView = (message: string, error = "", retry?: () => void) => (
-  <div className="grid min-h-svh place-items-center p-6 text-sm text-muted-foreground">
+  <Tracks className="min-h-svh place-items-center p-6 text-sm text-muted-foreground">
     {error
       ? <Stack space={3} className="surface p-6 text-center">
           <p role="alert" className="text-danger">{error}</p>
           <Action onClick={retry} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{translate("retry")}</Action>
         </Stack>
       : <Flow gap={2.5}><span className="size-2 rounded-full bg-brand dot-pulse" /><span>{message}</span></Flow>}
-  </div>
+  </Tracks>
 )
 
 export const App = () => {
@@ -130,7 +129,7 @@ export const App = () => {
   const { nodes: rawNodes, incidents, error, closed, lastSyncedAt, syncDegraded, retryNow } = useNodes(!slug)
   const nodes = useMemo(() => (rawNodes && demoMode ? localizeDemoNodes(rawNodes, lang.startsWith("en")) : rawNodes), [rawNodes, demoMode, lang])
 
-  useEffect(() => {
+  useEffect(function syncCustomCss() {
     const id = "rustprobe-custom-css"
     const css = sanitizeCustomCss(cfg?.custom_css ?? "")
     let el = document.getElementById(id) as HTMLStyleElement | null
@@ -162,7 +161,7 @@ export const App = () => {
   )
 
   const stripBars = cfg?.probe_strip_bars ?? 24
-  useEffect(() => {
+  useEffect(function syncProbesAndChecks() {
     if (slug || closed) return
     void fetchLiveRates()
     return whileVisible(() => {
@@ -204,7 +203,7 @@ export const App = () => {
   const [grp, setGrp] = useState<string | null>(null)
   const [reg, setReg] = useState<string | null>(null)
   const [stFilter, setStFilter] = useState<StatusFilter>("all")
-  const [sortBy, setSortBy] = useState<SortOption>("default")
+  const [sortBy, setSortBy] = useState("default" as SortOption)
   const [asc, setAsc] = useState(false)
   const searchEl = useQuickSearch(!slug && nodeId === null && shareNode === undefined)
   const [mutedNotice, setMutedNotice] = useDismissed("dismissed_notice")
@@ -285,15 +284,11 @@ export const App = () => {
   const wpOn = isValidWallpaperUrl(cfg?.wallpaper_url)
   const wpVars = wpOn && cfg ? ({ "--wp-card-opacity": `${Math.round(cfg.card_opacity * 100)}%`, "--wp-blur": `${Math.max(8, Math.round(cfg.wallpaper_blur * 0.85))}px` } as CSSProperties) : undefined
 
-  const cardsOf = (list: Node[]) => {
-    const g = gridSpecMemo
-    const options = cardOptions!
-    return (
-      <div data-density={density} className={cn("grid items-stretch", g.cls)} style={g.hairline && g.border ? { background: g.border, borderColor: g.border } : undefined}>
-        {list.map(n => <TelemetryCard key={n.id} node={n} options={options} eager={eager.has(n.id)} />)}
-      </div>
-    )
-  }
+  const cardsOf = (list: Node[]) => (
+    <Box data-density={density} className={cn("grid items-stretch", gridSpecMemo.cls)} style={gridSpecMemo.hairline && gridSpecMemo.border ? { background: gridSpecMemo.border, borderColor: gridSpecMemo.border } : undefined}>
+      {list.map(n => <TelemetryCard key={n.id} node={n} options={cardOptions!} eager={eager.has(n.id)} />)}
+    </Box>
+  )
 
   const gridBody = () => {
     if (grpMode === "region" && okReg === null) {
@@ -317,13 +312,13 @@ export const App = () => {
 
   const hoveredNode = hoverOn && hover.preview && hover.HoverComp && cfg && nodeId === null && view === "grid" ? ordered.find((n) => n.id === hover.preview!.nodeId) ?? null : null
 
-  return (
-    <div className={cn("relative flex min-h-svh flex-col pb-4", wpOn && "has-wallpaper")} style={wpVars}>
+  const shell = (
+    <Box className={cn("relative flex min-h-svh flex-col pb-4", wpOn && "has-wallpaper")} style={wpVars}>
       {wpOn && cfg && (
-        <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+        <Box aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
           <div className="absolute -inset-6 bg-cover bg-center bg-no-repeat" style={{ backgroundImage: `url("${cfg.wallpaper_url}")`, filter: cfg.wallpaper_blur > 0 ? `blur(${cfg.wallpaper_blur}px)` : undefined, transform: cfg.wallpaper_blur > 0 ? "scale(1.06)" : undefined }} />
           <div className="absolute inset-0 bg-background/35 dark:bg-background/52" />
-        </div>
+        </Box>
       )}
       <Flow column align="stretch" gap={0} className="rp-scale-shell flex-1">
         <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={() => openNode(null)} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
@@ -346,8 +341,7 @@ export const App = () => {
                 : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
                 : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
             </>
-          )}
-        </main>
+          )}</main>
         <SiteFooter />
       </Flow>
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
@@ -355,6 +349,7 @@ export const App = () => {
         density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />
       {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={openNode} />}
       {shareNode !== undefined && ShareView && cfg && <ShareView node={shareNode === null ? null : (ordered.find((n) => n.id === shareNode.id) ?? shareNode)} siteName={siteBrand} defaultCurrency={cfg.target_currency} onClose={() => setShareNode(undefined)} />}
-    </div>
+    </Box>
   )
+  return shell
 }

@@ -1,12 +1,12 @@
 import { lazy, StrictMode, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react"
-import { createRoot } from "react-dom/client"
+import { createRoot as mountRoot } from "react-dom/client"
 import { attempt } from "@/lib/textInput"
 import { FlexItem, Flow, Stack } from "@/components/ui/layout"
 import { TooltipProvider } from "@/components/ui/HintBubble"
 import { Badge, Button, iconAction, Skeleton } from "@/components/ui"
 import { onWindow } from "../../web-shared/viewport"
 import { BookOpen, ExternalLink, LogOut, Moon, Sun } from "lucide-react"
-import { Toaster } from "sonner"
+import { Toaster as ToastHost } from "sonner"
 import { Admin } from "@/components/ConsoleFrame"
 import { api, provisionRefusal, refreshNodes, useNodesStatus, type Me, type UserRole } from "@/lib/fleetClient"
 import { useResource } from "@/lib/useCollection"
@@ -19,8 +19,7 @@ const systemDisplay = (
   <svg aria-hidden="true" className="lucide" width="24" height="24" viewBox="0 0 24 24"
     fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <rect x="2" y="3" width="20" height="14" rx="2" />
-    <path d="M8 21h8M12 17v4" />
-  </svg>
+    <path d="M8 21h8M12 17v4" /></svg>
 )
 
 type ThemeChoice = "light" | "dark" | "system"
@@ -54,8 +53,7 @@ function useRouteState() {
   const push = useCallback((to: string) => {
     const fixed = canonicalPath(to)
     history.pushState({}, "", fixed)
-    setCur(fixed)
-  }, [])
+    setCur(fixed) }, [])
   return [cur, push] as const
 }
 
@@ -97,8 +95,8 @@ const guidePath = "/admin/guide"
 const statusPanel = <Button variant="ghost" size="sm" asChild><a href="/"><ExternalLink /> 状态面板</a></Button>
 const signOut = async () => {
   clearSessionPrivateKey()
-  await api("/auth/logout", { method: "POST" }).catch(() => {})
-  location.href = "/"
+  await api("/auth/logout", { method: "POST" }).catch(() => undefined)
+  window.location.assign("/")
 }
 
 function ShellBody({ path, go, me, reloadMe, role }: { role: UserRole; path: string; go: (to: string) => void; me: Me; reloadMe: () => void }) {
@@ -110,8 +108,7 @@ function ShellBody({ path, go, me, reloadMe, role }: { role: UserRole; path: str
     : <Skeleton className="h-64" />
   return <main className="mx-auto max-w-7xl space-y-5 px-4 py-6">
     {nodeError && <p className="text-sm text-destructive">{nodeError}</p>}
-    {content}
-  </main>
+    {content}</main>
 }
 
 const COOKIE_KEY = "rustprobe_login_error"
@@ -131,8 +128,7 @@ const Login = lazy(() => import("@/components/SignInPanel"))
 const accountFrame = "grid min-h-svh place-items-center p-6"
 const pendingAccount = (error: Error | null, retry: () => void) => (
   <div className={accountFrame + " text-sm text-muted-foreground"}>
-    {error?.message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{error.message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}
-  </div>
+    {error?.message ? <Stack space={3} className="text-center"><p role="alert">加载失败：{error.message}</p><Button onClick={retry}>重试</Button></Stack> : "加载中…"}</div>
 )
 
 function App() {
@@ -142,17 +138,15 @@ function App() {
   useEffect(() => { if (me?.site_name) document.title = `${me.site_name} · 后台` }, [me?.site_name])
 
   if (!me) return pendingAccount(error, reloadMe)
-  const notices = <Toaster position="top-center" theme={isDark ? "dark" : "light"} />
-  if (!me.authed) {
+  const notices = <ToastHost position="top-center" theme={isDark ? "dark" : "light"} />
+  if (me.authed === false) {
     const signedIn = () => {
       void reloadMe()
       refreshNodes()
       go(landing)
     }
     return <>
-      <Suspense fallback={pendingAccount(error, reloadMe)}>
-        <div className={accountFrame}><Login me={me} notice={loginNotice} clearNotice={clearNotice} onDone={signedIn} /></div>
-      </Suspense>
+      <Suspense fallback={pendingAccount(error, reloadMe)}><div className={accountFrame}><Login me={me} notice={loginNotice} clearNotice={clearNotice} onDone={signedIn} /></div></Suspense>
       {notices}
     </>
   }
@@ -163,7 +157,7 @@ function App() {
   const siteTitle = me.site_name && !/^rustprobe$/i.test(me.site_name.trim()) ? me.site_name : "RustProbe"
 
   const header = (
-    <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur-md">
+    <header className="border-b bg-background/80 backdrop-blur-md sticky top-0 z-10">
       <Flow gap={3} className="mx-auto max-w-7xl px-4 py-3">
         <a href="/" className="font-semibold tracking-tight transition-opacity hover:opacity-70">{siteTitle}</a>
         {adminBadge}
@@ -173,21 +167,12 @@ function App() {
         {statusPanel}
         {toggle}
         {iconAction("退出登录", signOut, <LogOut />)}
-      </Flow>
-    </header>
+      </Flow></header>
   )
   return <TooltipProvider delayDuration={300}>
-    <div className="min-h-svh">
-      {header}
+    <div className="min-h-svh">{header}
       <ShellBody {...{ path, go, me, reloadMe, role }} />
-      {notices}
-    </div>
-  </TooltipProvider>
+      {notices}</div></TooltipProvider>
 }
 
-const root = createRoot(document.getElementById("root")!)
-root.render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-)
+mountRoot(document.getElementById("root")!).render(<StrictMode><App /></StrictMode>)

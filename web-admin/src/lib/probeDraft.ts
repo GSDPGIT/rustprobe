@@ -16,8 +16,7 @@ export function regionChoices(nodes: Pick<Node, "id" | "country" | "country_pin"
 
 export function editProbe(task: Partial<PingTask>) {
   const kind: PingKind = task.kind === "http" || task.kind === "icmp" ? task.kind : "tcp"
-  return {
-    id: task.id,
+  return { id: task.id,
     kind,
     name: task.name ?? "",
     target: task.target ?? "",
@@ -64,14 +63,12 @@ export function prepareProbe(
   if (code !== 0 && !wholeIn(code, HTTP_STATUS)) {
     return { error: "期望状态码请填 0（或留空）表示 2xx/3xx，或 100–599 之间的 HTTP 状态码" }
   }
-  const body = {
-    ...(id ? { id, base: selection.base } : {}),
+  const body = { ...(id ? { id, base: selection.base } : {}),
     name, target, interval, kind,
     expect_code: code,
     expect_keyword: http ? expect_keyword : "",
     nodes: selection.ids,
-    auto_join,
-    card_pin,
+    auto_join, card_pin,
     chain: draft.chain.trim(),
   }
   return { body }

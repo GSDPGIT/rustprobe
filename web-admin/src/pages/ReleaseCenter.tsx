@@ -1,13 +1,15 @@
 import { useDialogSave, useState } from "@/lib/editor"
 import { Badge, Button, Card, Flow, Stack, stack } from "@/components/ui"
 import { writeSettings } from "@/lib/siteOptions"
-import { ChevronRight } from "lucide-react"
+import { ChevronRight as CaretRight } from "lucide-react"
 import { Disclosure, OptionRow, SettingsPanel } from "@/components/FieldKit"
 import { behind, type Node, outdatedAgents } from "@/lib/controlClient"
 import { type CommandPlatform, upgradeCommand } from "@/lib/agentCommands"
 import { CopyCommand, CommandPanel } from "@/pages/shared/PagePrimitives"
 
-export type Versions = { hub: string; hub_latest: string; agent_latest: string; notice: boolean }
+export type Versions = {
+  hub: string; hub_latest: string; agent_latest: string; notice: boolean
+}
 
 const REPO = "https://github.com/GSDPGIT/rustprobe"
 const releaseHref = (v: string) => `${REPO}/releases/tag/v${v}`
@@ -45,7 +47,7 @@ const VersionPanel = ({ component, summary, release, children }: React.PropsWith
 export function Update({ versions, reload, nodes, site, refusal }: { versions: Versions | null; reload: () => void; nodes: Node[]; site: string; refusal: string }) {
   const [saving, save] = useDialogSave()
   const [plat, setPlat] = useState<CommandPlatform>("unix")
-  if (!versions) return null
+  if (versions == null) return null
 
   const seen = nodes.filter((n) => Boolean(n.agent_version))
   const unjoined = nodes.length - seen.length
@@ -56,10 +58,7 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
   const cmd = refusal ? "" : upgradeCommand(site, plat)
   const hubStale = behind(versions.hub, versions.hub_latest)
 
-  const setNotice = (on: boolean) => save(async () => {
-    await writeSettings({ update_notice: on ? "on" : "off" })
-    reload()
-  })
+  const setNotice = (on: boolean) => save(async () => { await writeSettings({ update_notice: on ? "on" : "off" }); reload() })
 
   return stack({},
     !versions.hub_latest && !versions.agent_latest && (
@@ -97,7 +96,7 @@ export function Update({ versions, reload, nodes, site, refusal }: { versions: V
           ) : <p className="text-xs text-muted-foreground">{refusal}</p>}
           {behindNodes.length > 0 && (
             <Disclosure muted heading={<>
-                <span className="flex items-center gap-1.5"><ChevronRight className="size-4 transition-transform group-open:rotate-90" />待升级的节点</span>
+                <span className="flex items-center gap-1.5"><CaretRight className="size-4 transition-transform group-open:rotate-90" />待升级的节点</span>
                 {offBehind > 0 && <span className="tnum">其中 {offBehind} 台离线</span>}
             </>}>
               <Stack space={3} className="mt-3 max-h-60 overflow-auto">

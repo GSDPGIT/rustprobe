@@ -63,9 +63,7 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
       return { ...spec, stroke: strokes.join(" "), area: fills.join(" ") }
     })
     const plot = <>
-      <defs>
-        {shapes.map((s, idx) => s.fill ? <linearGradient key={s.label} id={`${uid}-g-${idx}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={s.color} stopOpacity="0.24" /><stop offset="100%" stopColor={s.color} stopOpacity="0.01" /></linearGradient> : null)}
-      </defs>
+      <defs>{shapes.map((s, idx) => s.fill ? <linearGradient key={s.label} id={`${uid}-g-${idx}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={s.color} stopOpacity="0.24" /><stop offset="100%" stopColor={s.color} stopOpacity="0.01" /></linearGradient> : null)}</defs>
       {[0, 0.5, 1].map((frac) => <line key={frac} x1={0} x2={W} y1={PAD + PLOT * frac} y2={PAD + PLOT * frac} stroke="currentColor" strokeDasharray={frac === 1 ? undefined : "3 3"} className="text-border" vectorEffect="non-scaling-stroke" />)}
       {shapes.map((s, idx) => (
         <g key={s.label}>
@@ -119,8 +117,7 @@ export function TrendChart({ title, subtitle, timestamps, series, hours, fixedMa
           const v = current(s)
           return v !== null ? <circle key={s.label} cx={cx} cy={chart.yOf(v)} r={3.5} fill={s.color} stroke="var(--background)" strokeWidth={1.5} vectorEffect="non-scaling-stroke" /> : null
         })}
-      </g>}
-    </svg>
+      </g>}</svg>
   )
   return chartPanel(legend, <div className="relative select-none">{graph}{axis}</div>)
 }

@@ -1,7 +1,7 @@
-import { clsx, type ClassValue } from "clsx"
-import { twMerge } from "tailwind-merge"
+import { type ClassValue, clsx } from "clsx"
+import { twMerge as mergeTw } from "tailwind-merge"
 
-export const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs))
+export const cn = (...inputs: ClassValue[]) => mergeTw(clsx(inputs))
 
 // Variants share foreground/background pairs; interactive states are
 // applied only by the button, never by static badges.
@@ -16,7 +16,7 @@ export const iconRules = "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:no
 export const focusOutline = "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
 export const focusRing = [
   focusOutline,
-  "aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40",
+  "aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive",
 ]
 
 export const closeMotion =

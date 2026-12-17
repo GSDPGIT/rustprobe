@@ -5,12 +5,12 @@ export { useCallback, useEffect, useId, useMemo, useRef, useState } from "preact
 
 export const useOnMount = (start: () => void | (() => void)) => useEffect(start, [])
 
-export function observeSize(box: Element | null, refresh: () => void) {
-  refresh()
+export function observeSize(box: Element | null, onResize: () => void) {
+  onResize()
   if (!box || typeof ResizeObserver === "undefined") return
-  const observer = new ResizeObserver(refresh)
+  const observer = new ResizeObserver(onResize)
   observer.observe(box)
-  return () => observer.disconnect()
+  return () => { observer.disconnect() }
 }
 
 // Cache the module, not component state. Each consumer can also warm it on intent.
@@ -36,15 +36,15 @@ export function observable<T>(initial: T) {
   }
   function publish(next: T) {
     value = next
-    listeners.forEach(refresh => refresh())
-    return next
+    listeners.forEach(notify => notify())
+    return value
   }
   function useSnapshot() {
     const [snapshot, update] = useState(current)
     useOnMount(() => {
-      const refresh = () => update(current)
-      refresh()
-      return subscribe(refresh)
+      const sync = () => update(current)
+      sync()
+      return subscribe(sync)
     })
     return snapshot
   }
@@ -75,10 +75,11 @@ export function useHoverKey() {
 export function poll(period: number, read: (background: boolean) => void, invalidate: () => void) {
   read(false)
   const timer = window.setInterval(() => read(true), period)
-  return () => {
+  const stop = () => {
     invalidate()
     window.clearInterval(timer)
   }
+  return stop
 }
 
 // Status coalesces outstanding reads, whereas changing a matrix window
@@ -109,7 +110,7 @@ export function usePolling<T>(period: number, read: () => Promise<T>, deps: unkn
       if (flight.current === request) flight.current = null
     })
   }, deps)
-  useEffect(() => {
+  useEffect(function startPolling() {
     options?.reset?.()
     return poll(period, refresh, () => { flight.current = null })
   }, [refresh, period])
@@ -118,13 +119,14 @@ export function usePolling<T>(period: number, read: () => Promise<T>, deps: unkn
 
 // A completed request belongs only to the render that started it.
 export function useCurrent(start: (live: () => boolean) => void | (() => void), deps: unknown[]) {
-  useEffect(() => {
+  useEffect(function trackCurrent() {
     let stale = false
     const release = start(() => !stale)
-    return () => {
+    const dispose = () => {
       stale = true
       release?.()
     }
+    return dispose
   }, deps)
 }
 
@@ -134,13 +136,14 @@ export function useSeries<T>(key: string, read: () => Promise<T>, active: boolea
   const cached = active && warm ? warm() : null
   const [result, update] = useState(() => ({ key: cached ? key : "", data: cached, err: "" }))
   useCurrent(live => {
-    if (!active) return
-    const snapshot = warm?.()
-    if (snapshot) update({ key, data: snapshot, err: "" })
-    else read().then(
-      data => live() && update({ key, data, err: "" }),
-      error => live() && update({ key, data: null, err: error?.message ?? "" }),
-    )
+    if (active) {
+      const snapshot = warm?.()
+      if (snapshot) update({ key, data: snapshot, err: "" })
+      else read().then(
+        data => live() && update({ key, data, err: "" }),
+        error => live() && update({ key, data: null, err: error?.message ?? "" }),
+      )
+    }
   }, [key, active])
   const pending = key !== result.key
   return { data: pending ? cached : result.data, err: pending ? "" : result.err, loading: active && pending && cached === null }

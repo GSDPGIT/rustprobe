@@ -31,7 +31,7 @@ export function axisBytes(value: number): string {
 
 export const clockFor = (hours: number): ((ms: number) => string) => (hours <= 24 ? fmtHm.format : fmtMdHm.format)
 
-export function tickClock(ticks: number[], hours: number): (ms: number) => string {
+export function tickClock(ticks: readonly number[], hours: number): (ms: number) => string {
   const allMidnight = ticks.length > 0 && ticks.every((ms) => {
     const dt = new Date(ms)
     return dt.getHours() === 0 && dt.getMinutes() === 0
@@ -39,7 +39,7 @@ export function tickClock(ticks: number[], hours: number): (ms: number) => strin
   return allMidnight ? fmtMd.format : clockFor(hours)
 }
 
-export function windows(days: number): { hours: number; label: string }[] {
+export function windows(days: number): Array<{ hours: number; label: string }> {
   const totalHours = Math.max(1, Math.floor(days)) * 24
   const candidates = [...PRESET_HOURS.filter((h) => h * 1.25 <= totalHours), totalHours]
   return candidates.map((h) => ({
@@ -66,12 +66,12 @@ export function timeTicks(startMs: number, endMs: number, maxCount = 7): number[
   }
   const stepMs = stepMin * MINUTE_MS
   const tzOffset = new Date(startMs).getTimezoneOffset() * MINUTE_MS
-  const out: number[] = []
+  const marks: number[] = []
   for (let ts = Math.ceil((startMs - tzOffset) / stepMs) * stepMs + tzOffset; ts <= endMs; ts += stepMs) {
     const aligned = stepMs < DAY_MS ? ts : new Date(ts + DAY_MS / 2).setHours(0, 0, 0, 0)
-    if (aligned >= startMs && aligned <= endMs) out.push(aligned)
+    if (aligned >= startMs && aligned <= endMs) marks.push(aligned)
   }
-  return out
+  return marks
 }
 
 export function axisTop(peak: number, minFloor: number, ceiling: number): number {
@@ -96,11 +96,12 @@ export function prepareResources(points: MetricPoint[]) {
     hasDiskIo ||= (p.disk_read ?? 0) > 0 || (p.disk_write ?? 0) > 0
     hasExtended ||= p.tcp !== undefined || p.udp !== undefined || p.procs !== undefined ||
       (p.swap_used ?? 0) > 0 || (p.temp ?? 0) > 0
-    return {
+    const row: ResourceRow = {
       ...p, ts: p.ts * 1000, rxLift: liftRate(p.net_rx), txLift: liftRate(p.net_tx),
       rxMaxLift: liftRate(p.net_rx_max ?? p.net_rx), txMaxLift: liftRate(p.net_tx_max ?? p.net_tx),
       drLift: liftRate(p.disk_read ?? 0), dwLift: liftRate(p.disk_write ?? 0),
     }
+    return row
   })
   return { rows, hasDiskIo, hasExtended }
 }
@@ -109,14 +110,14 @@ type Timed = { ts: number }
 
 // Series are chronological. Include all duplicates on both zoom boundaries.
 export function timeIndex(rows: Timed[], ts: number, after = false) {
-  let lo = 0, hi = rows.length
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
+  let left = 0, right = rows.length
+  while (left < right) {
+    const mid = (left + right) >>> 1
     const at = rows[mid].ts
-    if (at < ts || (after && at === ts)) lo = mid + 1
-    else hi = mid
+    if (at < ts || (after && at === ts)) left = mid + 1
+    else right = mid
   }
-  return lo
+  return left
 }
 
 export const timeSlice = <T extends Timed>(rows: T[], [from, to]: [number, number]) =>
@@ -178,7 +179,7 @@ export function despike(series: (number | null)[], windowSize = 7, sigmaLimit = 
   })
 }
 
-export function despikeWindow(points: { ts: number }[]): number {
+export function despikeWindow(points: readonly { ts: number }[]): number {
   let minStep = Infinity
   for (let i = 1; i < points.length; i++) {
     const gap = points[i].ts - points[i - 1].ts
@@ -238,7 +239,7 @@ export function computeSeriesStats(
   const loss = count
     ? Math.max((count - n) / count * 100, buckets ? lossSum / buckets : 0)
     : fallbackLoss ?? 0
-  return {
+  const summary = {
     latest,
     avg: n ? sum / n : null,
     p99,
@@ -250,6 +251,7 @@ export function computeSeriesStats(
     count,
     interval: metaInterval && metaInterval > 0 ? metaInterval : inferIntervalSec(points),
   }
+  return summary
 }
 
 export function clampZoomRange(a: number, b: number, minTs: number, maxTs: number): [number, number] | null {

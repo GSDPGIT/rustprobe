@@ -1,24 +1,24 @@
 import { wholeIn } from "./textInput.ts"
 import { api } from "./http.ts"
-import { useRef, useState } from "react"
-import { toast } from "sonner"
+import { useState, useRef } from "react"
+import { toast as notify } from "sonner"
 
 // File readers, rejected network calls and form validators can all fail.
 // Do not depend on every rejection being an Error with a nonempty message.
 export function showFailure(reason: unknown, fallback = "操作失败") {
   const text = reason && typeof reason === "object" && "message" in reason ? reason.message : reason
-  return toast.error(typeof text === "string" && text ? text : fallback)
+  return notify.error(typeof text === "string" && text ? text : fallback)
 }
 
 // Keep notification before refresh, even if refresh unmounts the editor.
 export function savedNotice(message: string, refresh?: () => void) {
-  toast.success(message)
+  notify.success(message)
   refresh?.()
 }
 
 export function orderSaved(rank?: number) {
   const position = rank === undefined ? "" : `（第 ${rank} 位）`
-  toast.success("默认排序已更新" + position, { id: "order-saved", duration: 2000 })
+  notify.success("默认排序已更新" + position, { id: "order-saved", duration: 2000 })
 }
 
 // All editor hooks expose fixed, read-only tuples to keep inference
@@ -36,15 +36,9 @@ export function usePendingAction<T>(idle: T) {
   const [pending, setPending] = useState(idle)
   const run = async (value: T, action: Action, { onError, fallback, onSettled }: SaveOptions = {}) => {
     setPending(value)
-    try {
-      await action()
-    } catch (err) {
-      onError?.()
-      showFailure(err, fallback)
-    } finally {
-      onSettled?.()
-      setPending(idle)
-    }
+    try { await action() }
+    catch (failure) { onError?.(); showFailure(failure, fallback) }
+    finally { onSettled?.(); setPending(idle) }
   }
   return pair(pending, run)
 }
@@ -147,8 +141,7 @@ export function useRowEditor<T extends { id: number }>(onSaved: () => void) {
 type DeletePlan<T> = {
   remove: `/${string}` | ((id: number) => Promise<unknown>)
   message: string | ((target: T) => string)
-  reload: () => void
-  afterRemove?: (target: T) => void
+  reload: () => void; afterRemove?: (target: T) => void
 }
 export function useConfirmDelete<T extends { id: number }>({ remove, message, reload, afterRemove }: DeletePlan<T>) {
   const [target, setTarget] = useState<T | null>(null)

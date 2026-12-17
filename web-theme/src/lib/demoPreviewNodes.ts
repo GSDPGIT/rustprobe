@@ -201,7 +201,7 @@ const DEMO_SPECS: DemoSpec[] = [
 function buildDemoUnlocks(country: string, isEn: boolean) {
   const isHk = country === "HK"
   const isTw = country === "TW"
-  return [
+  const unlocks = [
     { service: "ChatGPT", region: isHk ? "" : country, status: isHk ? "no" : "ok" },
     { service: "Claude", region: isHk ? "" : country, status: isHk ? "no" : "ok" },
     { service: "Gemini", region: isHk ? "" : country, status: isHk ? "no" : "ok" },
@@ -222,6 +222,7 @@ function buildDemoUnlocks(country: string, isEn: boolean) {
       status: isTw ? "ok" : "no",
     },
   ]
+  return unlocks
 }
 
 const byId = new Map(DEMO_SPECS.map(spec => [spec.id, spec]))
@@ -287,7 +288,7 @@ export function buildDemoPreviewNodes(): Node[] {
       procs: 96 + s.id * 7,
       ...diagnostics(s, en),
     }
-    return {
+    const node = {
       ...demoHost,
       id: s.id,
       name: s.name,
@@ -311,9 +312,9 @@ export function buildDemoPreviewNodes(): Node[] {
       month_used: monthBytes,
       month_start: new Date().toISOString().slice(0, 7) + "-01",
       day_rx: Math.round(monthBytes * 0.04),
-      day_tx: Math.round(monthBytes * 0.038),
-      metrics,
+      day_tx: Math.round(monthBytes * 0.038), metrics,
     }
+    return node
   })
 }
 
@@ -346,12 +347,7 @@ function makePushSamples(baseMs: number, seed: number, count = 24, stepSec = 180
   return Array.from({ length: count }, (_, i) => {
     const ts = now - (count - 1 - i) * stepSec
     const ms = realisticLatency(baseMs, ts, seed, i, 0.12)
-    return {
-      ts,
-      ok: true,
-      ping_ms: ms,
-      msg: "ok",
-    }
+    return { ts, ok: true, ping_ms: ms, msg: "ok" }
   })
 }
 
@@ -420,7 +416,7 @@ export function buildDemoPublicPushChecks(): PublicPushCheck[] {
   return links.map((d, idx) => {
     const samples = makePushSamples(d.baseMs, idx * 3 + 1, 24, 150)
     const latest = samples[samples.length - 1]?.ping_ms ?? d.baseMs
-    return {
+    const check = {
       id: d.id,
       ...d[language],
       group_name: d.group_name,
@@ -438,6 +434,7 @@ export function buildDemoPublicPushChecks(): PublicPushCheck[] {
       p99_ms_1h: Number((d.baseMs * 1.12).toFixed(1)),
       samples,
     }
+    return check
   })
 }
 
@@ -493,7 +490,7 @@ export function buildDemoLatencyMatrix(hours: number): LatencyMatrixResponse {
       loss,
       jitter: Number((1.1 + (s.id % 4) * 0.4).toFixed(1)),
     })
-    return {
+    const row = {
       node_id: s.id,
       cells: {
         "1": makeCell(ct, s.id === 6 ? 0.4 : 0),
@@ -505,6 +502,7 @@ export function buildDemoLatencyMatrix(hours: number): LatencyMatrixResponse {
         "6": makeCell(s.cfMs, 0),
       },
     }
+    return row
   })
 
   return { hours, tasks, nodes }
@@ -527,7 +525,7 @@ export function buildDemoNodeHistory(nodeId: number, hours: number) {
     const burst = hashNoise(seed * 41 + i * 29.3) > 0.94 ? 8.5 : 0
     const cpu = Number(Math.max(3.2, Math.min(92, spec.cpu + busy + jitter + burst)).toFixed(1))
     const memJitter = (hashNoise(seed * 23 + i * 3.7) - 0.5) * 0.045
-    return {
+    const point = {
       ts,
       cpu,
       mem_used: Math.round(memTotal * Math.max(0.12, Math.min(0.92, spec.memPct + memJitter))),
@@ -535,6 +533,7 @@ export function buildDemoNodeHistory(nodeId: number, hours: number) {
       net_rx: Math.round((spec.rxM + busy * 1.4 + Math.abs(jitter) * 1.8) * 1024 * 1024),
       net_tx: Math.round((spec.txM + busy * 1.2 + Math.abs(jitter) * 1.5) * 1024 * 1024),
     }
+    return point
   })
 
   // One definition drives both the data series and the legend.
@@ -552,5 +551,5 @@ export function buildDemoNodeHistory(nodeId: number, hours: number) {
   })))
   const probes = Object.fromEntries(series.map(([id, , , label]) => [id, label]))
   const loss = Object.fromEntries(series.map(([id]) => [id, 0]))
-  return { metrics, ping, step, probes, loss }
+  return { metrics, ping, probes, loss, step }
 }

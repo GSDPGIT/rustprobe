@@ -79,14 +79,7 @@ function OffsiteBackupSection() {
   }, <>
     <Columns columns={3} className="items-end">
       <SegmentField label="自动备份计划" groupLabel="异地灾备频率" value={sched} onPick={(v) => set("backup_schedule", v)} options={[{ key: "off", label: "关闭定时" }, { key: "daily", label: "每日" }, { key: "weekly", label: "每周" }]} />
-      <TextField
-        label="执行整点（0–23 时）"
-        type="number"
-        {...backupHour}
-        className="tnum"
-        {...text("backup_hour", "3")}
-        placeholder="3"
-      />
+      <TextField label="执行整点（0–23 时）" type="number" className="tnum" placeholder="3" {...backupHour} {...text("backup_hour", "3")} />
       <SegmentField label="异地存储目标" value={dest} onPick={(v) => set("backup_target", v)} options={[{ key: "s3", label: "S3 / R2" }, { key: "webdav", label: "WebDAV" }, { key: "telegram", label: "Telegram" }]} />
     </Columns>
     <Columns className="rounded-xl border bg-muted/20 p-4">
@@ -115,8 +108,7 @@ function OffsiteBackupSection() {
         最近异地灾备状态：{lastAt > 0 && <span className="ml-1 text-foreground">{formatTs(lastAt)}</span>}{lastMsg && <span className="ml-2">· {lastMsg}</span>}
         {lastOk > 0 && <div className="mt-1">上次成功备份 {formatTs(lastOk)}</div>}
         {get("backup_last_filename") && <div className="mt-1 break-all">{get("backup_last_target").toUpperCase()} 归档 <code>{get("backup_last_filename")}</code></div>}
-        {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}
-      </div>
+        {get("backup_last_sha256") && <div className="break-all">SHA-256 <code>{get("backup_last_sha256")}</code></div>}</div>
     )}
     <Flow wrap>
       <Button size="sm" onClick={saveAll}>保存灾备设置</Button>
@@ -198,8 +190,8 @@ export default function Data() {
   const database = useFileChoice(".db,application/octet-stream")
 
   const doVacuum = () => vacuum(async () => {
-    const { pruned, freed } = await api<{ pruned: number; freed: number }>("/db/vacuum", { method: "POST" })
-    savedNotice(`已清理 ${pruned} 行，回收 ${bytes(freed)}`, refresh)
+    const stats = await api<{ pruned: number; freed: number }>("/db/vacuum", { method: "POST" })
+    savedNotice(`已清理 ${stats.pruned} 行，回收 ${bytes(stats.freed)}`, refresh)
   }, { onSettled: () => setConfirmVac(false) })
 
   const doRestore = async (f: File) => {
@@ -209,7 +201,7 @@ export default function Data() {
     setPendingDb(null)
   }
 
-  if (!info) return null
+  if (info == null) return null
   const committing = restoring && pendingDb !== null && sentBytes + CHUNK >= pendingDb.size
   const chunks = (info.metric_chunks ?? info.rows?.metric_chunk ?? 0).toLocaleString()
   const metrics = [
@@ -248,8 +240,7 @@ export default function Data() {
     <OffsiteBackupSection />,
     <GitopsSection />,
     confirmVac && <ConfirmDialog title="回收空间？" description="超出保留天数的历史会被删除，然后重建数据库文件。累计流量不受影响。" confirmLabel={vacuuming ? "回收中…" : "开始回收"} busy={busy} onClose={() => setConfirmVac(false)} onConfirm={doVacuum} />,
-    pendingDb && <ConfirmDialog
-      title="用备份覆盖当前数据？"
+    pendingDb && <ConfirmDialog title="用备份覆盖当前数据？"
       description={`将用 ${pendingDb.name}（${bytes(pendingDb.size)}）整体替换当前数据库。当前的节点、设置和历史全部丢失，且无法撤销。`}
       confirmLabel={!restoring ? "确认恢复" : committing ? "正在校验并恢复…" : `已上传 ${bytes(sentBytes)} / ${bytes(pendingDb.size)}`}
       busy={busy} locked={committing} onClose={() => { ctrlRef.current?.abort(); setPendingDb(null) }} onConfirm={() => void doRestore(pendingDb)}

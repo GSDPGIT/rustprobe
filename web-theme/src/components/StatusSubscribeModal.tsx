@@ -1,5 +1,5 @@
 import { useCurrent, useEscape, useState } from "@/lib/lifetime"
-import { Action, Flow, Stack, Tiles } from "@/components/Layout"
+import { Action, Flow, Stack, Tiles, Tracks } from "@/components/Layout"
 import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -8,9 +8,9 @@ export type StatusSubscribeModalProps = { slug: string; pageTitle: string; rssUr
 
 function decodeVapidKey(b64Url: string): Uint8Array<ArrayBuffer> {
   const padded = (b64Url + "=".repeat((4 - (b64Url.length % 4)) % 4)).replace(/-/g, "+").replace(/_/g, "/")
-  const raw = atob(padded), out = new Uint8Array(new ArrayBuffer(raw.length))
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
-  return out
+  const raw = atob(padded), bytes = new Uint8Array(new ArrayBuffer(raw.length))
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+  return bytes
 }
 
 const TABS = [["webhook", "Webhook"], ["webpush", "浏览器推送"], ["rss", "RSS 2.0"]] as const
@@ -35,8 +35,8 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
     }).catch(() => {})
   }, [pushSupported, slug, tab])
 
-  const submitWebhook = async (e: Event) => {
-    e.preventDefault()
+  const submitWebhook = async (event: Event) => {
+    event.preventDefault()
     const target = webhookUrl.trim()
     if (!target.startsWith("https://")) return setMsg({ ok: false, text: "请输入以 https:// 开头的公网 Webhook 地址" })
     setBusy(true); setMsg(null)
@@ -71,8 +71,8 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
 
   const copyRss = async () => { try { await navigator.clipboard.writeText(fullRssUrl); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch {} }
 
-  return (
-    <div role="dialog" aria-modal="true" aria-label="订阅服务状态通知" onClick={onClose} className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4 backdrop-blur-xs">
+  const modal = (
+    <Tracks role="dialog" aria-modal="true" aria-label="订阅服务状态通知" onClick={onClose} className="fixed inset-0 z-50 place-items-center bg-black/50 p-4 backdrop-blur-xs">
       <Stack onClick={(e) => e.stopPropagation()} className="surface w-full max-w-md p-5 shadow-xl">
         <Flow split align="start" gap={3}>
           <Stack space={0.5}><h3 className="flex items-center gap-2 text-sm font-semibold text-foreground"><IconBell className="size-4 text-brand" />订阅故障与维护通知</h3><p className="truncate text-xs text-muted-foreground">{pageTitle}</p></Stack>
@@ -89,8 +89,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
           <form onSubmit={submitWebhook} className="space-y-3 text-xs">
             <p className="leading-relaxed text-muted-foreground">填入飞书、钉钉、企业微信、Slack、Discord 或自定义 HTTPS Webhook 地址，状态页创建或更新事件时将自动投递 JSON 通知。</p>
             <input type="url" required value={webhookUrl} onInput={(e) => setWebhookUrl((e.target as HTMLInputElement).value)} placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." className="h-9 w-full rounded-lg border bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none" />
-            <button type="submit" disabled={busy} className="w-full rounded-lg bg-primary py-2 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">{busy ? "正在验证并订阅…" : "立即订阅 Webhook"}</button>
-          </form>
+            <button type="submit" disabled={busy} className="w-full rounded-lg bg-primary py-2 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">{busy ? "正在验证并订阅…" : "立即订阅 Webhook"}</button></form>
         )}
 
         {tab === "webpush" && (
@@ -117,6 +116,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
 
         {msg && <div role="status" className={cn("rounded-lg border px-3 py-2 text-xs", msg.ok ? "border-online/30 bg-online/10 text-online" : "border-danger/30 bg-danger/10 text-danger")}>{msg.text}</div>}
       </Stack>
-    </div>
+    </Tracks>
   )
+  return modal
 }

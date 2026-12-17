@@ -26,7 +26,7 @@ export function useFileChoice(accept: string) {
 }
 
 export const TEXT_BOX = `w-full min-w-0 rounded-md border border-input bg-transparent px-3 py-2 shadow-xs outline-none placeholder:text-muted-foreground ${focusOutline} dark:bg-input/30`
-export const TEXTAREA = `${TEXT_BOX} font-mono text-xs`
+export const TEXTAREA = [TEXT_BOX, "font-mono text-xs"].join(" ")
 
 export const Command = ({ className = "", children }: { className?: string; children: ReactNode }) => (
   <pre className={`overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/40 p-3 text-xs leading-relaxed select-all ${className}`}>{children}</pre>
@@ -161,7 +161,7 @@ export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Ca
   return flow({ align: "start" },
     <Switch aria-labelledby={labelId} {...{ checked, disabled }} onCheckedChange={onChange} className="mt-0.5" />,
     stack({ space: 1 },
-      <div className="text-sm leading-snug text-balance">
+      <div className="text-balance text-sm leading-snug">
         <span id={labelId}>{caption.label}</span>
         {caption.help && <span className="ml-1.5 inline-flex align-middle">{helpFor(caption)}</span>}
       </div>,
@@ -171,8 +171,7 @@ export function SwitchRow({ extra, checked, onChange, disabled, ...caption }: Ca
 }
 
 type DeploymentOption = {
-  title: string
-  hint: ReactNode
+  title: string; hint: ReactNode
   state: { on: boolean; setOn: (on: boolean) => void }
   children: ReactNode
 }
@@ -214,10 +213,7 @@ type Actions = Dismiss & {
 }
 
 export const EditorForm = ({ onClose, locked, inset, tools, primary, children, ...form }: Actions & Omit<ComponentProps<"form">, keyof Actions>) =>
-  <form {...form}>
-    {children}
-    <CloseFooter variant={inset ? "inset" : "editor"} {...{ onClose, locked, tools }}>{primary}</CloseFooter>
-  </form>
+  <form {...form}>{children}<CloseFooter variant={inset ? "inset" : "editor"} {...{ onClose, locked, tools }}>{primary}</CloseFooter></form>
 
 // Pass the submit lock and handler together, including for edits where
 // closing the dialog and committing the batch have different callbacks.
@@ -236,9 +232,7 @@ export function editorDialog({
   savingLabel, submitLabel, submitDisabled, submitContent, ...modal
 }: EditorProps, controls: ReactNode) {
   const size = dialogWidths[width]
-  const primary = <Button type="submit" disabled={pending || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>
-    {pending && savingLabel ? savingLabel : submitContent ?? submitLabel}
-  </Button>
+  const primary = <Button type="submit" disabled={pending || submitDisabled} className={submitContent ? "max-w-full gap-0" : undefined}>{pending && savingLabel ? savingLabel : submitContent ?? submitLabel}</Button>
   return <Modal {...modal} preventAutoFocus={manual} descriptionClass={descriptionClass}
     className={scroll ? `max-h-[calc(100dvh-2rem)] overflow-y-auto ${size}` : size}>
     <EditorForm noValidate={manual} className="space-y-4" onSubmit={submit}
@@ -250,10 +244,9 @@ type ConfirmProps = Dismiss & React.PropsWithChildren<{
   title: string; description: string; confirmLabel: string; busy?: boolean; onConfirm: () => void
 }>
 export const ConfirmDialog = ({ confirmLabel, busy, onConfirm, children, ...modal }: ConfirmProps) => (
-  <Modal {...modal} className="sm:max-w-md" descriptionClass="leading-relaxed">
-    {children}
+  <Modal {...modal} className="sm:max-w-md" descriptionClass="leading-relaxed">{children}
     <CloseFooter variant="editor" onClose={modal.onClose} locked={modal.locked}>
-      <Button variant="destructive" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
+      <Button disabled={busy} variant="destructive" onClick={onConfirm}>{confirmLabel}</Button>
     </CloseFooter>
   </Modal>
 )
@@ -266,11 +259,7 @@ const summaryBase = "flex cursor-pointer list-none items-center justify-between 
 export const Disclosure = ({ defaultOpen, onOpen, muted, selectable, heading, children }: FoldOptions) => (
   <details open={defaultOpen} onToggle={onOpen ? event => { if (event.currentTarget.open) onOpen() } : undefined}
     className={muted ? "group border-t pt-3" : "group"}>
-    <summary className={`${summaryBase}${muted ? " text-xs text-muted-foreground" : selectable ? "" : " select-none"}`}>
-      {heading}
-    </summary>
-    {children}
-  </details>
+    <summary className={`${summaryBase}${muted ? " text-xs text-muted-foreground" : selectable ? "" : " select-none"}`}>{heading}</summary>{children}</details>
 )
 
 type FoldSection = {

@@ -1,6 +1,6 @@
-import { Tracks, Flow, Tiles, surfaceBox } from "@/components/Layout"
+import { Box, Tracks, Flow, Tiles, surfaceBox } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -44,11 +44,10 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
 }) {
   const [near, setNear] = useState(eager || !observer)
   const slotRef = useRef<HTMLDivElement | null>(null)
-  useEffect(() => {
+  useEffect(function trackCompactVisibility() {
     if (!observer) { setNear(true); return }
-    const el = slotRef.current
-    if (!el) return
-    return observer.watch(el, (visible) => setNear(visible))
+    const rowEl = slotRef.current
+    if (rowEl) return observer.watch(rowEl, (visible) => setNear(visible))
   }, [observer])
   const openNode = useCallback(() => onOpen(node.id), [onOpen, node.id])
   if (observer && !near) {
@@ -61,7 +60,7 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
   const dotTitle = muted ? pick("Maintenance", "メンテナンス", "维护中") : node.online ? pick("Online", "オンライン", "在线") : active ? pick("Offline", "オフライン", "离线") : pick("Pending", "未接続", "未接入")
   const dotCls = muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40"
 
-  return (
+  const item = (
     <div ref={slotRef} role="button" tabIndex={0} onPointerEnter={onWarmDetail} onClick={openNode} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), openNode())}
       className={cn("grid cursor-pointer items-center gap-x-3 gap-y-2 px-3.5 py-2.5 transition-colors hover:bg-accent/55", cols, offline && (muted ? "bg-maint/[0.03] hover:bg-maint/[0.06]" : "bg-danger/[0.03] hover:bg-danger/[0.06]"))}>
       <Flow split shrinkable>
@@ -89,16 +88,16 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
         {bars.traffic}
       </Tracks>
 
-      <div className="tnum hidden grid-cols-2 items-center gap-1.5 text-right text-xs font-medium lg:grid">
+      <Box className="tnum hidden grid-cols-2 items-center gap-1.5 text-right text-xs font-medium lg:grid">
         <span className="inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-foreground"><IconArrowDown className="size-3 shrink-0 text-online" />{live ? compactRate(live.net_rx) : "—"}</span>
         <span className="inline-flex items-center justify-end gap-0.5 whitespace-nowrap text-foreground/85"><IconArrowUp className="size-3 shrink-0 text-brand" />{live ? compactRate(live.net_tx) : "—"}</span>
-      </div>
+      </Box>
 
       <Flow split gap={0} className="lg:justify-end">
         {nodeUptime(node)}
         {showBilling && <div className="lg:hidden"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
       </Flow>
-      {showBilling && <div className="hidden items-center justify-end whitespace-nowrap lg:flex"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}
-    </div>
+      {showBilling && <div className="hidden items-center justify-end whitespace-nowrap lg:flex"><BillingBadges node={node} targetCurrency={targetCurrency} compact /></div>}</div>
   )
+  return item
 })

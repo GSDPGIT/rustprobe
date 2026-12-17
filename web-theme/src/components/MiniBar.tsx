@@ -1,3 +1,4 @@
+import { Box } from "@/components/Layout"
 import type { Node } from "@/lib/fleetClient"
 import { baseOf, bytes, compactBytes, FOREVER, monthUsage, percent } from "@/lib/readings"
 
@@ -26,21 +27,22 @@ export function resourceBars(node: Node, live: Node["metrics"], trafficHint?: st
     const primary = clampPct(value ?? 0)
     const tone = pickTone(primary)
     const text = label ?? (value === null ? "—" : `${value.toFixed(compact ? 0 : 1)}%`)
-    return (
-      <div title={title} className={track}>
+    const barEl = (
+      <Box title={title} className={track}>
         {extra > 0 && primary < 100 && fill(clampPct(primary + extra), "bg-brand/10 dark:bg-brand/14")}
         {fill(primary, tone.fill)}
         <span className={`${caption} ${tone.text}`}><span className="truncate">{text}</span></span>
-      </div>
+      </Box>
     )
+    return barEl
   }
 
   const used = monthUsage(node)
-  const base = baseOf(node)
+  const unitBase = baseOf(node)
   const cap = node.traffic_limit
-  const limit = cap > 0 ? compactBytes(cap, base) : FOREVER
+  const limit = cap > 0 ? compactBytes(cap, unitBase) : FOREVER
   const cached = live?.mem_cached ? ` (+${bytes(live.mem_cached)})` : ""
-  return {
+  const bars = {
     cpu: bar(live?.cpu ?? null, compact ? `CPU (${node.cpu_cores}C)` : undefined),
     memory: bar(
       live ? percent(live.mem_used, live.mem_total) : null,
@@ -52,6 +54,7 @@ export function resourceBars(node: Node, live: Node["metrics"], trafficHint?: st
       compact && live ? `${bytes(live.disk_used)} / ${bytes(live.disk_total)}` : undefined,
     ),
     traffic: bar(cap > 0 ? percent(used, cap) : null, trafficHint, 0,
-      `${compactBytes(used, base)}${compact ? "/" : " / "}${limit}`),
+      `${compactBytes(used, unitBase)}${compact ? "/" : " / "}${limit}`),
   }
+  return bars
 }

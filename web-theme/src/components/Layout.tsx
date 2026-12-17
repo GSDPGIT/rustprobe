@@ -5,12 +5,12 @@ import { cn } from "@/lib/classNames"
 
 export type { ComponentChildren }
 
-type Box = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "align" | "ref"> & {
-  className?: string
-}
+type DivProps = Omit<JSX.HTMLAttributes<HTMLDivElement>, "class" | "className" | "align" | "ref"> & { className?: string }
+
+export const Box = ({ children, ...attrs }: DivProps) => h("div", attrs, children)
 
 export const { Columns, FlexItem, Flow, Stack, Tiles, Tracks, flow, stack, tracks } = layouts(
-  ({ className, ...attrs }: Box, base, ...slots: ComponentChildren[]) =>
+  ({ className, ...attrs }: DivProps, base, ...slots: ComponentChildren[]) =>
     h("div", { className: cn(base, className), ...attrs }, ...slots),
 )
 
@@ -18,7 +18,7 @@ type Section = { space: keyof typeof spaces; key?: string; className?: string }
 export const sectionStack = ({ space, key, className }: Section, ...items: ComponentChildren[]) =>
   h("section", { key, className: cn(spaces[space], className) }, ...items)
 
-type SurfaceProps = Box & { section?: boolean; divided?: boolean }
+type SurfaceProps = DivProps & { section?: boolean; divided?: boolean }
 
 export const Surface = (props: SurfaceProps) => surfaceBox(props)
 export function surfaceBox({ section, divided, className, ...attrs }: SurfaceProps, ...slots: ComponentChildren[]) {
@@ -40,11 +40,8 @@ type MatrixProps = { columns: ComponentChildren; children: ComponentChildren; wi
 
 export const MatrixTable = ({ columns, children, wide }: MatrixProps) => (
   <table className={cn("w-full border-collapse text-xs", wide && "min-w-[780px]")}>
-    <thead>
-      <tr className="border-b border-border/80 bg-muted/35">{columns}</tr>
-    </thead>
-    <tbody className="divide-y divide-border/60">{children}</tbody>
-  </table>
+    <thead><tr className="border-b border-border/80 bg-muted/35">{columns}</tr></thead>
+    <tbody className="divide-y divide-border/60">{children}</tbody></table>
 )
 
 const actionLayout = {
@@ -54,10 +51,7 @@ const actionLayout = {
   compact: "inline-flex items-center gap-1 rounded-lg",
 }
 
-type ActionProps = Omit<JSX.IntrinsicElements["button"], "type" | "className"> & {
-  layout?: keyof typeof actionLayout
-  className?: string
-}
+type ActionProps = Omit<JSX.IntrinsicElements["button"], "type" | "className"> & { layout?: keyof typeof actionLayout; className?: string }
 
 // These controls never submit the surrounding form, even when reused in a modal.
 export const Action = (props: ActionProps) => actionButton(props)

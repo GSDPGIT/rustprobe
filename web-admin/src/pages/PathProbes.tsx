@@ -1,13 +1,10 @@
 import { Button, Card, Flow, Skeleton, Stack, Tracks, panelCard, stack } from "@/components/ui"
 import { DataGrid, TableCell, TableHead, TableRow } from "@/components/ui/DataGrid"
 import { Choice, SelectItem } from "@/components/ui/ChoiceMenu"
-import { useEffect, useRef, useState } from "react"
+import { useState, useRef, useEffect } from "react"
 import { ArrowDown, ArrowUp, Download, Network, Play, RefreshCw, X } from "lucide-react"
 import { ApiError, listPathProbeNodes, runPathProbe, type PathProbeNode } from "@/lib/controlClient"
-import {
-  addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, MAX_PATH_NODES, measurementError, movePathNode,
-  nodeLabel, pathProbePlan, targetLabel, type PathProbeAction, type PathProbeOutcome, type PathProbeStep,
-} from "@/lib/path-probes"
+import { addPathNode, executePathProbePlan, formatProbeRtt, formatProbeSpeed, MAX_PATH_NODES, measurementError, movePathNode, nodeLabel, pathProbePlan, targetLabel, type PathProbeAction, type PathProbeOutcome, type PathProbeStep } from "@/lib/path-probes"
 
 type Run = { target: string; action: PathProbeAction; plan: PathProbeStep[]; outcomes: PathProbeOutcome[] }
 type ResultKind = "download" | "latency"
@@ -41,14 +38,11 @@ function ProbeResults({ run, busy }: { run: Run; busy: boolean }) {
       {run.plan.map((step, i) => {
         const out = run.outcomes[i], m = out.kind === "result" ? out.measurement : null, st = describeOutcome(step, out)
         const sample = m?.bytes != null && m.elapsed_us != null ? `${(m.bytes / 1024 / 1024).toFixed(2)} MiB / ${(m.elapsed_us / 1_000_000).toFixed(2)} s` : "—"
-        return (
-          <TableRow key={step.path.length}>
+        return <TableRow key={step.path.length}>
             <TableCell className="min-w-36 font-medium whitespace-normal break-words" title={step.path.map((n) => n.alias).join(" → ")}>{step.path.map(nodeLabel).join(" → ")}</TableCell>
             {dl ? <><TableCell className="tnum font-medium">{m ? formatProbeSpeed(m) : "—"}</TableCell><TableCell className="tnum text-muted-foreground">{sample}</TableCell></>
               : <><TableCell className="tnum font-medium">{formatProbeRtt(m?.end_to_end_us ?? null)}</TableCell><TableCell className="tnum">{formatProbeRtt(m?.exit_rtt_us ?? null)}</TableCell></>}
-            <TableCell className={`min-w-32 whitespace-normal ${st.failed ? "text-destructive" : "text-muted-foreground"}`}>{st.text}</TableCell>
-          </TableRow>
-        )
+            <TableCell className={`min-w-32 whitespace-normal ${st.failed ? "text-destructive" : "text-muted-foreground"}`}>{st.text}</TableCell></TableRow>
       })}
     </DataGrid>,
   )
@@ -60,7 +54,7 @@ export function PathProbes() {
   const [runningKind, setRunningKind] = useState<ResultKind | null>(null), [results, setResults] = useState<Partial<Record<ResultKind, Run>>>({})
   const inFlight = useRef<AbortController | null>(null), busy = runningKind !== null
 
-  useEffect(() => {
+  useEffect(function syncProbeNodes() {
     const ctrl = new AbortController()
     listPathProbeNodes(ctrl.signal).then((ready) => {
       if (ctrl.signal.aborted) return
@@ -123,10 +117,7 @@ export function PathProbes() {
                 </ol>
               )}
               {route.length < MAX_PATH_NODES && selectable.length > 0 && (
-                <Choice
-                  align="start"
-                  label="按别名添加节点"
-                  placeholder="按别名添加节点"
+                <Choice align="start" label="按别名添加节点" placeholder="按别名添加节点"
                   value="" disabled={locked}
                   onValueChange={(v) => { const id = Number(v); if (nodesById.has(id)) setRouteIds((c) => addPathNode(c, id)) }}
                 >
@@ -136,9 +127,7 @@ export function PathProbes() {
             </fieldset>
             <fieldset disabled={locked} className="min-w-0 space-y-2.5">
               <legend className="mb-2 text-sm font-semibold">测试目标</legend>
-              <Choice
-                align="start"
-                label="测试目标"
+              <Choice align="start" label="测试目标"
                 placeholder={route.length ? "所选节点暂无可用目标" : "先添加测速节点"}
                 value={target} disabled={locked || !targets.size}
                 onValueChange={setTargetId}
@@ -156,8 +145,7 @@ export function PathProbes() {
               <Button type="button" variant="outline" disabled={!canRun(downloadPlan)} onClick={() => void launch("download", downloadPlan)}><Download /> 测试下载</Button>
             </Flow>
             <p className="text-xs leading-relaxed text-muted-foreground">选 3–4 个节点可逐段对比。从前两个节点开始，每次加一个节点，按顺序单独测试。每次下载样本最多 2 MiB，下载测速间隔至少 30 秒。</p>
-          </Stack>
-        </Card>
+          </Stack></Card>
       ),
     results.latency && <ProbeResults run={results.latency} busy={runningKind === "latency"} />,
     results.download && <ProbeResults run={results.download} busy={runningKind === "download"} />,

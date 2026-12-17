@@ -56,12 +56,9 @@ function DeployOptionList({ opts, batch = false, extra }: { opts: Options; batch
     <h3 className="text-sm font-medium">安装选项</h3>,
     extra,
     <OptionRow title="上报间隔" hint={batch ? "1–3600 秒，默认 1 秒。这一批机器都按这个间隔上报，机器多时可以调大" : <>1–3600 秒，默认 1 秒。不改动时沿用机器上原有的间隔{interval.current && <span className="tnum mt-0.5 block">当前：{interval.current} 秒</span>}</>}>
-      <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
-        <Input inputMode="numeric" value={interval.text} placeholder={String(interval.current ?? 1)} onChange={(e) => interval.set(e.target.value.replace(/\D/g, ""))} aria-label="上报间隔（秒）" className="tnum h-8 w-20 bg-background text-right" />秒
-      </span>
+      <span className="shrink-0 flex items-center gap-2 text-muted-foreground"><Input inputMode="numeric" value={interval.text} placeholder={String(interval.current ?? 1)} onChange={(e) => interval.set(e.target.value.replace(/\D/g, ""))} aria-label="上报间隔（秒）" className="tnum h-8 w-20 bg-background text-right" />秒</span>
     </OptionRow>,
-    <DeploymentToggle state={iface}
-      title="指定统计的网卡"
+    <DeploymentToggle state={iface} title="指定统计的网卡"
       hint={<>{ifNote}{iface.current !== undefined && <span className="mt-0.5 block">当前：{ifaceLabel(iface.current)}</span>}</>}
     >
       <Stack space={2.5}>
@@ -100,9 +97,7 @@ function deploymentDialog({ title, description, nestedDialog, onClose, cmd }: {
 }
 
 const optionAction = (title: ReactNode, hint: string, label: string, onClick: () => void, disabled?: boolean) =>
-  <OptionRow title={title} hint={hint}>
-    <Button variant="outline" size="sm" disabled={disabled} onClick={onClick}>{label}</Button>
-  </OptionRow>
+  <OptionRow title={title} hint={hint}><Button variant="outline" size="sm" disabled={disabled} onClick={onClick}>{label}</Button></OptionRow>
 
 const InstallCommand = (props: Options["panel"] & { command: string }) => (
   <CommandPanel title="安装命令" windows="Windows (PowerShell)" commandClass="max-h-40 min-h-24" {...props} />
@@ -121,14 +116,13 @@ export function RegisterDialog({ site, reg, onClose }: { site: string; reg: Regi
       <TextField
         hint="留空则默认命名为「节点 N」，只对新注册的节点生效；填入后会自动嵌入安装命令参数"
         {...nodeName}
-        placeholder="例如：HK-CMI-01（留空按默认编号）"
-        className="bg-background"
+        placeholder="例如：HK-CMI-01（留空按默认编号）" className="bg-background"
       />
     } />,
     open ? (
       <SettingsSection space={2.5} divided>
         <InstallCommand {...opts.panel} command={cmd} />
-        <p className="text-xs leading-relaxed text-muted-foreground">
+        <p className="leading-relaxed text-xs text-muted-foreground">
           如需给单台机器单独命名，可在上方填写「自定义节点名」生成专属命令。
           <a className="ml-1 underline underline-offset-2 hover:text-foreground" href="https://github.com/GSDPGIT/rustprobe#readme" target="_blank" rel="noreferrer">查看部署文档</a>
         </p>

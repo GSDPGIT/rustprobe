@@ -1,5 +1,5 @@
 import { Badge, Button, Columns, FlexItem, Flow, SettingsSection, Stack, flow, settingsSection } from "@/components/ui"
-import { useState } from "react"
+import { useState as useLocalState } from "react"
 import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Share2, ShieldAlert, Sparkles } from "lucide-react"
 import { copy, Segments } from "@/components/FieldKit"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
@@ -16,8 +16,7 @@ export const UptimeStrip = ({ node: { sla_30d: sla, uptime_bars: bars } }: { nod
   sla == null && !bars?.length ? null : (
     <Flow split gap={3} className="rounded-lg border bg-muted/20 px-3 py-2">
       <div className="text-xs">{metricLabel("近 30 天可用率")}
-        {sla != null && <span className={`tnum ml-2 font-semibold ${sla < 95 ? "text-over" : sla < 99 ? "text-near" : "text-foreground"}`}>{sla.toFixed(2)}%</span>}
-      </div>
+        {sla != null && <span className={`tnum ml-2 font-semibold ${sla < 95 ? "text-over" : sla < 99 ? "text-near" : "text-foreground"}`}>{sla.toFixed(2)}%</span>}</div>
       {!!bars?.length && (
         <Flow gap={0.5} title="过去 30 天每日在线健康度（右端为今日）">
           {bars.map((v, i) => <span key={i} title={v === 255 ? "未建档" : `${v}%`} className={`h-4 w-1.5 rounded-[1px] ${v === 255 ? "bg-muted-foreground/20" : v >= 99 ? "bg-emerald-500" : v >= 90 ? "bg-amber-500" : "bg-rose-500"}`} />)}
@@ -221,15 +220,14 @@ export function ContainersSection({ containers, running, total }: { containers?:
               </Stack>,
               <div className="tnum shrink-0 text-right text-[11px] text-muted-foreground">{ctr.cpu !== undefined && <div>CPU {ctr.cpu.toFixed(1)}%</div>}{ctr.mem !== undefined && ctr.mem > 0 && <div>{bytes(ctr.mem)}</div>}</div>,
             )
-          })}
-        </div>
+          })}</div>
       )}
     </SettingsSection>
   )
 }
 
 export function NodeBadgeSection({ node, site }: { node: Node; site: string }) {
-  const [scheme, setScheme] = useState<"dark" | "light">("dark")
+  const [scheme, setScheme] = useLocalState<"dark" | "light">("dark")
   const svgUrl = `${site.replace(/\/$/, "")}/api/badge/node/${node.id}.svg?theme=${scheme}`
   return settingsSection({ space: 2.5, className: "rounded-xl border bg-muted/20 p-3.5" },
     <Flow wrap split>

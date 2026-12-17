@@ -3,7 +3,7 @@ import { Choice, choices } from "@/components/ui/ChoiceMenu"
 import { ActionMenu } from "@/components/ui/AnchorPanel"
 import { Badge, Button, Input } from "@/components/ui"
 import { memo, useId, useMemo, useState, type ReactNode } from "react"
-import { Search } from "lucide-react"
+import { Search as SearchIcon } from "lucide-react"
 import { adornedInput, itemDivider, PickList, pickEntry, PickerField } from "@/components/CompletionField"
 import { CountryBadge, CountryFlag, matchIso, regionName } from "@/components/RegionFlag"
 import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/lib/fleetClient"
@@ -11,7 +11,7 @@ import { groupsOf, inGroup, selectionState, type Node, type PingTask } from "@/l
 const searchKeys = ["name", "ip", "ipv4", "ipv6", "ipv4_pin", "ipv6_pin", "country", "group"] as const
 
 function useSearchText() {
-  const [query, setQuery] = useState("")
+  const [query, setQuery] = useState<string>("")
   return { query, setQuery, needle: query.trim().toLowerCase() }
 }
 
@@ -19,10 +19,10 @@ export function useNodeScope(nodes: Node[], order = nodes) {
   const { query, setQuery, needle } = useSearchText()
   const [requested, setGroup] = useState("all")
   const { groups, options } = useMemo(() => {
-    const groups = groupsOf(nodes)
-    const entries = groups.map((g): [string, string] => [`=${g}`, g])
-    const options = groups.length ? choices([["all", "全部分组"], ...entries, ["none", "未分组"]]) : null
-    return { groups, options }
+    const list = groupsOf(nodes)
+    const entries = list.map((g): [string, string] => [`=${g}`, g])
+    const options = list.length ? choices([["all", "全部分组"], ...entries, ["none", "未分组"]]) : null
+    return { groups: list, options }
   }, [nodes])
   const valid = requested === "all" || (requested === "none" ? groups.length > 0 : groups.includes(requested.slice(1)))
   const group = valid ? requested : "all"
@@ -64,14 +64,12 @@ export const SearchBox = ({ value, onChange, className, placeholder, label, comp
     onKeyDown={compact || clear ? undefined : e => e.key === "Enter" && e.preventDefault()}
   />,
   value && clear && <button type="button" onClick={() => onChange("")} className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground" aria-label="清空搜索">{clear}</button>,
-  <Search className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />,
-  className,
+  <SearchIcon className={`pointer-events-none absolute top-1/2 ${compact ? "left-2 size-3.5" : "left-2.5 size-4"} -translate-y-1/2 text-muted-foreground`} />, className,
 )
 
 type Selection<T> = {
   chosen: ReadonlySet<number>
-  onPick: (items: T[], checked: boolean) => void
-  disabled?: boolean
+  onPick: (items: T[], checked: boolean) => void; disabled?: boolean
 }
 
 type MatrixLayout<T> = {
@@ -94,17 +92,14 @@ function CheckBoxMatrix<T extends { id: number }>({ layout, rows, filtered, tool
   const grid = filtered.map(row => (
     <label key={row.id} title={layout.caption(row)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">
       <input type="checkbox" checked={chosen.has(row.id)} disabled={disabled} onChange={e => onPick([row], e.target.checked)} className="shrink-0 accent-primary" />
-      {layout.render(row)}
-    </label>
+      {layout.render(row)}</label>
   ))
   const minHeight = minH ? `min(${minH}px, 16rem, 40dvh)` : undefined
   const measure = (el: HTMLDivElement | null) => { if (el && !minH) setMinH(el.offsetHeight) }
   return <div className="rounded-lg border">
     {flow({ wrap: true, gap: 1, className: "border-b p-2" }, toolbar, select(true, "全选"), select(false, "全不选"))}
     <div ref={minH ? undefined : measure} style={{ minHeight }} className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${layout.columns}`}>
-      {grid.length ? grid : <p className="col-span-full p-2 text-xs text-muted-foreground">{rows.length ? layout.unmatched : layout.missing}</p>}
-    </div>
-  </div>
+      {grid.length ? grid : <p className="col-span-full p-2 text-xs text-muted-foreground">{rows.length ? layout.unmatched : layout.missing}</p>}</div></div>
 }
 
 const nodeLayout: MatrixLayout<Node> = {
@@ -159,8 +154,7 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
   const hits = matchIso(needle)
   const pick = (v: string) => { onChange(v); close() }
 
-  return (
-    <PickerField compact shown={mode === "all" || mode === "search"} label="国家或地区"
+  return <PickerField compact shown={mode === "all" || mode === "search"} label="国家或地区"
       open={() => setMode("all")} close={close} collapse={() => setMode(filtering ? "paused" : "closed")}
       leading={flag && <span className={`pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 ${upper ? "" : "opacity-55"}`}><CountryFlag code={flag} className="h-3 w-[18px]" /></span>}
       aria-controls={boxId} value={value} maxLength={12}
@@ -175,7 +169,6 @@ export function CountryPicker({ value, auto, onChange }: { value: string; auto?:
     >
       <IsoMenuList id={boxId} ariaLabel="国家/地区" codes={hits} selected={upper} showAuto={!needle} autoOn={upper === ""} autoCode={auto} autoLabel={`自动识别（${auto || "无"}）`} emptyHint="未找到匹配的地区，可直接输入两字母代码" onSelect={pick} />
     </PickerField>
-  )
 }
 
 type FlagChoice = { code: string; pinned: boolean; auto?: string; onPick: (nextPin: string) => void }

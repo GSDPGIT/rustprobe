@@ -34,17 +34,12 @@ function CodeBlock({ title, lang, code, site }: { title?: string; lang?: string;
     setCopied(true)
     setTimeout(() => setCopied(false), 1800)
   }, "复制失败，请手动选中复制")
-  return (
-    <div className="overflow-hidden rounded-lg border bg-muted/40">
+  return <div className="overflow-hidden rounded-lg border bg-muted/40">
       <Flow split className="border-b bg-muted/60 px-3 py-1.5 text-xs">
         <span className="font-medium text-foreground/85">{title || lang || "命令"}</span>
-        <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copyCode}>
-          {copied ? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3.5" />}{copied ? "已复制" : "复制"}
-        </Button>
+        <Button variant="ghost" size="sm" className="h-6 gap-1 px-2 text-xs" onClick={copyCode}>{copied ? <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="size-3.5" />}{copied ? "已复制" : "复制"}</Button>
       </Flow>
-      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-foreground"><code>{rendered}</code></pre>
-    </div>
-  )
+      <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed text-foreground"><code>{rendered}</code></pre></div>
 }
 
 function CalloutBlock({ tone, title, text }: { tone: "tip" | "warning" | "info"; title: string; text: string }) {
@@ -90,8 +85,7 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
         <div className="text-[11px] text-muted-foreground">{label}</div>
         <div className="truncate text-sm font-medium">{target.shortTitle}</div>
       </FlexItem>
-      {!previous && <ArrowRight className={icon} />}
-    </button>
+      {!previous && <ArrowRight className={icon} />}</button>
   }
 
   const renderBlock = (b: GuideBlock, idx: number) => {
@@ -171,8 +165,7 @@ export default function Guide({ site, role, go }: { site: string; role: UserRole
               </Stack>
             ))}
           </Stack>
-        )}
-      </aside>
+        )}</aside>
 
       <Stack className="min-w-0 flex-1">
         {panelCard({ className: "gap-0 py-0" },

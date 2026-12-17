@@ -1,5 +1,5 @@
 import { h } from "preact"
-import { drawing, type ComponentChildren } from "./Layout"
+import { Box, drawing, type ComponentChildren } from "./Layout"
 import type { EditionStyle } from "@/lib/collection"
 import type { Node } from "@/lib/fleetClient"
 import { EdgeTelemetryPills, TempBadge, WorkloadBadges } from "./NodeSignals"
@@ -8,8 +8,7 @@ import "./edition.css"
 
 type Metric = { label: string; value: number | null }
 type PanelProps = {
-  design: EditionStyle
-  node: Node
+  design: EditionStyle; node: Node
   metrics: readonly Metric[]
   language: string
   activity: string
@@ -67,14 +66,14 @@ function Readouts({ design, metrics }: Pick<PanelProps, "design" | "metrics">) {
   return <dl className="rp-readouts">
     {metrics.map(({ label, value }) => {
       const amount = Math.max(0, Math.min(100, value ?? 0))
-      return <div key={label} className="rp-reading">
+      return <Box key={label} className="rp-reading">
         <dt>{label}</dt>
         <dd>
           {curved && <Dial arc={design === "meridian"} value={amount} />}
           <strong>{ratio(value)}</strong>
           {!curved && <span className="rp-scale" aria-hidden="true"><i style={{ width: amount + "%" }} /></span>}
         </dd>
-      </div>
+      </Box>
     })}
   </dl>
 }
@@ -108,16 +107,14 @@ export function EditionPanel(props: PanelProps) {
         <WorkloadBadges node={node} />,
         <EdgeTelemetryPills node={node} />,
         props.notes,
-      )}
-    </header>
+      )}</header>
     <section className={"rp-instruments" + dim}>
       <Readouts design={design} metrics={metrics} />
       {band("transfer",
         <span><b>↓</b>{live ? rate(live.net_rx) : "—"}</span>,
         <span><b>↑</b>{live ? rate(live.net_tx) : "—"}</span>,
         <span>{en ? "Month" : ja ? "今月" : "本月"} {props.usage}</span>,
-      )}
-    </section>
+      )}</section>
     <section className={"rp-history" + dim}>{props.telemetry}</section>
     {props.billing && <footer className="rp-invoice">{props.billing}</footer>}
     {props.mask}

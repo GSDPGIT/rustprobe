@@ -1,7 +1,2 @@
-export function cn(...classes: (string | false | null | undefined)[]): string {
-  let out = ""
-  for (const token of classes) {
-    if (token) out += out ? " " + token : token
-  }
-  return out
-}
+export const cn = (...parts: (string | false | null | undefined)[]): string =>
+  parts.filter(Boolean).join(" ")

@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react"
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, CheckIcon } from "lucide-react"
 import { Select as RadixSelect } from "radix-ui"
 import { iconRules, focusRing, floatingMotion, cn } from "@/lib/mergeClasses"
 
@@ -52,21 +52,14 @@ const scrollButton = (up: boolean) => {
 const scrollUp = scrollButton(true)
 const scrollDown = scrollButton(false)
 const selectionMark = (
-  <span data-slot="select-item-indicator" className="absolute right-2 flex size-3.5 items-center justify-center">
-    <RadixSelect.ItemIndicator><CheckIcon className="size-4" /></RadixSelect.ItemIndicator>
-  </span>
+  <span data-slot="select-item-indicator" className="absolute right-2 flex size-3.5 items-center justify-center"><RadixSelect.ItemIndicator><CheckIcon className="size-4" /></RadixSelect.ItemIndicator></span>
 )
 
 export const Choice = ({
   label, triggerClass = "w-full", placeholder, display, align, children, ...props
 }: ChoiceProps) => (
   <RadixSelect.Root data-slot="select" {...props}>
-    <RadixSelect.Trigger
-      data-slot="select-trigger"
-      data-size="default"
-      aria-label={label}
-      className={cn(TRIGGER_CLS, triggerClass)}
-    >
+    <RadixSelect.Trigger data-slot="select-trigger" data-size="default" aria-label={label} className={cn(TRIGGER_CLS, triggerClass)}>
       <RadixSelect.Value data-slot="select-value" placeholder={placeholder}>{display}</RadixSelect.Value>
       {triggerIcon}
     </RadixSelect.Trigger>
@@ -76,17 +69,9 @@ export const Choice = ({
 
 const SelectContent = ({ children, align = "center" }: Pick<ChoiceProps, "children" | "align">) => (
   <RadixSelect.Portal>
-    <RadixSelect.Content
-      data-slot="select-content"
-      position="popper" align={align}
-      className={cn(CONTENT_CLS, POPPER_SHIFT)}
-    >
+    <RadixSelect.Content data-slot="select-content" position="popper" align={align} className={cn(CONTENT_CLS, POPPER_SHIFT)}>
       {scrollUp}
-      <RadixSelect.Viewport
-        className="p-1 h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1"
-      >
-        {children}
-      </RadixSelect.Viewport>
+      <RadixSelect.Viewport className="p-1 h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)] scroll-my-1">{children}</RadixSelect.Viewport>
       {scrollDown}
     </RadixSelect.Content>
   </RadixSelect.Portal>

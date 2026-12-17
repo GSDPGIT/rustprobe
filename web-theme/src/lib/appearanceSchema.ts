@@ -33,7 +33,7 @@ export const LAYOUTS: readonly LayoutMeta[] = [
   { id: "glass", name: "液态玻璃", enName: "Liquid Glass", desc: "极光磨砂质感 · 大字号发丝条" },
   { id: "editorial", name: "瑞士网格", enName: "Linear Editorial", desc: "零阴影 1px 分割 · 瑞士排版网格" },
   { id: "quitaview", name: "QUITAVIEW", enName: "QuitaView", desc: "原生黑曜石面板 · 双栏额度卡 + 荧光进度条" },
-] as const
+]
 
 export const LAYOUT_IDS = new Set<string>([...legacyLayouts, ...STUDIO_SKIN_IDS])
 export const PALETTE_IDS = new Set<string>(paletteIds)
@@ -107,7 +107,7 @@ export const SKINS: readonly SkinMeta[] = [
   { id: "bento", swatch: ["#f7f3eb", "#d97745", "#5a8f69"] },
   { id: "obsidian", swatch: ["#0d0d10", "#d4af37", "#f5d77f"] },
   { id: "lumina", swatch: ["#f5f7fb", "#3b82f6", "#a855f7"] },
-] as const
+]
 
 
 export const LEGACY_SKIN_MAP: Record<SkinId, { layout: LayoutId; palette: PaletteId }> = {
@@ -133,11 +133,7 @@ export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId):
   return "rustprobe"
 }
 
-import {
-  isValidWallpaperUrl,
-  MAX_CUSTOM_CSS_LEN,
-  sanitizeCustomCss,
-} from "../../../web-shared/themeSafety.ts"
+import { isValidWallpaperUrl, MAX_CUSTOM_CSS_LEN, sanitizeCustomCss } from "../../../web-shared/themeSafety.ts"
 export { isValidWallpaperUrl, MAX_CUSTOM_CSS_LEN, sanitizeCustomCss }
 
 const VIEWS = new Set<string>(viewModes)
@@ -161,9 +157,7 @@ export const DEFAULT_CONFIG = {
   layout: "s317" as LayoutId,
   palette: "p1" as PaletteId,
   skin: "rustprobe" as SkinId,
-  show_summary: true,
-  default_view: "grid" as ViewMode,
-  show_billing: true,
+  show_summary: true, default_view: "grid" as ViewMode, show_billing: true,
   card_show_routes: false,
   card_show_unlocks: false,
   target_currency: "CNY" as TargetCurrency,
@@ -178,8 +172,7 @@ export const DEFAULT_CONFIG = {
   sla_strip_bars: 30,
   hover_enabled: true,
   ...hoverSections,
-  notice: "",
-  wallpaper_url: "",
+  notice: "", wallpaper_url: "",
   wallpaper_blur: 16,
   card_opacity: 0.82,
   custom_css: "",
@@ -221,7 +214,7 @@ function pickNonEmptyString(val: unknown, fallback: string): string {
   return trimmed ? trimmed : fallback
 }
 
-export function normalizeConfig(saved: Record<string, unknown>): ThemeConfig {
+export function normalizeConfig(saved: Readonly<Record<string, unknown>>): ThemeConfig {
   const rawWp = typeof saved.wallpaper_url === "string" ? saved.wallpaper_url.trim() : ""
   const explicitLayout = selected<LayoutId>(saved.layout, LAYOUT_IDS)
   const legacy = selected<SkinId>(saved.skin, SKIN_IDS)

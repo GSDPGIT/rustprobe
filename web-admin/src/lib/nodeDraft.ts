@@ -33,10 +33,9 @@ function directFields(source: Direct, saving = false): Direct {
 
 // Keep live telemetry and hardware reports out of the editable snapshot.
 export function editNode(node: Node) {
-  const months = cycleMonths(node.billing_cycle)
+  const periodMonths = cycleMonths(node.billing_cycle)
   const baseline = counterSnapshot(node, node.traffic_base)
-  return {
-    name: node.name,
+  return { name: node.name,
     ...directFields(node),
     notify: node.notify,
     mute_until: node.mute_until,
@@ -50,8 +49,8 @@ export function editNode(node: Node) {
     timeStr: clockTime(node.traffic_reset_time ?? 0),
     priceStr: node.price > 0 ? String(node.price) : "",
     expires_at: node.expires_at,
-    unitKind: months === 0 ? "once" : months % 12 ? "months" : "years",
-    unitQty: String(months % 12 ? months : months / 12 || 1),
+    unitKind: periodMonths === 0 ? "once" : periodMonths % 12 ? "months" : "years",
+    unitQty: String(periodMonths % 12 ? periodMonths : periodMonths / 12 || 1),
   }
 }
 
@@ -80,16 +79,14 @@ export function prepareNode(node: Node, form: NodeDraft): NodeSave {
   }
   const cycle = form.unitKind === "once" ? "once" : renewalMonths(form) + "m"
   const unit = gbOf(form.traffic_base)
-  const patch = changes(node, {
-    name,
+  const patch = changes(node, { name,
     ...directFields(form, true),
     traffic_limit: Math.round(Number(form.limitStr) * unit),
     traffic_reset_day: day,
     traffic_reset_time: clockSeconds(form.timeStr),
     price: Math.max(0, Number(form.priceStr) || 0),
     billing_cycle: cycleMonths(cycle) === cycleMonths(node.billing_cycle) ? node.billing_cycle : cycle,
-    expires_at: form.expires_at || null,
-    notify: Boolean(form.notify),
+    expires_at: form.expires_at || null, notify: Boolean(form.notify),
     mute_until: form.mute_until ?? 0,
     country_pin: form.country_pin?.trim().toUpperCase() ?? "",
   })

@@ -1,5 +1,5 @@
 import { useSearchText, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
-import { Action, type ComponentChildren } from "@/components/Layout"
+import { Action, Box, type ComponentChildren } from "@/components/Layout"
 import { resolveStudioSkin, STUDIO_SKINS, type LayoutId, type StudioSkinDef } from "@/lib/appearanceSchema"
 import { EDITIONS } from "@/lib/collection"
 import { IconPalette, IconX } from "@/components/Glyphs"
@@ -42,8 +42,7 @@ function SampleTile({ skin }: { skin: StudioSkinDef }) {
       <path d="M11 33Q18 39 25 32T39 30T53 25T66 27" stroke={ink} stroke-width="2" />
     : [3, 7, 5, 9, 13, 6, 8, 12, 10, 17, 6, 12, 8, 4].map((v, i) =>
       <path key={i} d={`M${12+i*4} 39v-${v}`} stroke={i % 4 === 0 ? detail : ink} stroke-width="2.5" stroke-linecap={skin.sharp ? "butt" : "round"} />
-    )}
-  </svg>
+    )}</svg>
 }
 
 export function SkinDrawerTrigger({ activeLayout, open, onToggle }: { activeLayout: LayoutId; open: boolean; onToggle: () => void }) {
@@ -84,7 +83,7 @@ export function SkinDrawerPanel(props: DrawerProps) {
         .some(field => field.toLowerCase().includes(term)))
   }, [filter, term])
 
-  useEffect(() => {
+  useEffect(function trapDrawerFocus() {
     const drawer = panel.current
     if (!open || !drawer) return
     const origin = document.activeElement
@@ -103,11 +102,12 @@ export function SkinDrawerPanel(props: DrawerProps) {
       }
     }
     document.addEventListener("keydown", keyAction)
-    return () => {
+    const restore = () => {
       document.removeEventListener("keydown", keyAction)
       document.body.style.overflow = previousOverflow
       if (origin instanceof HTMLElement) origin.focus({ preventScroll: true })
     }
+    return restore
   }, [open, setOpen])
 
   if (!open) return null
@@ -131,29 +131,28 @@ export function SkinDrawerPanel(props: DrawerProps) {
           <h2>{label("皮肤库", "Themes", "テーマ")} <span>{library.length}</span></h2>)}
         <Action aria-label={label("收起皮肤栏", "Close theme drawer", "閉じる")} onClick={() => setOpen(false)}>
           <IconX className="size-4" />
-        </Action>
-      </header>
-      <div className="rp-active-skin">
+        </Action></header>
+      <Box className="rp-active-skin">
         <SampleTile skin={current} />
         {caption(label("当前皮肤", "Current", "適用中"), <strong>{en ? current.nameEn : current.shortName}</strong>)}
         <Action title={label("上一套皮肤", "Previous theme", "前のテーマ")} onClick={() => cycle(-1)}>←</Action>
         <Action title={label("下一套皮肤", "Next theme", "次のテーマ")} onClick={() => cycle(1)}>→</Action>
-      </div>
-      <div className="rp-density" role="group" aria-label={label("卡片密度", "Card density", "カード密度")}>
+      </Box>
+      <Box className="rp-density" role="group" aria-label={label("卡片密度", "Card density", "カード密度")}>
         <span>{label("卡片密度", "Density", "密度")}</span>
         {spacing("comfortable", label("舒适", "Roomy", "ゆったり"))}
         {spacing("standard", label("标准", "Normal", "標準"))}
         {spacing("compact", label("紧凑", "Dense", "コンパクト"))}
-      </div>
-      <div className="rp-library-tools">
+      </Box>
+      <Box className="rp-library-tools">
         <input type="search" value={query} aria-label={hint} placeholder={hint}
           onInput={event => setQuery(event.currentTarget.value)} />
-        <div>
+        <Box>
           {groups.map((key, i) => <Action key={key} aria-pressed={filter === key}
             onClick={() => setFilter(key)}>{labels[i]} <span>{counts[i]}</span></Action>)}
-        </div>
-      </div>
-      <div className="rp-library-list">
+        </Box>
+      </Box>
+      <Box className="rp-library-list">
         {choices.map(item => {
           const preview = resolveStudioSkin(item.id, item.defaultDark) ?? item
           const name = en ? item.nameEn : item.shortName
@@ -166,14 +165,12 @@ export function SkinDrawerPanel(props: DrawerProps) {
                 {item.id === defaultLayout && <em>{label("默认", "Default", "既定")}</em>}
                 {editions.has(item.id) && <em>{label("新", "New", "新着")}</em>}
               </strong>
-              <small>{description}</small>
-            </span>
+              <small>{description}</small></span>
             <span className="rp-option-mark">{current.id === item.id ? "✓" : item.defaultDark ? "◐" : "○"}</span>
           </Action>
         })}
         {!choices.length && <p role="status">{label("没有匹配的皮肤", "No matching themes", "該当するテーマはありません")}</p>}
-      </div>
-      {isCustom && <Action className="rp-reset" onClick={onReset}>{t("skinReset")}</Action>}
-    </aside>
+      </Box>
+      {isCustom && <Action className="rp-reset" onClick={onReset}>{t("skinReset")}</Action>}</aside>
   </>
 }

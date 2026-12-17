@@ -5,17 +5,11 @@ import { assignment, changeSelection, matchingIds, withArrivals } from "./fleetH
 // additionally tracks arrivals and the original set for diff-based saves.
 export function useSelection(initial?: () => number[]) {
   const [chosen, setChosen] = useState(() => new Set(initial?.()))
-  const toggle = useCallback((rows: Parameters<typeof changeSelection>[1], on: boolean) => {
-    setChosen(prev => changeSelection(prev, rows, on))
-  }, [])
+  const toggle = useCallback((rows: Parameters<typeof changeSelection>[1], on: boolean) => setChosen(prev => changeSelection(prev, rows, on)), [])
   return { chosen, toggle, replace: (ids?: number[]) => setChosen(new Set(ids)) }
 }
 
-export function useAssignment<T extends { id: number }>(
-  rows: T[],
-  initial: () => number[],
-  autoJoin?: boolean,
-) {
+export function useAssignment<T extends { id: number }>(rows: T[], initial: () => number[], autoJoin?: boolean) {
   const [state, setState] = useState(() => assignment(initial(), autoJoin === undefined ? undefined : rows))
   const current = useMemo(() => withArrivals(state, rows, Boolean(autoJoin)), [state, rows, autoJoin])
   if (current !== state) setState(current)
@@ -27,8 +21,7 @@ export function useAssignment<T extends { id: number }>(
     setState((prev) => {
       const chosen = changeSelection(prev.chosen, subset, on)
       return chosen === prev.chosen ? prev : { ...prev, chosen }
-    })
-  }, [])
+    }) }, [])
   const select = (items: number[]) => setState((prev) => ({ ...prev, chosen: new Set(items) }))
   return { base, chosen, ids, toggle, select }
 }

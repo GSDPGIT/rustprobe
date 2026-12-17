@@ -1,7 +1,7 @@
 import { wholeIn } from "./textInput.ts"
 import { showFailure, savedNotice } from "./useDialogSave.ts"
 import { whileVisible } from "../../../web-shared/viewport.ts"
-import { useEffect, useState } from "react"
+import { useState, useEffect } from "react"
 import { useResource, useLoadFailure } from "./useCollection.ts"
 import { api } from "./http.ts"
 
@@ -87,8 +87,7 @@ const loadSettings = () => api<Settings>("/settings")
 
 const DERIVED_KEYS = [
   "your_address", "timezone_offset", "backup_last_at", "backup_last_success_at",
-  "backup_last_status", "backup_last_filename", "backup_last_sha256", "backup_last_target",
-] as const
+  "backup_last_status", "backup_last_filename", "backup_last_sha256", "backup_last_target"] as const
 
 export const writeSettings = (patch: Record<string, string>) =>
   api("/settings", { method: "PUT", body: JSON.stringify(patch) })
@@ -153,13 +152,13 @@ export function useFleetSettings(enabled: boolean) {
   const key = enabled ? data?.key ?? "" : ""
   const left = key && data ? Math.max(0, data.until - seconds()) : 0
   const running = left > 0
-  useEffect(() => {
+  useEffect(function tickCountdown() {
     if (!running) return
     return whileVisible(() => {
-      const update = () => tick(seconds())
-      update()
-      const timer = setInterval(update, 1000)
-      return () => clearInterval(timer)
+      const syncClock = () => tick(seconds())
+      syncClock()
+      const timerId = setInterval(syncClock, 1000)
+      return () => clearInterval(timerId)
     }).dispose
   }, [running])
 

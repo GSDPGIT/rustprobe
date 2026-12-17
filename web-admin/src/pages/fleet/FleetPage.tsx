@@ -1,12 +1,8 @@
-import {
-  savedNotice, showFailure, toast, useConfirmDelete,
-  useCallback, useDialogSave, useEffect, useLayoutEffect, useMemo, useRef,
-  useResource, useSelection, useState,
-} from "@/lib/editor"
+import { savedNotice, showFailure, toast, useConfirmDelete, useCallback, useDialogSave, useEffect, useLayoutEffect, useMemo, useRef, useResource, useSelection, useState } from "@/lib/editor"
 import { Flow, flow, stack } from "@/components/ui/layout"
 import { DataGrid, TableHead } from "@/components/ui/DataGrid"
 import { Button, Card } from "@/components/ui"
-import { flushSync } from "react-dom"
+import { flushSync as syncDom } from "react-dom"
 import { onWindow, watchFullDocument } from "../../../../web-shared/viewport"
 import { ArrowDownAZ, Bell, BellOff, CreditCard, Eye, EyeOff, FolderInput, Layers, Link2, Plus, Server, ShieldCheck, Sparkles, Trash2, Wrench, X } from "lucide-react"
 import { buttonProps } from "@/components/ui/ActionButton"
@@ -86,9 +82,9 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const { data: fx } = useResource(fetchFxRates)
 
   const scrollPendingRef = useRef<{ id: number; group?: string } | null>(null)
-  const drag = useDragOrder(nodes, "nodes", refresh)
+  const reorder = useDragOrder(nodes, "nodes", refresh)
 
-  const scope = useNodeScope(nodes, drag.order)
+  const scope = useNodeScope(nodes, reorder.order)
   const { visible: byGroup, groups, query, group, setQuery, setGroup } = scope
   const stats = useMemo(() => summarizeFleet(nodes, thresholds), [nodes, thresholds])
   const curBucket = ATTENTION_FILTERS.find((f) => f.key === badgeKey)
@@ -115,7 +111,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const [pendingFonts, setPendingFonts] = useState(() =>
     document.fonts.size || !nodes.some(node => node.addresses?.length) ? document.fonts.ready : null)
   useEffect(() => { void pendingFonts?.then(() => setPendingFonts(null)) }, [pendingFonts])
-  useEffect(() => watchFullDocument(value => flushSync(() => setFullTable(value))), [])
+  useEffect(() => watchFullDocument(value => syncDom(() => setFullTable(value))), [])
 
   const viewport = large ? innerHeight : 0
   const [fleetWindow] = useState(createFleetWindow)
@@ -123,17 +119,17 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     [fleetWindow, large, visible, viewport, pendingFonts])
   // The normal view is already in rank order. Only filtered rows or
   // pending selections need a reverse lookup in the complete list.
-  const needRanks = visible !== drag.order || rawPicked.size !== 0
+  const needRanks = visible !== reorder.order || rawPicked.size !== 0
   const rankMap = useMemo(() => needRanks
-    ? drag.ids.reduce((ranks, id, i) => ranks.set(id, i + 1), new Map<number, number>())
-    : null, [drag.ids, needRanks])
+    ? reorder.ids.reduce((ranks, id, i) => ranks.set(id, i + 1), new Map<number, number>())
+    : null, [reorder.ids, needRanks])
   const chosenIds = useMemo(() => [...rawPicked].filter(id => rankMap?.has(id)), [rawPicked, rankMap])
-  const visIds = useMemo(() => visible === drag.order ? drag.ids : visible.map(n => n.id), [visible, drag.order, drag.ids])
+  const visIds = useMemo(() => visible === reorder.order ? reorder.ids : visible.map(n => n.id), [visible, reorder.order, reorder.ids])
   const selection = selectionState(visible, rawPicked)
   const masterCheck = useCallback((input: HTMLInputElement | null) => {
     if (input) input.indeterminate = selection === "partial"
   }, [selection])
-  useEffect(() => {
+  useEffect(function scrollToPendingNode() {
     const tgt = scrollPendingRef.current
     if (!tgt) return
     const n = nodes.find((x) => x.id === tgt.id)
@@ -154,8 +150,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     }
   }
   const frozenCols = filtering ? colSnap : null
-  useEffect(() => {
-    if (!frozenCols) return
+  useEffect(function releaseFrozenColumns() {
     const w0 = innerWidth
     return onWindow("resize", () => { if (innerWidth !== w0) setColSnap(null) })
   }, [frozenCols])
@@ -173,8 +168,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     } catch (e) { showFailure(e) }
   }
 
-  const grip = (id: number) => drag.handle(id, filtering ? notifyLocked : undefined)
-  const context = { drag, grip, nodes, visIds, updateNode, pick }
+  const grip = (id: number) => reorder.handle(id, filtering ? notifyLocked : undefined)
+  const context = { reorder, grip, nodes, visIds, updateNode, pick }
   const ctxRef = useRef(context)
   useLayoutEffect(() => { ctxRef.current = context })
 
@@ -183,7 +178,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       onPointerDown: e => ctxRef.current.grip(id).onPointerDown(e),
       onKeyDown: e => ctxRef.current.grip(id).onKeyDown(e),
     }),
-    changeRank: (id, rank) => ctxRef.current.drag.move(id, rank, tableBody()),
+    changeRank: (id, rank) => ctxRef.current.reorder.move(id, rank, tableBody()),
     triggerAction: (kind, id) => {
       const node = ctxRef.current.nodes.find(n => n.id === id)
       if (!node) return
@@ -215,18 +210,16 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const doAlphaSort = async () => {
     closePanel()
     const tbody = tableBody()
-    const prev = drag.ids
-    if (!(await drag.arrange(byName(drag.order).map((n) => n.id), tbody))) return
-    toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => drag.arrange(keepOrder(prev, ctxRef.current.drag.order).map((n) => n.id), tbody) } })
+    const prev = reorder.ids
+    if (!(await reorder.arrange(byName(reorder.order).map((n) => n.id), tbody))) return
+    toast.success("已按名称排序", { duration: 15_000, action: { label: "撤销", onClick: () => reorder.arrange(keepOrder(prev, ctxRef.current.reorder.order).map((n) => n.id), tbody) } })
   }
 
   const closeBatch = () => setBatchDlg(null)
   const finishBatch = () => { closeBatch(); refresh() }
   const batchForm = { ids: chosenIds, onClose: closeBatch, onDone: finishBatch }
   const batchButton = (Icon: typeof Eye, label: string, onClick: () => void, danger = false) => (
-    <Button size="xs" variant={danger ? "destructive" : "outline"} disabled={batchRunning} onClick={onClick}>
-      <Icon className="size-3.5" /> {label}
-    </Button>
+    <Button size="xs" variant={danger ? "destructive" : "outline"} disabled={batchRunning} onClick={onClick}><Icon className="size-3.5" /> {label}</Button>
   )
   const visibility = (on: boolean) => runBatch(
     { ids: chosenIds, action: "set_public", public: on }, `已将 ${chosenIds.length} 台设为${on ? "公开" : "私有"}`,
@@ -250,8 +243,8 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
   const pickedNames = picked.length > 4 ? `${names} 等 ${picked.length} 台` : names
 
   // Modal and request state changes do not invalidate the entire slot list.
-  const { rowClass, activeId } = drag
-  const totalCount = drag.ids.length
+  const { rowClass, activeId } = reorder
+  const totalCount = reorder.ids.length
   const appearance = useMemo(() => fleetRows(rowClass), [rowClass])
   const policy = useMemo(() => ({
     totalCount, thresholds, filtering, access, handlers,
@@ -263,16 +256,14 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     />
   )), [visible, rankMap, slots, fullTable, rawPicked, activeId, appearance])
 
-  const sortName = () => inNameOrder(drag.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" })
+  const sortName = () => inNameOrder(reorder.order) ? toast("已经是按名称排的顺序") : show({ kind: "sort" })
   const toggleFilter = (key: string) => {
     snapshotColumns()
     setBadgeKey(key === badgeKey ? "all" : key)
   }
   const nameColumn = isAdmin && nodes.length > 1 ? (
     <button type="button" className="-mx-1 inline-flex items-center gap-1 rounded px-1 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-      title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={sortName}>
-      名称 <ArrowDownAZ className="size-3.5" />
-    </button>
+      title={groups.length ? "按分组名、再按名称排序" : "按名称排序"} onClick={sortName}>名称 <ArrowDownAZ className="size-3.5" /></button>
   ) : "名称"
   const headers: [string, React.ReactNode, string?][] = [
     ["w-[19%]", nameColumn],
@@ -321,7 +312,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
       <Flow wrap role="region" aria-label="批量操作栏" gap={1.5} className="fixed inset-x-4 bottom-4 z-30 mx-auto w-fit max-w-full rounded-xl border bg-background/95 px-3 py-2 shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-3 duration-150 dark:border-white/15">
         <span className="tnum px-1.5 text-xs font-medium">已选 {chosenIds.length} 台</span>
         <Button size="xs" variant="ghost" onClick={() => unpick()} title="取消选择" className="text-muted-foreground"><X className="size-3.5" /> 取消</Button>
-        <span className="mx-0.5 h-4 w-px bg-border" />
+        <span className="h-4 w-px bg-border mx-0.5" />
         {isAdmin && (
           <>
             {batchButton(Eye, "公开", () => visibility(true))}
@@ -366,7 +357,7 @@ export function FleetPage({ nodes, refresh, site, refusal, role = "admin" }: { n
     panel?.kind === "add" && editorPanel(m => <m.CreateNode onClose={closePanel} onSaved={(id) => { scrollPendingRef.current = { id }; refresh() }} />),
     panel?.kind === "edit" && editorPanel(m => <m.NodeForm node={panel.node} nodes={nodes} onClose={closePanel} onSaved={(g) => focusNode(panel.node.id, g)} />),
     panel?.kind === "sort" && editorPanel(m => <m.ConfirmDialog title="按名称重新排序？" description={`全部 ${nodes.length} 台节点将${groups.length ? "先按分组名、组内再按名称" : "按名称"}重排${groups.length ? "，未分组的排在最后" : ""}。当前的顺序会被替换，公开页同步变化；排序后 15 秒内可在提示里撤销。`} confirmLabel="排序" onClose={closePanel} onConfirm={() => void doAlphaSort()} />),
-    panel?.kind === "groups" && editorPanel(m => <m.GroupDialog nodes={drag.order} onClose={closePanel} onSaved={focusNode} />),
+    panel?.kind === "groups" && editorPanel(m => <m.GroupDialog nodes={reorder.order} onClose={closePanel} onSaved={focusNode} />),
     panel?.kind === "register" && setupPanel(m => <m.RegisterDialog site={site} reg={regWin} onClose={() => { closePanel(); refresh() }} />),
     panel?.kind === "install" && setupPanel(m => <m.InstallDialog key={panel.node.id} node={panel.node} site={site} onClose={closePanel} onRotated={refresh} />),
     delTarget && (

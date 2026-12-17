@@ -13,7 +13,7 @@ export type BatchForm = Pick<BatchNodesRequest, "ids"> & {
 }
 
 export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
-  const [cycle, setCycle] = useState("monthly")
+  const [cycle, setCycle] = useState<string>("monthly")
   const currency = useTextField("结算币种", "CNY", 3)
   const formSave = useFormSave(onDone, (commit) => {
     const iso = currency.text.toUpperCase()
@@ -31,12 +31,7 @@ export function BatchBillingModal({ ids, onClose, onDone }: BatchForm) {
         <ChoiceField label="计费周期" value={cycle} onValueChange={setCycle}>
           {billingItems}
         </ChoiceField>
-        <LiteralField
-          {...currency.input}
-          hint="如 CNY、USD、EUR、HKD、JPY"
-          styleKey="upper"
-          placeholder="CNY"
-        />
+        <LiteralField {...currency.input} hint="如 CNY、USD、EUR、HKD、JPY" styleKey="upper" placeholder="CNY" />
       </Columns>
   )
 }
@@ -75,16 +70,12 @@ export function BatchPingBindModal({ ids, onClose, onDone }: BatchForm) {
           : !tasks.length ? <p className="py-6 text-center text-xs text-muted-foreground">暂无可用探测任务，请先在「网络拨测」中添加</p>
           : tasks.map((t) => {
             const on = picked.has(t.id)
-            return (
-              <label key={t.id} className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${on ? "border-primary/40 bg-primary/8" : "border-transparent hover:bg-muted/50"}`}>
+            return <label key={t.id} className={`flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${on ? "border-primary/40 bg-primary/8" : "border-transparent hover:bg-muted/50"}`}>
                 <span className="flex min-w-0 items-center gap-2">
                   <input type="checkbox" checked={on} onChange={e => toggle([t], e.currentTarget.checked)} className="size-3.5 accent-primary" />
                   <span className="truncate font-medium text-foreground">{t.name}</span>
-                  <Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge>
-                </span>
-                <span className="tnum shrink-0 font-mono text-[11px] text-muted-foreground">{t.target}</span>
-              </label>
-            )
+                  <Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge></span>
+                <span className="tnum shrink-0 font-mono text-[11px] text-muted-foreground">{t.target}</span></label>
           })}
       </Stack>
     </>)

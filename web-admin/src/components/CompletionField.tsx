@@ -1,7 +1,7 @@
 import { AnchorPanel } from "@/components/ui/AnchorPanel"
 import { Input } from "@/components/ui"
 import { createElement, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
-import { Check, ChevronDown } from "lucide-react"
+import { ChevronDown, Check } from "lucide-react"
 import { zoneNames, zoneOffset } from "@/lib/displayUnits"
 
 type ListProps = React.PropsWithChildren<{ id?: string; label: string; compact?: boolean }>
@@ -32,9 +32,7 @@ const preventFocus = (event: { preventDefault: () => void }) => event.preventDef
 // Position decorations relative to the actual input, not the surrounding label.
 export function adornedInput(control: React.ReactElement, trailing?: React.ReactNode,
   leading?: React.ReactNode, className?: string) {
-  return <div className={className ? `relative ${className}` : "relative"}>
-    {leading}{control}{trailing}
-  </div>
+  return <div className={className ? `relative ${className}` : "relative"}>{leading}{control}{trailing}</div>
 }
 
 // Input and disclosure share an anchor: moving between them must not dismiss
@@ -105,8 +103,7 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
     }
   }
 
-  return (
-    <PickerField shown={shown} label={p.label} open={openList} close={dismiss}
+  return <PickerField shown={shown} label={p.label} open={openList} close={dismiss}
       aria-controls={menuId} aria-autocomplete="list"
       aria-activedescendant={shown && rows[active] ? `${menuId}-${active}` : undefined}
       maxLength={p.maxLength} value={p.value} placeholder={p.empty} className="pr-9"
@@ -126,13 +123,11 @@ export function SuggestInput(p: { options: () => Candidate[]; empty: string; lab
             },
               <span className={`truncate ${opt.value ? "" : "text-muted-foreground"}`}>{opt.value || p.empty}</span>,
               opt.note && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{opt.note}</span>,
-            )}
-          </div>
+            )}</div>
         ))}
         {novel && p.fresh && <p className="px-2 py-1.5 text-xs text-muted-foreground">{p.fresh(clean)}</p>}
       </PickList>
     </PickerField>
-  )
 }
 
 export const ZoneInput = ({ zones, empty, value, onChange }: { zones: string[]; empty: string; value: string; onChange: (value: string) => void }) => (

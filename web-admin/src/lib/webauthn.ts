@@ -10,9 +10,9 @@ export function toBase64Url(input: ArrayBuffer | Uint8Array): string {
 export function fromBase64Url(b64url: string): Uint8Array<ArrayBuffer> {
   const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4)
   const binary = atob(padded)
-  const out = new Uint8Array(new ArrayBuffer(binary.length))
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
+  const decoded = new Uint8Array(new ArrayBuffer(binary.length))
+  for (let i = 0; i < binary.length; i++) decoded[i] = binary.charCodeAt(i)
+  return decoded
 }
 
 export const passkeySupported = (): boolean =>
@@ -75,9 +75,7 @@ export async function loginWithPasskey(): Promise<void> {
     },
   }))
   const resp = cred.response as AuthenticatorAssertionResponse
-  await api("/auth/passkey/login/finish", {
-    method: "POST",
-    body: JSON.stringify({
+  await api("/auth/passkey/login/finish", { method: "POST", body: JSON.stringify({
       credential_id: toBase64Url(cred.rawId),
       authenticator_data: toBase64Url(resp.authenticatorData),
       client_data_json: toBase64Url(resp.clientDataJSON),
@@ -128,9 +126,7 @@ export async function registerDevicePasskey(name: string): Promise<void> {
   const spki = resp.getPublicKey?.() ?? null
   const alg = resp.getPublicKeyAlgorithm?.()
 
-  await api("/auth/passkey/register/finish", {
-    method: "POST",
-    body: JSON.stringify({
+  await api("/auth/passkey/register/finish", { method: "POST", body: JSON.stringify({
       name: name.trim() || defaultPasskeyName(),
       credential_id: toBase64Url(cred.rawId),
       client_data_json: toBase64Url(resp.clientDataJSON),

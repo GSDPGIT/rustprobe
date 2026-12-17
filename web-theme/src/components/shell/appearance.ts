@@ -64,9 +64,7 @@ function followSystem(change: (dark: boolean) => void) {
 const night = (mode: ThemePref, system = SYSTEM_DARK_MQ?.matches ?? false) =>
   mode === "dark" || (mode === "system" && system)
 
-function setDark(dark: boolean) {
-  document.documentElement.classList.toggle("dark", dark)
-}
+const setDark = (dark: boolean) => { document.documentElement.classList.toggle("dark", dark) }
 
 export function useThemePreference() {
   const [pref, choose] = useState(initialTheme)
@@ -79,7 +77,7 @@ export function useThemePreference() {
     optional(() => next === "system" ? localStorage.removeItem("theme") : localStorage.setItem("theme", next))
     setDark(night(next))
     choose(next)
-  }, [])
+  }, [choose])
   return [pref, updatePref, isDark] as const
 }
 
@@ -124,13 +122,12 @@ export function syncAppearanceDom(layout: schema.LayoutId, palette: schema.Palet
     delete el.dataset.studio
     delete el.dataset.studioTone
     for (const [key] of STUDIO_TOKENS) el.style.removeProperty(key)
-    return
+  } else {
+    el.dataset.studio = "1"
+    el.dataset.studioTone = skin.dark ? "dark" : "light"
+    setDark(skin.dark)
+    for (const [key, value] of STUDIO_TOKENS) el.style.setProperty(key, value(skin))
   }
-
-  el.dataset.studio = "1"
-  el.dataset.studioTone = skin.dark ? "dark" : "light"
-  setDark(skin.dark)
-  for (const [key, value] of STUDIO_TOKENS) el.style.setProperty(key, value(skin))
 }
 
 type CustomStyle = { layout?: schema.LayoutId; palette?: schema.PaletteId }

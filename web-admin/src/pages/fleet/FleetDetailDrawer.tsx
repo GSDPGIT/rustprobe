@@ -1,9 +1,9 @@
 import { savedNotice, useCallback, useDialogSave, useResource, useState } from "@/lib/editor"
 import { Badge, Button, Columns, Flow, Stack, flow, settingsSection } from "@/components/ui"
 import { DialogFrame } from "@/components/ui/ModalFrame"
-import { memo } from "react"
+import { memo as memoize } from "react"
 import { Activity, Cpu, Lock, MemoryStick, Network, RefreshCw, ShieldAlert, Sparkles, Terminal, Thermometer, XIcon } from "lucide-react"
-import { Dialog as DialogPrimitive } from "radix-ui"
+import { Dialog as RadixDialog } from "radix-ui"
 import { Segments } from "@/components/FieldKit"
 import { CountryBadge } from "@/components/RegionFlag"
 import { nameText } from "@/components/ScopePickers"
@@ -44,9 +44,7 @@ const MetricTile = ({ icon: Icon, label, compact, reading, children }: React.Pro
     <Flow split gap={0} className="text-xs">
       <span className="flex items-center gap-1.5 font-medium text-muted-foreground"><Icon className="size-3.5" /> {label}</span>
       {reading}
-    </Flow>
-    {children}
-  </Stack>
+    </Flow>{children}</Stack>
 )
 
 const cpuDetails = ({ load, cpu_steal: steal, cpu_iowait: wait }: NonNullable<Node["metrics"]>) => (
@@ -79,30 +77,29 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
 
   const hostLine = [node.os, node.kernel, node.arch, node.virt, node.agent_version && `Agent v${node.agent_version}`, m?.uptime ? `运行 ${uptime(m.uptime)}` : null].filter(Boolean).join(" · ") || "尚未收到系统规格上报"
 
-  return (
-    <DialogFrame drawer preventAutoFocus onClose={p.onClose} className="fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-2xl flex-col border-l bg-background shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right">
+  return <DialogFrame drawer preventAutoFocus onClose={p.onClose} className="fixed inset-y-0 right-0 z-50 flex h-dvh w-full max-w-2xl flex-col border-l bg-background shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:animate-in data-[state=open]:slide-in-from-right">
       <Flow split align="start" gap={4} className="border-b px-6 py-4">
         <Stack space={1.5} className="min-w-0">
           <Flow wrap>
-            <DialogPrimitive.Title className="text-base font-semibold">{nameText(node.name)}</DialogPrimitive.Title>
+            <RadixDialog.Title className="text-base font-semibold">{nameText(node.name)}</RadixDialog.Title>
             {node.country && <CountryBadge code={node.country} pinned={Boolean(node.country_pin)} />}
             <Badge variant={node.online ? "default" : "secondary"} className="font-normal">{node.online ? "在线" : "离线"}</Badge>
             {muteLeft > 0 && <StatusPill tone="info" className="tnum text-xs">维护中 · 剩 {uptime(muteLeft)}</StatusPill>}
             {!node.public && <Badge variant="outline" className="font-normal">私有节点</Badge>}
             {node.group && <Badge variant="secondary" className="font-normal">{node.group}</Badge>}
           </Flow>
-          <DialogPrimitive.Description className="tnum text-xs text-muted-foreground">{hostLine}</DialogPrimitive.Description>
+          <RadixDialog.Description className="tnum text-xs text-muted-foreground">{hostLine}</RadixDialog.Description>
         </Stack>
         <Flow fixed gap={1}>
           {p.onOpenOps && <Button size="xs" variant="outline" disabled={probing} onClick={doReprobe} title="立即重测该节点的原生 IP 归属与流媒体/AI 解锁状态"><Sparkles className={`size-3.5 ${probing ? "animate-pulse" : ""}`} />{probing ? "重测中…" : "重测 IP/解锁"}</Button>}
           {p.onOpenOps && node.online && <Button size="xs" variant="outline" onClick={() => p.onOpenOps!(node)} title="打开零信任安全轻运维"><Terminal className="size-3.5" /> 轻运维</Button>}
-          <DialogPrimitive.Close aria-label="关闭监控抽屉" className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><XIcon className="size-4" /></DialogPrimitive.Close>
+          <RadixDialog.Close aria-label="关闭监控抽屉" className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"><XIcon className="size-4" /></RadixDialog.Close>
         </Flow>
       </Flow>
 
       <Stack space={5} className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
         <UptimeStrip node={node} />
-        <section className="grid gap-3 sm:grid-cols-2">
+        <section className="grid sm:grid-cols-2 gap-3">
           <MetricTile icon={Cpu} label="CPU 处理器" reading={
             <Flow className="tnum">
               {m?.temp !== undefined && m.temp > 0 && <span className={`inline-flex items-center gap-0.5 font-medium ${levelTextClass(m.temp, 72, 85)}`}><Thermometer className="size-3" />{m.temp.toFixed(1)}°C</span>}
@@ -137,8 +134,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
           }>
             <div className="tnum text-xs text-muted-foreground">{m ? `活跃连接：TCP ${m.tcp} · UDP ${m.udp}` : "节点当前离线"}</div>
             <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${rate(m.disk_read ?? 0)} · 写 ${rate(m.disk_write ?? 0)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
-          </MetricTile>
-        </section>
+          </MetricTile></section>
 
         <ServicesSection services={m?.services} />
         <SecurityPostureSection netDiag={node.net_diag} rblHits={node.rbl_hits} sshFailed={m?.ssh_failed} sshStatus={m?.ssh_status} />
@@ -153,21 +149,21 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
         <NodeHistory nodeId={node.id} {...{ memCap, swapCap }} />
       </Stack>
     </DialogFrame>
-  )
 }
 
 // Live node updates do not invalidate the selected history window.
 type HistoryProps = { nodeId: number; memCap: number; swapCap: number }
 type SeriesSnapshot = { rows: MetricPoint[]; pingPlot: ReturnType<typeof assemblePingPlot>; mat: LatencyMatrixResponse | null }
 
-const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: HistoryProps) {
+const NodeHistory = memoize(function NodeHistory({ nodeId, memCap, swapCap }: HistoryProps) {
   const [query, select] = useState({ span: SPANS[2] })
   const { span } = query
   const refreshCharts = () => select({ span })
   const loadSeries = useCallback(async (): Promise<SeriesSnapshot> => {
     const { hours, points } = query.span
+    const params = new URLSearchParams({ hours: String(hours), points: String(points) })
     const [data, mat] = await Promise.all([
-      api<NodeMetricsResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}`),
+      api<NodeMetricsResponse>(`/nodes/${nodeId}/metrics?${params}`),
       fetchLatencyMatrix(hours).catch(() => null),
     ])
     const rows = Array.isArray(data.metrics) ? data.metrics : []
@@ -186,7 +182,7 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
   })
   return settingsSection({ divided: true },
     <Flow wrap split>
-      <h3 className="text-sm font-medium">历史趋势曲线</h3>
+      <h3 className="font-medium text-sm">历史趋势曲线</h3>
       <Flow>
         <Segments label="时间范围" value={span.key} onPick={key => { if (key !== span.key) select({ span: SPANS.find(s => s.key === key) ?? SPANS[2] }) }} options={SPAN_OPTS} />
         <Button variant="ghost" size="icon" className="size-8" disabled={loading} onClick={refreshCharts} title="刷新历史数据" aria-label="刷新历史数据"><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /></Button>
@@ -210,12 +206,12 @@ const NodeHistory = memo(function NodeHistory({ nodeId, memCap, swapCap }: Histo
                 <Flow gap={1.5}><Badge variant="outline" className="px-1 py-0 text-[10px] font-normal uppercase">{t.kind}</Badge><span className="truncate font-medium">{t.name}</span></Flow>
                 {hasDetails && (
                   <Flow className="tnum text-[11px] text-muted-foreground">
-                    {t.last_status !== null && <span>HTTP {t.last_status}</span>}
+                    {t.last_status != null && <span>{`HTTP ${t.last_status}`}</span>}
                     {t.cert_days !== null && <span className={t.cert_days < 7 ? "text-over" : t.cert_days < 14 ? "text-near" : ""}><Lock className="mr-0.5 inline size-2.5" />{t.cert_days < 0 ? `过期 ${Math.abs(t.cert_days)}天` : `${t.cert_days}天`}</span>}
                   </Flow>
                 )}
               </Stack>,
-              <div className="tnum shrink-0 text-right">
+              <div className="shrink-0 text-right tnum">
                 <div className="font-medium">{c.latest !== null && c.latest >= 0 ? `${Math.round(c.latest)} ms` : "超时"}{jit !== null && jit >= 0 && <span className="ml-1 text-[11px] font-normal text-muted-foreground">±{Math.round(jit)}ms</span>}</div>
                 <div className="text-[11px] text-muted-foreground">均 {c.avg !== null ? `${Math.round(c.avg)}ms` : "—"} · <span className={lossCls}>丢包 {c.loss.toFixed(1)}%</span></div>
               </div>,

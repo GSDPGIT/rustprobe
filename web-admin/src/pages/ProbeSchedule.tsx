@@ -35,7 +35,7 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
   const { rows: tasks, refresh: loadTasks } = useCollection(fetchPingTasks, false, { enabled: false, settled: finish })
   const { data, error: matrixError, refresh: loadMatrix } = useResource(fetchLatencyMatrix, false)
   const matrix = matrixError ? null : data
-  const [editing, setEditing] = useState<Partial<PingTask> | null>(null)
+  const [draftTask, setDraftTask] = useState<Partial<PingTask> | null>(null)
   const [mode, setMode] = useState<"task" | "node">("task")
 
   const pickTab = (next: "probe" | "path") => { setTabSel({ src: initialTab, val: next }); onTabChange?.(next) }
@@ -67,8 +67,7 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
       )}
       {isAdmin && tab === "path" ? (
         <PathProbes />
-      ) : tasks ? (
-        <>
+      ) : tasks ? <>
           {tasks.length > 0 && health.items.length > 0 && health.fleetAvgScore !== null && (
             <Card className="gap-3 p-4">
               <Flow wrap split>
@@ -98,65 +97,63 @@ export default function Ping({ nodes, site = "", role = "admin", initialTab = "p
                     {health.topLoss.length ? <Flow wrap align="stretch" gap={1.5}>{health.topLoss.map(({ node, health: h }) => <Badge key={`loss-${node.id}`} variant="secondary" className="tnum bg-destructive/12 font-normal text-destructive">{node.name} · {h.avgLoss.toFixed(1)}%</Badge>)}</Flow> : <span className="text-[11px] text-muted-foreground">暂无异常丢包 (&lt;0.5%)</span>}
                   </Stack>
                 </Columns>
-              )}
-            </Card>
+              )}</Card>
           )}
           <Flow wrap split>
             <Segments label="视图" value={mode} onPick={setMode} options={[{ key: "task", label: "按探测任务" }, { key: "node", label: "按节点分配" }]} />
             <Flow>
               <Button variant="outline" size="icon" disabled={spinning} onClick={() => { setSpinning(true); void reload() }} title="刷新状态与证书天数" aria-label="刷新状态与证书天数"><RefreshCw className={`size-4 ${spinning ? "animate-spin" : ""}`} /></Button>
-              {isAdmin && <Button onClick={() => setEditing({ name: "", target: "", interval: 60, kind: "tcp", expect_code: 0, expect_keyword: "", nodes: nodes.map((n) => n.id), auto_join: true, card_pin: false, chain: "" })}><Plus /> 添加监控</Button>}
+              {isAdmin && <Button onClick={() => setDraftTask({ name: "", target: "", interval: 60, kind: "tcp", expect_code: 0, expect_keyword: "", nodes: nodes.map((n) => n.id), auto_join: true, card_pin: false, chain: "" })}><Plus /> 添加监控</Button>}
             </Flow>
           </Flow>
           {mode === "node" ? <PingByNode nodes={nodes} tasks={tasks} isAdmin={isAdmin} reload={() => void reload()} /> : (
             <byTask.Table actions={isAdmin} empty={tasks.length === 0 && "还没有服务拨测任务。支持各节点独立发起 TCP 端口握手或 HTTP / HTTPS 状态码、关键词与 SSL 证书到期监控。"}>
-              {drag.order.map((t) => {
-                const http = t.kind === "http"
-                const icmp = t.kind === "icmp"
-                const rules = [http && (t.expect_code ?? 0) > 0 ? `期望 ${t.expect_code}` : "", http && t.expect_keyword ? `含「${t.expect_keyword}」` : ""].filter(Boolean)
-                return byTask.row(t.id, {
+              {drag.order.map(task => {
+                const http = task.kind === "http"
+                const icmp = task.kind === "icmp"
+                const rules = [http && (task.expect_code ?? 0) > 0 ? `期望 ${task.expect_code}` : "", http && task.expect_keyword ? `含「${task.expect_keyword}」` : ""].filter(Boolean)
+                return byTask.row(task.id, {
                   name: <>
                     <Flow wrap gap={1.5}>
-                      {isAdmin && <DragHandle {...drag.handle(t.id)} name={t.name} />}
-                      <span className="text-balance break-keep">{t.name}</span>
-                      {t.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
+                      {isAdmin && <DragHandle {...drag.handle(task.id)} name={task.name} />}
+                      <span className="break-keep text-balance">{task.name}</span>
+                      {task.card_pin && <Badge variant="outline" className="border-amber-500/35 bg-amber-500/10 px-1.5 py-0 text-[11px] font-normal text-amber-700 dark:text-amber-300">置顶卡片</Badge>}
                     </Flow>
-                    {t.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={t.chain}>{t.chain}</div>}
+                    {task.chain && <div className={`mt-0.5 truncate text-xs font-normal text-muted-foreground ${isAdmin ? "pl-6" : ""}`} title={task.chain}>{task.chain}</div>}
                   </>,
                   target: <>
                     <Flow wrap gap={1.5}>
                       <Badge variant={http ? "secondary" : "outline"} className={`px-1.5 py-0 text-[11px] font-medium uppercase ${icmp ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300" : ""}`}>{http ? "HTTP" : icmp ? "ICMP" : "TCP"}</Badge>
-                      <span className="tnum text-sm break-all">{t.target}</span>
+                      <span className="text-sm break-all tnum">{task.target}</span>
                     </Flow>
                     {rules.length > 0 && <div className="tnum mt-0.5 text-xs text-muted-foreground">{rules.join(" · ")}</div>}
                   </>,
                   status: <>
-                    {t.last_status != null || t.last_cert_days != null || t.last_jitter != null ? (
+                    {task.last_status != null || task.last_cert_days != null || task.last_jitter != null ? (
                       <Flow wrap gap={1.5}>
-                        {http && t.last_status != null && <StatusBadge code={t.last_status} expectCode={t.expect_code} />}
-                        {http && t.last_cert_days != null && <CertDaysBadge days={t.last_cert_days} />}
-                        {t.last_jitter != null && <JitterBadge ms={t.last_jitter} />}
+                        {http && task.last_status != null && <StatusBadge code={task.last_status} expectCode={task.expect_code} />}
+                        {http && task.last_cert_days != null && <CertDaysBadge days={task.last_cert_days} />}
+                        {task.last_jitter != null && <JitterBadge ms={task.last_jitter} />}
                       </Flow>
                     ) : <span className="text-xs text-muted-foreground">{http ? "等待上报" : icmp ? "ICMP 真 Ping" : "TCP 握手测速"}</span>}
                   </>,
-                  interval: `${t.interval}s`,
+                  interval: `${task.interval}s`,
                   nodes: <>
-                    {t.nodes.length > 0 && t.nodes.length === nodes.length ? "全部" : `${t.nodes.length} 个`}
-                    {t.auto_join && <Badge variant="outline" className="ml-1.5 font-normal">自动加入</Badge>}
+                    {task.nodes.length > 0 && task.nodes.length === nodes.length ? "全部" : `${task.nodes.length} 个`}
+                    {task.auto_join && <Badge variant="outline" className="ml-1.5 font-normal">自动加入</Badge>}
                   </>,
                 }, isAdmin && <>
-                    {iconAction("编辑监控", () => setEditing(t), <Pencil />)}
-                      {iconAction("删除监控", () => setRemoving(t), <Trash2 className="text-destructive" />)}
-                  </>, isAdmin ? drag.row(t.id) : undefined)
+                    {iconAction("编辑监控", () => setDraftTask(task), <Pencil />)}
+                      {iconAction("删除监控", () => setRemoving(task), <Trash2 className="text-destructive" />)}
+                  </>, isAdmin ? drag.row(task.id) : undefined)
               })}
             </byTask.Table>
           )}
           {isAdmin && <DomainWatchesFold isAdmin />}
           <PushChecksFold site={site} nodes={nodes} isAdmin={isAdmin} />
-          {isAdmin && editing && <PingForm task={editing} nodes={nodes} onClose={() => setEditing(null)} onSaved={() => void reload()} />}
+          {isAdmin && draftTask && <PingForm task={draftTask} nodes={nodes} onClose={() => setDraftTask(null)} onSaved={() => void reload()} />}
           {isAdmin && removing && <ConfirmDialog title={`删除监控「${removing.name}」？`} description="该监控及其历史延迟与证书记录一并删除，不可恢复。" confirmLabel="删除监控" {...deletion} />}
-        </>
-      ) : null}
+        </> : null}
     </Stack>
   )
 }

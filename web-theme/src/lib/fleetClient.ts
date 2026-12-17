@@ -235,9 +235,9 @@ export async function fetchPushCheckHistory(id: number, hours: number): Promise<
     const raw = await api<unknown>(`/push-checks/${id}/history?hours=${hours}`)
     const rows = unwrapArray<PushCheckSample>(raw, "samples", "history")
     return !rows.length && demo.isDemoShowcaseHost() ? demo.buildDemoPushCheckHistory(id, hours) : rows
-  } catch (err) {
+  } catch (error) {
     if (demo.isDemoShowcaseHost()) return demo.buildDemoPushCheckHistory(id, hours)
-    throw err
+    throw error
   }
 }
 
@@ -417,11 +417,7 @@ export function useNodes(enabled = true) {
           },
         })
         state.ws = stream
-      } catch {
-        markDegraded()
-        ensurePolling()
-        queueReconnect()
-      }
+      } catch { markDegraded(); ensurePolling(); queueReconnect() }
     }
 
     function onSilence() {
@@ -484,8 +480,7 @@ export function useNodes(enabled = true) {
               state.workerFailures = 0
             } else if (state.workerOwnsWs && ++state.workerFailures >= 3) {
               state.workerOwnsWs = false
-              openMainSocket()
-              return
+              openMainSocket(); return
             }
             ensurePolling()
             queueReconnect()
@@ -496,9 +491,7 @@ export function useNodes(enabled = true) {
           disposeWorker()
           if (reconnect && !document.hidden) openMainSocket()
         }
-      } catch {
-        disposeWorker()
-      }
+      } catch { disposeWorker() }
     }
 
     const live = whileVisible(begin)

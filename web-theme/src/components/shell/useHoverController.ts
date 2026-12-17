@@ -2,36 +2,14 @@ import { disposeTogether, onWindow } from "../../../../web-shared/viewport"
 import { useCallback, useEffect, useRef, useState, useMemo } from "preact/hooks"
 import { lazyWidget, useCurrent } from "@/lib/lifetime"
 import { fetchNodeHistory, peekNodeHistory, type Node } from "@/lib/fleetClient"
-import {
-  computeHoverPopoverLayout,
-  HOVER_BRIDGE_GRACE_MS,
-  HOVER_OPEN_DELAY_MS,
-  isHeadingTowardPopover,
-  snapshotRect,
-  type CardRectSnapshot,
-  type HoverPopoverLayout,
-} from "@/lib/hoverIntent"
+import { computeHoverPopoverLayout, HOVER_BRIDGE_GRACE_MS, HOVER_OPEN_DELAY_MS, isHeadingTowardPopover, snapshotRect, type CardRectSnapshot, type HoverPopoverLayout } from "@/lib/hoverIntent"
 
 const usePopover = lazyWidget(() => import("@/components/HoverPanorama"))
 
-export interface HoverPreviewState {
-  nodeId: number
-  cardRect: CardRectSnapshot
-  layout: HoverPopoverLayout
-}
+export interface HoverPreviewState { nodeId: number; cardRect: CardRectSnapshot; layout: HoverPopoverLayout }
 
-export function useHoverController({
-  enabled,
-  needsHistory,
-  series,
-  onlineIdsKey,
-  suspended,
-}: {
-  enabled: boolean
-  needsHistory: boolean
-  series: "all" | "metrics" | "ping"
-  onlineIdsKey: string
-  suspended: boolean
+export function useHoverController({ enabled, needsHistory, series, onlineIdsKey, suspended }: {
+  enabled: boolean; needsHistory: boolean; series: "all" | "metrics" | "ping"; onlineIdsKey: string; suspended: boolean
 }) {
   const [HoverComp, warm] = usePopover(enabled && !suspended)
   const [preview, setPreview] = useState<HoverPreviewState | null>(null)
@@ -109,16 +87,15 @@ export function useHoverController({
       if (typeof ric === "function") idleHandle = ric(startWorkers, { timeout: 1200 })
       else startWorkers()
     }, 240)
-    return () => {
+    const cleanup = () => {
       window.clearTimeout(timer)
       const cic = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
       if (idleHandle !== null && typeof cic === "function") cic(idleHandle)
     }
+    return cleanup
   }, [enabled, needsHistory, series, onlineIdsKey, suspended])
 
-  useEffect(() => {
-    if (suspended || !enabled) close()
-  }, [suspended, enabled, close])
+  useEffect(() => { if (suspended || !enabled) close() }, [suspended, enabled, close])
 
   const hoverLoadedRef = useRef(false)
   hoverLoadedRef.current = Boolean(HoverComp)
@@ -196,10 +173,7 @@ export function useHoverController({
             if (queued?.el.isConnected) scheduleOpen(queued.node, queued.el, queued.y)
           }
         }, HOVER_BRIDGE_GRACE_MS)
-      } else {
-        cancelBridge()
-        hide()
-      }
+      } else { cancelBridge(); hide() }
     },
     [scheduleOpen, cancelOpen, cancelBridge, hide],
   )
@@ -213,13 +187,12 @@ export function useHoverController({
     (related: EventTarget | null) => {
       const c = ctx.current
       c.insidePopover = false
-      if (c.cardEl && related instanceof globalThis.Node && c.cardEl.contains(related)) return
-      close()
+      if (!c.cardEl || !(related instanceof globalThis.Node) || !c.cardEl.contains(related)) close()
     },
     [close],
   )
 
-  useEffect(() => {
+  useEffect(function bindViewportListeners() {
     const onTouch = () => {
       ctx.current.lastTouchMs = Date.now()
     }
@@ -239,14 +212,6 @@ export function useHoverController({
     )
   }, [close, clearTimers])
 
-  return {
-    HoverComp,
-    preview,
-    popoverElRef,
-    onCardEnter,
-    onCardLeave,
-    onPopoverEnter,
-    onPopoverLeave,
-    dismiss,
-  }
+  const controller = { HoverComp, preview, popoverElRef, onCardEnter, onCardLeave, onPopoverEnter, onPopoverLeave, dismiss }
+  return controller
 }

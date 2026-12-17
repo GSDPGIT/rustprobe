@@ -1,6 +1,6 @@
 import { Copy, Pencil, Trash2 } from "lucide-react"
 import { Badge, Button, FlexItem, Flow, Stack } from "@/components/ui"
-import type { ReactNode } from "react"
+import { type ReactNode } from "react"
 import { copy, Command, Segments } from "@/components/FieldKit"
 import type { CommandPlatform } from "@/lib/agentCommands"
 
@@ -34,10 +34,7 @@ export const EmptyBox = ({ children, className = "" }: { children: ReactNode; cl
 )
 
 export const CopyCommand = ({ command, secondary }: { command: string; secondary?: boolean }) => (
-  <Button size={secondary ? "sm" : "default"} variant={secondary ? "secondary" : "default"}
-    onClick={() => copy(command)} disabled={!command}>
-    <Copy className="size-4" /> {secondary ? "复制命令" : "复制"}
-  </Button>
+  <Button size={secondary ? "sm" : "default"} variant={secondary ? "secondary" : "default"} onClick={() => copy(command)} disabled={!command}><Copy className="size-4" /> {secondary ? "复制命令" : "复制"}</Button>
 )
 
 export const CommandPanel = ({ title, platform, onPlatformChange, platformLabel = "目标平台", windows = "Windows", hint, command, placeholder, commandClass = "", actions }: {
@@ -66,10 +63,6 @@ export const formatTs = (unixSec: number): string => new Date(unixSec * 1000).to
 type Action = [title: string, click: () => void, label?: string]
 
 export const RowActions = ({ edit, remove }: { edit: Action; remove: Action }) => <>
-  <Button size="icon" variant="ghost" title={edit[0]} aria-label={edit[2]} onClick={edit[1]}>
-    <Pencil className="size-3.5" />
-  </Button>
-  <Button size="icon" variant="ghost" title={remove[0]} aria-label={remove[2]} onClick={remove[1]}>
-    <Trash2 className="size-3.5 text-destructive" />
-  </Button>
+  <Button size="icon" variant="ghost" title={edit[0]} aria-label={edit[2]} onClick={edit[1]}><Pencil className="size-3.5" /></Button>
+  <Button size="icon" variant="ghost" title={remove[0]} aria-label={remove[2]} onClick={remove[1]}><Trash2 className="size-3.5 text-destructive" /></Button>
 </>

@@ -9,8 +9,7 @@ export type OpsIdentity = { node: string; deployment: string }
 export type OpsPayload = OpsIdentity & {
   v: 2
   req_id: string
-  action: OpsAction
-  target: string
+  action: OpsAction; target: string
   exp: number
 }
 
@@ -22,10 +21,10 @@ export type SignedOpsEnvelope = {
 
 /** Normalizes a 32-byte Ed25519 public key (64-char hex or 43/44-char base64/base64url) into lowercase hex. */
 export function normalizePubkeyHex(input: string): string {
-  const clean = input.trim()
-  if (!clean) return ""
-  if (/^[0-9a-fA-F]{64}$/.test(clean)) return clean.toLowerCase()
-  const raw = fromBase64Url(clean)
+  const trimmed = input.trim()
+  if (!trimmed) return ""
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return trimmed.toLowerCase()
+  const raw = fromBase64Url(trimmed)
   if (raw.length !== 32) throw new Error("Ed25519 公钥长度必须为 32 字节（64 位十六进制或 43 位 Base64URL）")
   return Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("")
 }
@@ -45,7 +44,5 @@ export function clearSessionPrivateKey(): void {
     for (const namespace of ["lp", "rustprobe"]) {
       sessionStorage.removeItem([namespace, PRIVATE_KEY_SLOT].join("_"))
     }
-  } catch {
-    // Ignore
-  }
+  } catch { /* storage unavailable */ }
 }

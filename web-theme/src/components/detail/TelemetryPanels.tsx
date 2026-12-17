@@ -1,4 +1,4 @@
-import { Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles, type ComponentChildren, surfaceBox, tracks, stack, flow } from "@/components/Layout"
+import { Box, Inline, Tracks, FlexItem, Flow, Columns, Stack, Tiles, type ComponentChildren, surfaceBox, tracks, stack, flow } from "@/components/Layout"
 import type { Node } from "@/lib/fleetClient"
 import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, isCrossRegionUnlock, routePillClass, TempBadge } from "@/components/NodeSignals"
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"
@@ -17,13 +17,13 @@ export const hasNetSecurityTelemetry = (node: Node): boolean => {
   return Boolean((node.net_diag && node.net_diag !== "ok") || (node.rbl_hits && node.rbl_hits.length > 0) || (m?.ssh_failed && m.ssh_failed > 0))
 }
 
-const SectionFrame = ({ icon, title, meta, children }: { icon: ComponentChildren; title: ComponentChildren; meta?: ComponentChildren; children: ComponentChildren }) => (
+const SectionFrame = ({ icon, title, meta, children: body }: { icon: ComponentChildren; title: ComponentChildren; meta?: ComponentChildren; children: ComponentChildren }) => (
   <Stack space={3} className="surface p-4">
     <Flow wrap split className="text-xs">
       <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">{icon}{title}</span>
       {meta}
     </Flow>
-    {children}
+    {body}
   </Stack>
 )
 
@@ -37,7 +37,7 @@ function smartTone(raw: string) {
 export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | null; sla?: number | null; online: boolean }) {
   const { t } = useI18n()
   const days = bars?.length === 30 ? bars : Array.from({ length: 30 }, (_, i) => (i === 29 ? (online ? 100 : 0) : 255))
-  const now = Date.now()
+  const todayMs = Date.now()
   const tone = sla == null ? "text-muted-foreground" : sla >= 99 ? "text-online" : sla >= 95 ? "text-warn" : "text-danger"
   return surfaceBox({ className: "p-4" },
     <Flow split className="mb-2.5">
@@ -49,7 +49,7 @@ export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | n
     </Flow>,
     <Tracks gap={1} className="grid-cols-30">
       {days.map((val, idx) => {
-        const day = new Date(now - (29 - idx) * 86_400_000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
+        const day = new Date(todayMs - (29 - idx) * 86_400_000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
         return <div key={idx} title={val === 255 ? `${day} · 未建档` : `${day} · 在线率 ${val}%`} className={cn("group relative h-7 rounded-[3px] transition-transform hover:scale-y-115", slaBarTone(val))} />
       })}
     </Tracks>,
@@ -63,11 +63,7 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
   const showHomelab = hasHomelabTelemetry(node), showNetSec = hasNetSecurityTelemetry(node)
   if (!showHomelab && !showNetSec) return null
 
-  const diagStates = [
-    ["true_down", t("trueDown"), "Agent 失联且全网不可达"],
-    ["port_blocked", t("portBlocked"), "ICMP 通但业务 TCP 阻断"],
-    ["ip_blocked", t("ipBlocked"), "Agent 在线但跨境全阻断"],
-  ] as const
+  const diagStates = [["true_down", t("trueDown"), "Agent 失联且全网不可达"], ["port_blocked", t("portBlocked"), "ICMP 通但业务 TCP 阻断"], ["ip_blocked", t("ipBlocked"), "Agent 在线但跨境全阻断"]] as const
 
   return tracks({ gap: 3.5, className: cn(showHomelab && showNetSec ? "lg:grid-cols-2" : "grid-cols-1") },
     showHomelab && m && (
@@ -133,12 +129,13 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
               {diagStates.map(([key, label, desc]) => {
                 const active = node.net_diag === key
                 const boxCls = active ? (key === "port_blocked" ? "border-warn/45 bg-warn/12 text-warn" : "border-danger/45 bg-danger/12 text-danger") : "border-border/60 bg-background/40 text-muted-foreground opacity-55"
-                return (
-                  <div key={key} className={cn("rounded-lg border p-2 transition-colors", boxCls)}>
+                const card = (
+                  <Box key={key} className={cn("rounded-lg border p-2 transition-colors", boxCls)}>
                     <div className="font-semibold">{label}</div>
                     <div className="mt-0.5 text-[10px] leading-snug opacity-85">{desc}</div>
-                  </div>
+                  </Box>
                 )
+                return card
               })}
             </Tiles>
           </Stack>
@@ -158,10 +155,10 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
           <Flow split gap={3} className="rounded-xl border border-border/70 bg-muted/25 px-3.5 py-3 text-xs">
             <Flow>
               <IconShield className="size-4 text-online" />
-              <div>
+              <Box>
                 <div className="font-semibold text-foreground">{t("sshBlockedLabel")}</div>
                 <div className="text-[10.5px] text-muted-foreground">/var/log/btmp · auth.log 实时安全审计</div>
-              </div>
+              </Box>
             </Flow>
             <span className="tnum rounded-lg bg-warn/15 px-2.5 py-1 text-sm font-bold text-warn ring-1 ring-inset ring-warn/30">{m.ssh_failed.toLocaleString("en-US")} 次</span>
           </Flow>
@@ -223,9 +220,7 @@ export function RouteUnlockGrid({ node }: { node: Node }) {
                 <div className="truncate font-semibold text-foreground">{u.service}</div>
                 <div className="mt-0.5 text-[10px] text-muted-foreground">{desc}</div>
               </FlexItem>,
-              <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", tagCls)}>
-                {ok ? (u.region ? `✓ ${u.region}` : "✓ OK") : org ? (u.region || "ORG") : "✕ NO"}
-              </span>,
+              <span className={cn("shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", tagCls)}>{ok ? (u.region ? `✓ ${u.region}` : "✓ OK") : org ? (u.region || "ORG") : "✕ NO"}</span>,
             )
           })}
         </Tiles>
@@ -241,7 +236,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
   const cTotal = m?.containers_total ?? containers.length
   const showServices = services.length > 0 || (m?.oom_kills !== undefined && m.oom_kills >= 0)
 
-  return (
+  const panels = (
     <>
       {showServices && (
         <SectionFrame icon={<IconShield className="size-4 text-brand" />} title="关键服务进程守护与内核 OOM 健康"
@@ -357,4 +352,5 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
       )}
     </>
   )
+  return panels
 }

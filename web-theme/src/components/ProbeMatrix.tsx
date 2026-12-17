@@ -69,8 +69,8 @@ export function sortMatrixNodes<T extends { id: number }>(
 
 function renderMatrixSnapshotPng(opts: { nodes: readonly Node[]; tasks: readonly LatencyMatrixResponse["tasks"][number][]; cellMap: ReadonlyMap<number, Record<string, MatrixCell>>; taskIds: readonly number[]; hoursLabel: string; carrierLabel: string; fleetAvgScore: number | null }) {
   if (typeof document === "undefined") return
-  const root = document.documentElement
-  const dark = root.dataset.studioTone ? root.dataset.studioTone === "dark" : root.classList.contains("dark")
+  const html = document.documentElement
+  const dark = html.dataset.studioTone ? html.dataset.studioTone === "dark" : html.classList.contains("dark")
   const p = dark
     ? { bg: "#0b1120", card: "#111a2e", head: "#162238", alt: "#0f182a", bd: "#23324d", fg: "#f1f5f9", mut: "#94a3b8", g: ["rgba(16,185,129,0.18)", "#34d399"], c: ["rgba(14,165,233,0.18)", "#38bdf8"], a: ["rgba(245,158,11,0.20)", "#fbbf24"], r: ["rgba(244,63,94,0.20)", "#fb7185"] }
     : { bg: "#f4f7fb", card: "#ffffff", head: "#f1f5f9", alt: "#f8fafc", bd: "#e2e8f0", fg: "#0f172a", mut: "#64748b", g: ["rgba(16,185,129,0.13)", "#047857"], c: ["rgba(14,165,233,0.13)", "#0369a1"], a: ["rgba(245,158,11,0.15)", "#b45309"], r: ["rgba(239,68,68,0.14)", "#be123c"] }
@@ -215,8 +215,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
 
   return stack({ space: 3 },
     <Flow wrap split gap={3} className="surface px-4 py-2.5 text-xs">
-      <Flow wrap gap={3}>
-        <span className="font-semibold text-foreground">三网延迟与服务可用性矩阵</span>
+      <Flow wrap gap={3}><span className="font-semibold text-foreground">三网延迟与服务可用性矩阵</span>
         <Flow wrap className="text-[11px] text-muted-foreground">
           {([["bg-online", "<50ms 极速"], ["bg-[oklch(0.68_0.14_205)]", "50–120ms 良好"], ["bg-warn", "120–220ms 偏高"], ["bg-danger", "≥220ms / 丢包"]] as const).map(([bg, txt]) => (
             <span key={txt} className="inline-flex items-center gap-1"><span className={`size-2 rounded-xs ${bg}`} /> {txt}</span>
@@ -286,7 +285,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
               <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-3 text-left font-semibold text-foreground backdrop-blur-xs">监控节点 ({sorted.length})</th>
               {([["health", "健康分", "0–100", "点击按节点综合健康评分 (0–100) 排序", "min-w-20 bg-muted/45 px-2 py-2.5 text-center align-top"], ["avg", "综合均值", "跨线路平均", "点击按各节点综合均延迟排序", "min-w-26 border-r border-border/60 bg-muted/45 px-2.5 py-2.5 text-center align-top"]] as const).map(([key, title, sub, tip, thCls]) => {
                 const on = activeSort === key
-                return (
+                const heading = (
                   <th key={key} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className={thCls}>
                     <Action onClick={() => toggleSort(key)} title={tip} className={cn("group mx-auto flex w-full flex-col items-center gap-0.5 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
                       <span className="flex items-center gap-1 font-semibold text-foreground"><span>{title}</span>{sortArrow(on)}</span>
@@ -294,10 +293,11 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                     </Action>
                   </th>
                 )
+                return heading
               })}
               {tasks.map((t) => {
                 const on = activeSort === t.id
-                return (
+                const heading = (
                   <th key={t.id} aria-sort={on ? (sortDir === "asc" ? "ascending" : "descending") : "none"} className="min-w-34 px-2 py-2 text-center align-top sm:min-w-36 sm:px-2.5 sm:py-2.5">
                     <Action onClick={() => toggleSort(t.id)} title={`点击按「${t.name}」延迟排序`} className={cn("group mx-auto flex w-full flex-col items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-accent/70", on && "bg-brand/10 ring-1 ring-inset ring-brand/25")}>
                       <Flow gap={1} className="font-semibold text-foreground"><span>{t.name}</span><span className={cn("rounded px-1.5 py-px text-[9px] font-semibold uppercase", protoStyle(t.kind))}>{t.kind}</span>{sortArrow(on)}</Flow>
@@ -311,6 +311,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                     </Action>
                   </th>
                 )
+                return heading
               })}
             </>
           }>
@@ -326,8 +327,7 @@ export function LatencyMatrix({ nodes, onOpen, onWarmDetail }: { nodes: Node[]; 
                 </td>,
               )
             })}
-          </MatrixTable>
-        </div>
+          </MatrixTable></div>
         {moreRight && <div aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-card/90 to-transparent sm:hidden" />}
       </Surface>
     ),

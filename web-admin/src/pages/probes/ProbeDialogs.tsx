@@ -24,8 +24,7 @@ const NET_PRESETS = [
   { label: "Cloudflare 1.1.1.1", name: "Cloudflare DNS", tcp: "1.1.1.1:443", icmp: "1.1.1.1" },
   { label: "Google 8.8.8.8", name: "Google DNS", tcp: "8.8.8.8:443", icmp: "8.8.8.8" },
   { label: "阿里 DNS 223.5.5.5", name: "阿里公共 DNS", tcp: "223.5.5.5:443", icmp: "223.5.5.5" },
-  { label: "腾讯 DNSPod 119.29.29.29", name: "腾讯公共 DNS", tcp: "119.29.29.29:53", icmp: "119.29.29.29" },
-] as const
+  { label: "腾讯 DNSPod 119.29.29.29", name: "腾讯公共 DNS", tcp: "119.29.29.29:53", icmp: "119.29.29.29" }] as const
 
 const protocols = {
   tcp: {
@@ -55,9 +54,7 @@ export const JitterBadge = ({ ms }: { ms: number }) => (
 )
 
 export const CertDaysBadge = ({ days }: { days: number }) => (
-  <Badge variant="outline" className={`tnum font-normal ${days < 7 ? "border-over/40 bg-over/10 text-over" : days < 14 ? "border-near/40 bg-near/10 text-near" : "border-border text-muted-foreground"}`}>
-    {days < 0 ? `🔒 已过期 ${Math.abs(days)} 天` : `🔒 剩余 ${days} 天`}
-  </Badge>
+  <Badge variant="outline" className={`tnum font-normal ${days < 7 ? "border-over/40 bg-over/10 text-over" : days < 14 ? "border-near/40 bg-near/10 text-near" : "border-border text-muted-foreground"}`}>{days < 0 ? `🔒 已过期 ${Math.abs(days)} 天` : `🔒 剩余 ${days} 天`}</Badge>
 )
 
 export const StatusBadge = ({ code, expectCode = 0 }: { code: number; expectCode?: number }) => {
@@ -209,8 +206,7 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
     return index
   }, [tasks])
 
-  return (
-    <>
+  return <>
       <Flow align="stretch">
         <ScopeFields scope={scope} className="min-w-0 flex-1 sm:w-64 sm:flex-none" />
       </Flow>
@@ -228,5 +224,4 @@ export function PingByNode({ nodes, tasks, isAdmin, reload }: { nodes: Node[]; t
       </byHost.Table>
       {isAdmin && activeNode && <NodeProbesDialog node={activeNode} tasks={tasks} onClose={() => setActiveNode(null)} onSaved={reload} />}
     </>
-  )
 }

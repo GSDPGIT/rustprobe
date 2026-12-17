@@ -29,10 +29,10 @@ export const addPathNode = (route: number[], id: number) =>
 export function movePathNode(route: number[], index: number, direction: -1 | 1) {
   const nextIndex = index + direction
   if (index < 0 || index >= route.length || nextIndex < 0 || nextIndex >= route.length) return route
-  const next = [...route]
-  next[index] = route[nextIndex]
-  next[nextIndex] = route[index]
-  return next
+  const swapped = [...route]
+  swapped[index] = route[nextIndex]
+  swapped[nextIndex] = route[index]
+  return swapped
 }
 
 export function pathProbePlan(route: PathProbeNode[], target: string, action: PathProbeAction): PathProbeStep[] {
@@ -102,15 +102,12 @@ export async function executePathProbePlan(
   report: (index: number, outcome: PathProbeOutcome) => void,
 ) {
   let alreadySent = false
-  let stopped = false
+  let halted = false
   for (const [index, step] of plan.entries()) {
     if (step.unsupported) continue
-    if (!stopped && alreadySent) await new Promise<void>((resolve) => setTimeout(resolve, PROBE_GAP_MS))
+    if (!halted && alreadySent) await new Promise<void>((resolve) => setTimeout(resolve, PROBE_GAP_MS))
     if (signal.aborted) return
-    if (stopped) {
-      report(index, { kind: "stopped" })
-      continue
-    }
+    if (halted) { report(index, { kind: "stopped" }); continue }
 
     alreadySent = true
     report(index, { kind: "running" })
@@ -121,7 +118,7 @@ export async function executePathProbePlan(
     } catch (error) {
       if (signal.aborted) return
       report(index, { kind: "failed", message: requestFailure(error) })
-      if (error instanceof ApiError && [401, 403, 429].includes(error.status)) stopped = true
+      if (error instanceof ApiError && [401, 403, 429].includes(error.status)) halted = true
     }
   }
 }

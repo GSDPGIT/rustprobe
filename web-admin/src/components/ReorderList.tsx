@@ -1,18 +1,18 @@
 import { orderSaved, showFailure, useEffect, useMemo, useRef, useState } from "@/lib/editor"
 import type { ComponentProps, KeyboardEvent as ButtonKey, PointerEvent as ButtonPointer } from "react"
-import { flushSync } from "react-dom"
-import { GripVertical } from "lucide-react"
+import { flushSync as flushDom } from "react-dom"
+import { GripVertical as DragGripIcon } from "lucide-react"
 import { api, jsonInit, keepOrder, moveIdToRank } from "@/lib/fleetClient"
 
 function flipRows(tbody: HTMLTableSectionElement | null, mutate: () => void) {
-  if (!tbody || matchMedia("(prefers-reduced-motion: reduce)").matches) return flushSync(mutate)
+  if (!tbody || matchMedia("(prefers-reduced-motion: reduce)").matches) return flushDom(mutate)
   const prevTop = new Map<HTMLTableRowElement, number>()
   for (const tr of tbody.rows) {
     if (!tr.cells.length) continue
     prevTop.set(tr, tr.getBoundingClientRect().top)
     for (const anim of tr.getAnimations()) if (anim.id === "slide") anim.cancel()
   }
-  flushSync(mutate)
+  flushDom(mutate)
   for (const [tr, y0] of prevTop) {
     const delta = y0 - tr.getBoundingClientRect().top
     if (delta) {
@@ -50,17 +50,13 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     if (pointerRef.current) pointerRef.current.before = ids
     const pending = saveChainRef.current
       .then(() => api(`/${endpoint}/order`, jsonInit("PUT", { ids })))
-      .then(() => true, error => {
-        setDraftOrder([])
-        showFailure(error)
-        return false
-      })
+      .then(() => true, error => { setDraftOrder([]); showFailure(error); return false })
       .finally(() => { reload() })
     saveChainRef.current = pending
     return pending
   }
 
-  useEffect(() => {
+  useEffect(function trackPointerDrag() {
     const p = pointerRef.current
     if (!p || activeId === null) return
     const { tbody } = p
@@ -122,7 +118,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
     return () => events.abort()
   })
 
-  useEffect(() => {
+  useEffect(function driveAutoScroll() {
     const p = pointerRef.current
     if (!p || activeId === null) return
     const html = document.documentElement
@@ -139,10 +135,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
       rafId = requestAnimationFrame(tick)
     }
     rafId = requestAnimationFrame(tick)
-    return () => {
-      cancelAnimationFrame(rafId)
-      delete html.dataset.dragging
-    }
+    return () => { cancelAnimationFrame(rafId); delete html.dataset.dragging }
   }, [activeId])
 
   function move(id: number, rank: number, body: HTMLTableSectionElement | null, announceRank = true) {
@@ -180,7 +173,7 @@ export function useDragOrder<T extends { id: number }>(items: T[], endpoint: str
 const grip = {
   type: "button" as const,
   className: "cursor-grab touch-none rounded p-1 text-muted-foreground select-none hover:bg-muted hover:text-foreground active:cursor-grabbing aria-disabled:cursor-default aria-disabled:opacity-40 aria-disabled:hover:bg-transparent pointer-coarse:p-2",
-  children: <GripVertical className="size-4" />,
+  children: <DragGripIcon className="size-4" />,
 }
 
 type GripProps = ComponentProps<"button"> & { name: string }

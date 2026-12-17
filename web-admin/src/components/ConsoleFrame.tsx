@@ -54,8 +54,8 @@ function UpdateIndicator({ info }: { info: Versions }) {
 }
 
 const LiveFleetView = memo(function LiveFleetView(p: { site: string; refusal: string; role: UserRole }) {
-  const { nodes, refresh } = useNodes()
-  return <FleetPage nodes={nodes ?? []} refresh={refresh} site={p.site} refusal={p.refusal} role={p.role} />
+  const fleet = useNodes()
+  return <FleetPage nodes={fleet.nodes ?? []} refresh={fleet.refresh} site={p.site} refusal={p.refusal} role={p.role} />
 })
 
 function ProbeView({ path, site, role, go }: Page) {
@@ -78,7 +78,7 @@ export function Admin(props: FrameProps) {
   const route = isAdmin && path === "/admin/path-probes" ? "/admin/ping" : path
   const current = routes.find(([url]) => url === route)
   useEffect(() => { if (!isAdmin && !current) go("/admin/nodes") }, [isAdmin, current, go])
-  useEffect(() => {
+  useEffect(function centerActiveNavItem() {
     // Only the horizontal mobile strip scrolls. Avoid synchronously
     // laying out the entire fleet to center a desktop sidebar item.
     if (matchMedia("(min-width: 48rem)").matches) return
@@ -87,8 +87,7 @@ export function Admin(props: FrameProps) {
     if (!bar || !cur) return
     const br = bar.getBoundingClientRect()
     const cr = cur.getBoundingClientRect()
-    if (cr.left < br.left || cr.right > br.right) bar.scrollLeft += cr.left - br.left - (br.width - cr.width) / 2
-  }, [path])
+    if (cr.left < br.left || cr.right > br.right) bar.scrollLeft += cr.left - br.left - (br.width - cr.width) / 2 }, [path])
 
   const render = (current ?? menu[0])[4]
   const content = render({ ...props, role, versions, reload })

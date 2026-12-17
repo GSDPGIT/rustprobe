@@ -1,6 +1,6 @@
 import { Inline, Action, Flow, MatrixTable, Columns, surfaceBox, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
+import { useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -9,11 +9,7 @@ import { IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
 import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
-import {
-  liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn,
-  isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates,
-  sortFleet, type FleetOrder,
-} from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates, sortFleet, type FleetOrder } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 type SortField = Exclude<FleetOrder, "expiry">
@@ -85,27 +81,22 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
   node: Node; eager: boolean; observer: ReturnType<typeof slotObserver> | null; spanCount: number; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState<boolean>(false)
   const [near, setNear] = useState(eager || !observer)
   const slotRef = useRef<HTMLTableRowElement | null>(null)
-  useEffect(() => {
+  useEffect(function trackRowVisibility() {
     if (!observer) { setNear(true); return }
-    const el = slotRef.current
-    if (!el) return
-    return observer.watch(el, (visible) => setNear(visible))
+    const rowEl = slotRef.current
+    if (rowEl) return observer.watch(rowEl, (visible) => setNear(visible))
   }, [observer])
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
   if (observer && !near && !expanded) {
-    return (
-      <tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true">
-        <td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} />
-      </tr>
-    )
+    return <tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true"><td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} /></tr>
   }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
   const bars = resourceBars(node, live)
 
-  return (
+  const content = (
     <>
       <tr ref={slotRef} tabIndex={0} aria-expanded={expanded} onPointerEnter={onWarmDetail} onClick={toggle}
         onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), toggle())}
@@ -144,6 +135,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
       </tr>}
     </>
   )
+  return content
 })
 
 function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, onOpen, onShare }: {
@@ -167,11 +159,9 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
   return stack({ space: 3, className: "text-xs" },
     <Flow wrap split>
       <Flow wrap>
-        <span className="font-semibold text-foreground">{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}C` : `${node.cpu_cores}C CPU`}</span>
-        <span className="text-muted-foreground">·</span>
+        <span className="font-semibold text-foreground">{node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores}C` : `${node.cpu_cores}C CPU`}</span><span className="text-muted-foreground">·</span>
         <span className="text-muted-foreground">{[osName(node.os), node.kernel, node.virt !== "none" && node.virt, node.arch].filter(Boolean).join(" / ")}</span>
-        <RemarkPills node={node} />
-        {live && <RouteUnlockPills routes={live.routes} unlocks={live.unlocks} />}
+        <RemarkPills node={node} />{live && <RouteUnlockPills routes={live.routes} unlocks={live.unlocks} />}
       </Flow>
       <Flow>
         <Action layout="compact" onClick={(ev) => { ev.stopPropagation(); onShare() }}
