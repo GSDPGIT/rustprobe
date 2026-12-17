@@ -94,7 +94,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
   }, [observer])
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
   if (observer && !near && !expanded) {
-    return <tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true"><td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} /></tr>
+    return <><tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true"><td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} /></tr></>
   }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
   const bars = resourceBars(node, live)
