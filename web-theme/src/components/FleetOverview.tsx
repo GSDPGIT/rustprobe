@@ -92,7 +92,7 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
 
   const isEditorial = layout === "editorial", isTerminal = layout === "terminal" || skin?.arch === "terminal-hud"
   const isBlade = layout === "quitaview" || skin?.arch === "blade-wide"
-  const isCapsule = layout === "komari" || layout === "glass" || skin?.arch === "capsule-rings" || skin?.arch === "capsule-bars"
+  const isCapsule = layout === "glass" || skin?.arch === "capsule-rings" || skin?.arch === "capsule-bars"
   const tileShell = cn("p-3.5", isEditorial ? "editorial-grid-cell bg-card" : cn("surface", isBlade && "rounded-[16px]", isCapsule && "rounded-2xl", isTerminal && "rounded-md font-mono"))
   const shell = { shellClass: tileShell, editorial: isEditorial }
   const statusChips = useMemo(

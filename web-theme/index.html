@@ -22,7 +22,7 @@
           const t = localStorage.getItem("theme");
           const d = t === "dark" || ((t === "system" || !t) && matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.classList.toggle("dark", d);
-          const L = /^(bento|nezha|komari|terminal|glass|editorial)$/;
+          const L = /^(bento|terminal|glass|editorial)$/;
           const P = /^p[1-6]$/;
           const sl = localStorage.getItem("rustprobe_layout");
           const sp = localStorage.getItem("rustprobe_palette");
@@ -37,7 +37,7 @@
               terminal: ["terminal", "p1"],
               bento: ["bento", "p2"],
               obsidian: ["bento", "p4"],
-              lumina: ["komari", "p1"],
+              lumina: ["glass", "p2"],
             }[s];
             if (s) {
               [layout, palette] = Array.isArray(m) ? m : ["bento", "p1"];

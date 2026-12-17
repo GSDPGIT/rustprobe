@@ -111,6 +111,6 @@ curl -fsSL https://rustprobe.com/install.sh | sudo sh -s -- --site https://statu
 
 ## 致谢与协议
 
-感谢 原上游作者 stqfdyr 及贡献者（见 [MIT 许可](LICENSE)）、[Beszel](https://github.com/henrygd/beszel)、[哪吒监控](https://github.com/nezhahq/nezha)、Komari 与 [ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 的灵感启发。
+感谢 [Beszel](https://github.com/henrygd/beszel)、[哪吒监控](https://github.com/nezhahq/nezha)、Komari 与 [ServerStatus-Rust](https://github.com/zdz/ServerStatus-Rust) 等开源探针项目的灵感启发。
 
 本项目采用 [MIT License](LICENSE) 开源。

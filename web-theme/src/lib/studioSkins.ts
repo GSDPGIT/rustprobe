@@ -207,8 +207,6 @@ export const getStudioSkin = (id: string | undefined | null): StudioSkinDef | nu
 
 const LEGACY_LAYOUT_FALLBACK: Record<string, StudioSkinId> = {
   bento: "s317",
-  nezha: "s374",
-  komari: "s06",
   terminal: "s94",
   glass: "s788",
   editorial: "s256",

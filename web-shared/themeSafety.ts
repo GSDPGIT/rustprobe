@@ -10,7 +10,7 @@ export const LEGACY_SKIN_MAP: Record<string, { layout: string; palette: string }
   terminal: { layout: "terminal", palette: "p1" },
   bento: { layout: "bento", palette: "p2" },
   obsidian: { layout: "bento", palette: "p4" },
-  lumina: { layout: "komari", palette: "p1" },
+  lumina: { layout: "glass", palette: "p2" },
 }
 
 // oxlint-disable-next-line no-control-regex

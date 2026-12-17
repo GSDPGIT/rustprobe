@@ -597,9 +597,9 @@ describe("v5.2.0 live FX, annual/daily billing, traffic reset countdown & chart 
   })
 })
 
-describe("7x6 layout & palette engine, placeholder probe, customizable hover & safe custom_css", () => {
-  it("normalizes all 7 layouts x 6 palettes (42 non-repetitive combinations) and rejects invalid values", () => {
-    const layouts: LegacyLayoutId[] = ["bento", "nezha", "komari", "terminal", "glass", "editorial", "quitaview"]
+describe("5x6 layout & palette engine, placeholder probe, customizable hover & safe custom_css", () => {
+  it("normalizes all 5 layouts x 6 palettes (30 non-repetitive combinations) and rejects invalid values", () => {
+    const layouts: LegacyLayoutId[] = ["bento", "terminal", "glass", "editorial", "quitaview"]
     const palettes: PaletteId[] = ["p1", "p2", "p3", "p4", "p5", "p6"]
 
     expect(LAYOUTS.map((l) => l.id)).toEqual(layouts)
@@ -619,8 +619,8 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
         expect(cfg.palette).toBe(palette)
       }
     }
-    // All 42 palette names across 7 layouts are distinct and non-repetitive
-    expect(allPaletteNames.size).toBe(42)
+    // All 30 palette names across 5 layouts are distinct and non-repetitive
+    expect(allPaletteNames.size).toBe(30)
 
     const fallback = normalizeConfig({ layout: "unknown", palette: "p99" })
     expect(fallback.layout).toBe("s317")
@@ -635,7 +635,7 @@ describe("7x6 layout & palette engine, placeholder probe, customizable hover & s
       ["terminal", "terminal", "p1"],
       ["bento", "bento", "p2"],
       ["obsidian", "bento", "p4"],
-      ["lumina", "komari", "p1"],
+      ["lumina", "glass", "p2"],
     ]
     for (const [skin, expectedLayout, expectedPalette] of cases) {
       expect(LEGACY_SKIN_MAP[skin]).toEqual({ layout: expectedLayout, palette: expectedPalette })

@@ -8,7 +8,7 @@ export type ViewMode = typeof viewModes[number]
 const currencies = ["CNY", "USD", "EUR", "HKD", "JPY", "GBP"] as const
 export type TargetCurrency = typeof currencies[number]
 // Runtime validation needs only the identifiers, not the localized skin catalog.
-const legacyLayouts = ["bento", "nezha", "komari", "terminal", "glass", "editorial", "quitaview"] as const
+const legacyLayouts = ["bento", "terminal", "glass", "editorial", "quitaview"] as const
 export type LegacyLayoutId = typeof legacyLayouts[number]
 export type LayoutId = LegacyLayoutId | StudioSkinId
 const paletteIds = ["p1", "p2", "p3", "p4", "p5", "p6"] as const
@@ -27,8 +27,6 @@ export type SkinMeta = { id: SkinId } & Swatch
 
 export const LAYOUTS: readonly LayoutMeta[] = [
   { id: "bento", name: "极光便当", enName: "Bento Grid", desc: "2×2 分段仪表 · 均衡圆角卡片" },
-  { id: "nezha", name: "哪吒经典", enName: "Nezha Classic", desc: "左侧状态竖轨 · 四行紧凑横条" },
-  { id: "komari", name: "Komari 灵动", enName: "Komari Rings", desc: "四联环形仪表 · 灵动胶囊速率" },
   { id: "terminal", name: "运维终端", enName: "Ops NOC HUD", desc: "等宽工程排版 · 高对比格栅 HUD" },
   { id: "glass", name: "液态玻璃", enName: "Liquid Glass", desc: "极光磨砂质感 · 大字号发丝条" },
   { id: "editorial", name: "瑞士网格", enName: "Linear Editorial", desc: "零阴影 1px 分割 · 瑞士排版网格" },
@@ -48,22 +46,6 @@ export const PALETTES_BY_LAYOUT: Record<LegacyLayoutId, readonly PaletteMeta[]> 
     { id: "p4", name: "曜石黑金", swatch: ["#0d0d10", "#d4af37", "#f5d77f"] },
     { id: "p5", name: "樱花绯红", swatch: ["#fdf2f5", "#e11d48", "#fb7185"] },
     { id: "p6", name: "暮光紫罗兰", swatch: ["#f5f3ff", "#7c3aed", "#a78bfa"] },
-  ],
-  nezha: [
-    { id: "p1", name: "经典海蓝", swatch: ["#f0f5fc", "#2563eb", "#38bdf8"] },
-    { id: "p2", name: "深海青碧", swatch: ["#eef8f9", "#0891b2", "#2dd4bf"] },
-    { id: "p3", name: "丹霞琥珀", swatch: ["#fdf6ee", "#d97706", "#f59e0b"] },
-    { id: "p4", name: "极夜石墨", swatch: ["#14161a", "#64748b", "#94a3b8"] },
-    { id: "p5", name: "翠竹清风", swatch: ["#f0f8f2", "#16a34a", "#4ade80"] },
-    { id: "p6", name: "玫瑰陶红", swatch: ["#fcf2f3", "#be123c", "#f43f5e"] },
-  ],
-  komari: [
-    { id: "p1", name: "灵动天青", swatch: ["#f0f9ff", "#0284c7", "#38bdf8"] },
-    { id: "p2", name: "薰衣草雾", swatch: ["#f6f3ff", "#8b5cf6", "#c084fc"] },
-    { id: "p3", name: "蜜桃珊瑚", swatch: ["#fff4f0", "#f97316", "#fb7185"] },
-    { id: "p4", name: "薄荷苏打", swatch: ["#ecfdf5", "#10b981", "#34d399"] },
-    { id: "p5", name: "星夜靛紫", swatch: ["#111322", "#6366f1", "#a855f7"] },
-    { id: "p6", name: "鎏金黑曜", swatch: ["#12100e", "#eab308", "#f59e0b"] },
   ],
   terminal: [
     { id: "p1", name: "矩阵磷绿", swatch: ["#0d1512", "#22c55e", "#4ade80"] },
@@ -117,15 +99,14 @@ export const LEGACY_SKIN_MAP: Record<SkinId, { layout: LayoutId; palette: Palett
   terminal: { layout: "terminal", palette: "p1" },
   bento: { layout: "bento", palette: "p2" },
   obsidian: { layout: "bento", palette: "p4" },
-  lumina: { layout: "komari", palette: "p1" },
+  lumina: { layout: "glass", palette: "p2" },
 }
 
 export const SKIN_IDS = new Set(Object.keys(LEGACY_SKIN_MAP))
 
 export function layoutPaletteToLegacySkin(layout: LayoutId, palette: PaletteId): SkinId {
-  if (layout === "glass") return "crystal"
+  if (layout === "glass") return palette === "p2" ? "lumina" : "crystal"
   if (layout === "terminal") return palette === "p3" ? "cyber" : "terminal"
-  if (layout === "komari") return "lumina"
   if (layout === "bento") {
     if (palette === "p2") return "bento"
     if (palette === "p4") return "obsidian"
