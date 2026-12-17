@@ -100,7 +100,7 @@ export function layouts<Native, Child, Output>(
     }
   }
 
-  return {
+  const primitives = {
     flow,
     Flow: (props: Parameters<typeof flow>[0]) => flow(props),
     FlexItem,
@@ -111,4 +111,5 @@ export function layouts<Native, Child, Output>(
     tracks,
     Tracks: (props: Parameters<typeof tracks>[0]) => tracks(props),
   }
+  return primitives
 }

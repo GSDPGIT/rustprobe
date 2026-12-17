@@ -25,7 +25,7 @@ pub struct OpsIdentity {
 pub struct SignedCommand {
     pub payload_b64: String,
     pub sig_b64: String,
-    #[serde(default)]
+    #[serde(default = "String::new")]
     pub pubkey_b64: String,
 }
 
@@ -46,10 +46,10 @@ macro_rules! dictionary {
             entries
         };
 
-        fn key_to_index(key: &str) -> Option<u64> {
-            match key {
+        fn key_to_index(field: &str) -> Option<u64> {
+            match field {
                 $($key => Some($id),)+
-                _ => None,
+                _unknown => None,
             }
         }
     };
@@ -111,11 +111,7 @@ dictionary! {
 pub fn encode_into(val: &Value, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
     out.extend_from_slice(&SELF_DESCRIBED_CBOR_PREFIX);
-    if let Err(err) = encode_item(val, out, 0) {
-        out.truncate(start);
-        return Err(err);
-    }
-    Ok(())
+    encode_item(val, out, 0).inspect_err(|_| out.truncate(start))
 }
 
 /// Encodes `val` as a newly allocated Self-Described CBOR byte vector.
@@ -177,7 +173,7 @@ fn encode_item(val: &Value, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             });
         }
     }
-    Ok(())
+    anyhow::Ok(())
 }
 
 pub fn decode_f16(bits: u16) -> f64 {
@@ -192,8 +188,8 @@ pub fn decode_f16(bits: u16) -> f64 {
         }
         (31, 0) => f64::from_bits(sign_bit | f64::INFINITY.to_bits()),
         (31, _) => f64::NAN,
-        _ => {
-            let biased = u64::from(exp) + 1023 - 15;
+        (normal_exp, _) => {
+            let biased = u64::from(normal_exp) + 1023 - 15;
             f64::from_bits(sign_bit | (biased << 52) | (u64::from(mant) << 42))
         }
     }

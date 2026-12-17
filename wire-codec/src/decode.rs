@@ -168,7 +168,7 @@ impl<'a> Decoder<'a> {
         match self.receiver {
             Agent if depth > MAX_DEPTH => bail!("CBOR nesting depth exceeded {MAX_DEPTH}"),
             Hub if depth > HUB_MAX_DEPTH => bail!("CBOR nesting exceeds max depth {HUB_MAX_DEPTH}"),
-            _ => {}
+            Agent | Hub => {}
         }
         let head = self.byte()?;
         let ai = head & 0x1f;
@@ -192,9 +192,9 @@ impl<'a> Decoder<'a> {
                     if major != 3 || chunk_ai == 31 {
                         bail!("non-text chunk inside indefinite CBOR text");
                     }
-                    let chunk = reader.text(chunk_ai, "text string", "text", "text string")?;
-                    out.push_str(&chunk);
-                    Ok(())
+                    reader
+                        .text(chunk_ai, "text string", "text", "text string")
+                        .map(|chunk| out.push_str(&chunk))
                 })
                 .map(Value::String),
             3 => self.text(ai, "text string", "text", "text string").map(Value::String),

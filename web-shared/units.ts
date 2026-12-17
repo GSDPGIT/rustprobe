@@ -1,8 +1,8 @@
-const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
-export const FOREVER = "∞"
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const
+export const FOREVER: string = "∞"
 
 const scaleIndex = (amount: number, base: number) =>
-  Math.min(Math.floor(Math.log(amount) / Math.log(base)), UNITS.length - 1)
+  Math.min(Math.floor(Math.log(amount) / Math.log(base)), BYTE_UNITS.length - 1)
 
 export function bytes(amount: number, decimals?: number, base = 1024, compact = false): string {
   if (!amount || amount < 1) return compact ? "0B" : "0 B"
@@ -10,7 +10,7 @@ export function bytes(amount: number, decimals?: number, base = 1024, compact = 
   const scaled = amount / base ** index
   const auto = scaled >= 100 ? 0 : compact || scaled >= 10 ? 1 : 2
   const number = scaled.toFixed(index === 0 ? 0 : decimals ?? auto)
-  return compact ? number + UNITS[index][0] : `${number} ${UNITS[index]}`
+  return compact ? number + BYTE_UNITS[index][0] : `${number} ${BYTE_UNITS[index]}`
 }
 
 export function duration(seconds: number, style: "admin" | "full" | "short"): string {
@@ -36,9 +36,7 @@ export function cachedIntl<T>(build: (code: string) => T) {
       if (formats.size >= 1024) formats.clear()
       try {
         formats.set(code, build(code))
-      } catch {
-        formats.set(code, null)
-      }
+      } catch { formats.set(code, null) }
     }
     return formats.get(code)
   }
@@ -51,15 +49,15 @@ const amountFormat = cachedIntl((currency) =>
 export const money = (val: number, currency: string): string =>
   amountFormat(currency)?.format(val) ?? `${currency} ${val.toFixed(2)}`.trim()
 
-export function pair(used: number, total: number, base = 1024): string {
+export function pair(used: number, total: number, radix = 1024): string {
   if (used > 0 && total > 0) {
-    const idx = scaleIndex(total, base)
-    if (scaleIndex(used, base) === idx) {
+    const idx = scaleIndex(total, radix)
+    if (scaleIndex(used, radix) === idx) {
       const dec = idx === 0 ? 0 : 2
-      const div = base ** idx
-      return `${(used / div).toFixed(dec)} / ${(total / div).toFixed(dec)} ${UNITS[idx]}`
+      const div = radix ** idx
+      return `${(used / div).toFixed(dec)} / ${(total / div).toFixed(dec)} ${BYTE_UNITS[idx]}`
     }
   }
-  const label = (n: number) => bytes(Number.isFinite(n) ? n : 0, undefined, base)
+  const label = (n: number) => bytes(Number.isFinite(n) ? n : 0, undefined, radix)
   return `${label(used)} / ${label(total)}`
 }

@@ -66,7 +66,7 @@ export function palette(admin: boolean) {
     .dark { color-scheme: dark; ${variables(1)} }
     @theme inline { ${aliases} }
   `
-  return {
+  const plugin = {
     name: "rustprobe-palette",
     enforce: "pre" as const,
     transform(css: string, id: string) {
@@ -74,4 +74,5 @@ export function palette(admin: boolean) {
       return css.replace("@rustprobe light;", light).replace("@rustprobe theme;", colors)
     },
   }
+  return plugin
 }

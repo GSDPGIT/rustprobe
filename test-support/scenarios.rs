@@ -6,7 +6,7 @@ macro_rules! scenarios {
         #[$test]
         $($modifier)* fn $name() -> anyhow::Result<()> {
             $body
-            Ok(())
+            anyhow::Ok(())
         }
     };
     // Dependency-free crates use the ordinary infallible harness.
@@ -37,7 +37,7 @@ macro_rules! scenarios {
     })+) => {
         #[cfg(test)]
         $(#[$module_attr])*
-        mod tests {
+        mod spec_tests {
             use super::*;
 
             $($($helper)*)?

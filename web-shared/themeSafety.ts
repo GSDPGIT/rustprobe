@@ -28,9 +28,7 @@ export function isValidWallpaperUrl(raw?: string | null): boolean {
     try {
       const parsed = new URL(u)
       return parsed.protocol === "https:" && parsed.hostname.length > 0 && !parsed.username && !parsed.password
-    } catch {
-      return false
-    }
+    } catch { return false }
   }
   return u.startsWith("/") && !u.startsWith("//")
 }
@@ -87,46 +85,44 @@ function wallpaperToken(arg: string, token: string, plain: boolean) {
 }
 
 function stripBlockedAtRules(css: string): string {
-  let out = "", i = 0
+  let cleaned = "", i = 0
   while (i < css.length) {
     if (css[i] === '"' || css[i] === "'") {
       const q = css[i++]
-      out += q
+      cleaned += q
       while (i < css.length) {
         const ch = css[i++]
-        out += ch
-        if (ch === "\\" && i < css.length) out += css[i++]
+        cleaned += ch
+        if (ch === "\\" && i < css.length) cleaned += css[i++]
         else if (ch === q || ch === "\n" || ch === "\r" || ch === "\f") break
       }
-      continue
+    } else if (css[i] !== "@") {
+      cleaned += css[i++]
+    } else {
+      const start = i++
+      let j = i
+      while (j < css.length && /[ \t\r\n\f]/.test(css[j])) j++
+      const nameEnd = readCssIdent(css, j)
+      const ruleName = stripCssEscapes(css.slice(j, nameEnd)).toLowerCase()
+      if (ruleName !== "import" && ruleName !== "charset" && ruleName !== "namespace") {
+        cleaned += "@"
+      } else {
+        let quote = ""
+        let cursor = nameEnd
+        while (cursor < css.length) {
+          const ch = css[cursor++]
+          if (quote) {
+            if (ch === "\\" && cursor < css.length) cursor++
+            else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") quote = ""
+          } else if (ch === '"' || ch === "'") quote = ch
+          else if (ch === ";") break
+          else if (ch === "{" || ch === "}") { cursor--; break }
+        }
+        i = cursor > start ? cursor : start + 1
+      }
     }
-    if (css[i] !== "@") {
-      out += css[i++]
-      continue
-    }
-    const start = i++
-    let j = i
-    while (j < css.length && /[ \t\r\n\f]/.test(css[j])) j++
-    const nameEnd = readCssIdent(css, j)
-    const ruleName = stripCssEscapes(css.slice(j, nameEnd)).toLowerCase()
-    if (ruleName !== "import" && ruleName !== "charset" && ruleName !== "namespace") {
-      out += "@"
-      continue
-    }
-    let quote = ""
-    let cursor = nameEnd
-    while (cursor < css.length) {
-      const ch = css[cursor++]
-      if (quote) {
-        if (ch === "\\" && cursor < css.length) cursor++
-        else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") quote = ""
-      } else if (ch === '"' || ch === "'") quote = ch
-      else if (ch === ";") break
-      else if (ch === "{" || ch === "}") { cursor--; break }
-    }
-    i = cursor > start ? cursor : start + 1
   }
-  return out
+  return cleaned
 }
 
 function sanitizeCssTokens(css: string): string {
@@ -135,32 +131,32 @@ function sanitizeCssTokens(css: string): string {
     const start = cursor
     if (!/[a-zA-Z_\\-]/.test(css[start])) {
       result += css[cursor++]
-      continue
-    }
-    cursor = readCssIdent(css, start)
-    const ident = css.slice(start, cursor)
-    const key = stripCssEscapes(ident).toLowerCase()
-    let next = cursor
-    while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
+    } else {
+      cursor = readCssIdent(css, start)
+      const ident = css.slice(start, cursor)
+      const key = stripCssEscapes(ident).toLowerCase()
+      let next = cursor
+      while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
 
-    if ((key === "url" || key === "expression" || STRIPPED_URL_FNS.has(key)) && css[next] === "(") {
-      const end = argumentEnd(css, next)
-      const closed = css[end] === ")"
-      cursor = closed ? end + 1 : end
-      if (key === "url") {
-        result += closed
-          ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
-          : "none"
-      } else if (STRIPPED_URL_FNS.has(key)) {
-        result += "none"
-      }
-    } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {
-      cursor = next + 1
-      while (cursor < css.length && !/[;}\n\r]/.test(css[cursor])) cursor++
-      if (css[cursor] === ";") cursor++
-    } else if (css[next] === ":" && (key === "javascript" || key === "vbscript")) {
-      cursor = next + 1
-    } else if (key !== "-moz-binding") result += ident
+      if ((key === "url" || key === "expression" || STRIPPED_URL_FNS.has(key)) && css[next] === "(") {
+        const end = argumentEnd(css, next)
+        const closed = css[end] === ")"
+        cursor = closed ? end + 1 : end
+        if (key === "url") {
+          result += closed
+            ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
+            : "none"
+        } else if (STRIPPED_URL_FNS.has(key)) {
+          result += "none"
+        }
+      } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {
+        cursor = next + 1
+        while (cursor < css.length && !/[;}\n\r]/.test(css[cursor])) cursor++
+        if (css[cursor] === ";") cursor++
+      } else if (css[next] === ":" && (key === "javascript" || key === "vbscript")) {
+        cursor = next + 1
+      } else if (key !== "-moz-binding") result += ident
+    }
   }
   return result
 }

@@ -27,7 +27,7 @@ function render(nodes, isLive) {
   stats.textContent = `${online}/${nodes.length} ONLINE`;
   grid.textContent = "";
 
-  for (const n of nodes) {
+  nodes.forEach((n) => {
     const m = n.metrics || {};
     const cpu = Math.round(Number(m.cpu || 0));
     const mem = pct(Number(m.mem_used || 0), Number(m.mem_total || n.mem_total || 0));
@@ -57,7 +57,7 @@ function render(nodes, isLive) {
       card.appendChild(meter);
     }
     grid.appendChild(card);
-  }
+  });
 }
 
 let pollInFlight = false;
@@ -74,16 +74,14 @@ async function poll() {
     const list = Array.isArray(data.nodes) ? data.nodes : [];
     hasLiveHub = true;
     render(list.length > 0 ? list : (location.protocol === "file:" ? MOCK_NODES : []), true);
-  } catch {
-    if (!hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-      render(MOCK_NODES, false);
-    } else {
+  } catch (_err) {
+    const localPreview = !hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1");
+    if (localPreview) render(MOCK_NODES, false);
+    else {
       const badge = document.getElementById("mode-badge");
       if (badge) badge.textContent = "OFFLINE";
     }
-  } finally {
-    pollInFlight = false;
-  }
+  } finally { pollInFlight = false; }
 }
 
 function syncPolling() {

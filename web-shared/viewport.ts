@@ -30,7 +30,7 @@ export function slotObserver(
     if (!targets.size) detach = start?.()
     targets.set(element, visit)
     observer.observe(element)
-    return () => {
+    const unobserve = () => {
       targets.delete(element)
       forget?.(element)
       observer?.unobserve(element)
@@ -41,6 +41,7 @@ export function slotObserver(
         detach = undefined
       }
     }
+    return unobserve
   }
 }
 
@@ -72,8 +73,7 @@ export function whileVisible(start: () => () => void) {
     stop = document.visibilityState === "visible" ? start() : undefined
   }
   document.addEventListener("visibilitychange", refresh)
-  refresh()
-  return {
+  const controller = {
     refresh,
     dispose() {
       document.removeEventListener("visibilitychange", refresh)
@@ -81,4 +81,6 @@ export function whileVisible(start: () => () => void) {
       stop = undefined
     },
   }
+  controller.refresh()
+  return controller
 }

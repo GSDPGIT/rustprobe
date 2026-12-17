@@ -5,85 +5,28 @@
   const IS_EN = (qs.get("lang") || "").toLowerCase().startsWith("en");
   document.documentElement.lang = IS_EN ? "en" : "zh-CN";
 
+  const mockNode = (id, name, group, country, os, cpu_cores, sla_30d, ping_ms, bars, metrics) =>
+    ({ id, name, group, country, os, cpu_cores, online: true, sla_30d, ping_ms, bars, metrics });
+
   const MOCK_NODES = [
-    {
-      id: 1,
-      name: "US-LAX · CN2 GIA",
-      group: IS_EN ? "North America" : "北美优化",
-      country: "US",
-      os: "Debian 12",
-      cpu_cores: 4,
-      online: true,
-      sla_30d: 99.98,
-      ping_ms: 136.4,
-      bars: [34, 41, 38, 45, 52, 49, 44, 39, 42, 48, 55, 51, 46, 40, 38, 43],
-      metrics: { uptime: 4060800, cpu: 18.4, mem_used: 1.48e9, mem_total: 4.0e9, disk_used: 14.2e9, disk_total: 50.0e9, net_rx: 42.6e6, net_tx: 38.2e6 },
-    },
-    {
-      id: 2,
-      name: "JP-TYO · IIJ Edge",
-      group: IS_EN ? "Asia Pacific" : "亚太精品",
-      country: "JP",
-      os: "Ubuntu 24",
-      cpu_cores: 2,
-      online: true,
-      sla_30d: 99.96,
-      ping_ms: 52.1,
-      bars: [28, 32, 35, 39, 44, 48, 43, 37, 34, 38, 42, 47, 45, 39, 36, 35],
-      metrics: { uptime: 4838400, cpu: 24.6, mem_used: 1.84e9, mem_total: 4.0e9, disk_used: 17.5e9, disk_total: 50.0e9, net_rx: 28.4e6, net_tx: 23.9e6 },
-    },
-    {
-      id: 3,
-      name: "HK-HKG · CMI Direct",
-      group: IS_EN ? "Asia Pacific" : "亚太精品",
-      country: "HK",
-      os: "Alpine 3",
-      cpu_cores: 2,
-      online: true,
-      sla_30d: 99.99,
-      ping_ms: 33.5,
-      bars: [22, 25, 29, 31, 34, 38, 36, 33, 29, 31, 35, 37, 34, 30, 28, 27],
-      metrics: { uptime: 5616000, cpu: 31.8, mem_used: 1.16e9, mem_total: 2.0e9, disk_used: 8.2e9, disk_total: 20.0e9, net_rx: 64.2e6, net_tx: 59.1e6 },
-    },
-    {
-      id: 4,
-      name: "SG-SIN · BGP Pro",
-      group: IS_EN ? "Asia Pacific" : "亚太精品",
-      country: "SG",
-      os: "Debian 12",
-      cpu_cores: 4,
-      online: true,
-      sla_30d: 99.95,
-      ping_ms: 68.4,
-      bars: [30, 36, 42, 40, 46, 50, 48, 44, 41, 45, 49, 53, 47, 42, 39, 40],
-      metrics: { uptime: 3196800, cpu: 22.1, mem_used: 2.24e9, mem_total: 4.0e9, disk_used: 21.6e9, disk_total: 60.0e9, net_rx: 35.8e6, net_tx: 31.4e6 },
-    },
-    {
-      id: 5,
-      name: "DE-FRA · 9929 Core",
-      group: IS_EN ? "Europe" : "欧洲骨干",
-      country: "DE",
-      os: "Ubuntu 24",
-      cpu_cores: 4,
-      online: true,
-      sla_30d: 99.97,
-      ping_ms: 156.2,
-      bars: [42, 46, 51, 55, 60, 58, 53, 49, 47, 52, 57, 61, 56, 50, 48, 49],
-      metrics: { uptime: 6220800, cpu: 19.5, mem_used: 1.92e9, mem_total: 8.0e9, disk_used: 26.0e9, disk_total: 80.0e9, net_rx: 29.5e6, net_tx: 26.8e6 },
-    },
-    {
-      id: 6,
-      name: "GB-LON · EU Mesh",
-      group: IS_EN ? "Europe" : "欧洲骨干",
-      country: "GB",
-      os: "Debian 12",
-      cpu_cores: 2,
-      online: true,
-      sla_30d: 99.94,
-      ping_ms: 164.8,
-      bars: [38, 44, 48, 52, 56, 54, 50, 46, 44, 49, 54, 58, 52, 47, 45, 46],
-      metrics: { uptime: 2764800, cpu: 15.2, mem_used: 1.28e9, mem_total: 4.0e9, disk_used: 12.4e9, disk_total: 40.0e9, net_rx: 21.7e6, net_tx: 19.3e6 },
-    },
+    mockNode(1, "US-LAX · CN2 GIA", IS_EN ? "North America" : "北美优化", "US", "Debian 12", 4, 99.98, 136.4,
+      [34, 41, 38, 45, 52, 49, 44, 39, 42, 48, 55, 51, 46, 40, 38, 43],
+      { uptime: 4060800, cpu: 18.4, mem_used: 1.48e9, mem_total: 4.0e9, disk_used: 14.2e9, disk_total: 50.0e9, net_rx: 42.6e6, net_tx: 38.2e6 }),
+    mockNode(2, "JP-TYO · IIJ Edge", IS_EN ? "Asia Pacific" : "亚太精品", "JP", "Ubuntu 24", 2, 99.96, 52.1,
+      [28, 32, 35, 39, 44, 48, 43, 37, 34, 38, 42, 47, 45, 39, 36, 35],
+      { uptime: 4838400, cpu: 24.6, mem_used: 1.84e9, mem_total: 4.0e9, disk_used: 17.5e9, disk_total: 50.0e9, net_rx: 28.4e6, net_tx: 23.9e6 }),
+    mockNode(3, "HK-HKG · CMI Direct", IS_EN ? "Asia Pacific" : "亚太精品", "HK", "Alpine 3", 2, 99.99, 33.5,
+      [22, 25, 29, 31, 34, 38, 36, 33, 29, 31, 35, 37, 34, 30, 28, 27],
+      { uptime: 5616000, cpu: 31.8, mem_used: 1.16e9, mem_total: 2.0e9, disk_used: 8.2e9, disk_total: 20.0e9, net_rx: 64.2e6, net_tx: 59.1e6 }),
+    mockNode(4, "SG-SIN · BGP Pro", IS_EN ? "Asia Pacific" : "亚太精品", "SG", "Debian 12", 4, 99.95, 68.4,
+      [30, 36, 42, 40, 46, 50, 48, 44, 41, 45, 49, 53, 47, 42, 39, 40],
+      { uptime: 3196800, cpu: 22.1, mem_used: 2.24e9, mem_total: 4.0e9, disk_used: 21.6e9, disk_total: 60.0e9, net_rx: 35.8e6, net_tx: 31.4e6 }),
+    mockNode(5, "DE-FRA · 9929 Core", IS_EN ? "Europe" : "欧洲骨干", "DE", "Ubuntu 24", 4, 99.97, 156.2,
+      [42, 46, 51, 55, 60, 58, 53, 49, 47, 52, 57, 61, 56, 50, 48, 49],
+      { uptime: 6220800, cpu: 19.5, mem_used: 1.92e9, mem_total: 8.0e9, disk_used: 26.0e9, disk_total: 80.0e9, net_rx: 29.5e6, net_tx: 26.8e6 }),
+    mockNode(6, "GB-LON · EU Mesh", IS_EN ? "Europe" : "欧洲骨干", "GB", "Debian 12", 2, 99.94, 164.8,
+      [38, 44, 48, 52, 56, 54, 50, 46, 44, 49, 54, 58, 52, 47, 45, 46],
+      { uptime: 2764800, cpu: 15.2, mem_used: 1.28e9, mem_total: 4.0e9, disk_used: 12.4e9, disk_total: 40.0e9, net_rx: 21.7e6, net_tx: 19.3e6 }),
   ];
 
   function pct(used, total) {
@@ -167,7 +110,7 @@
 
     if (!grid) return;
     grid.textContent = "";
-    for (const n of nodes) {
+    nodes.forEach((n) => {
       const m = n.metrics || {};
       const cpu = Math.round(Number(m.cpu ?? 0));
       const mem = pct(Number(m.mem_used ?? 0), Number(m.mem_total ?? n.mem_total ?? 0));
@@ -245,7 +188,7 @@
       card.appendChild(foot);
 
       grid.appendChild(card);
-    }
+    });
   }
 
   let pollInFlight = false;
@@ -265,17 +208,14 @@
       const list = Array.isArray(data.nodes) ? data.nodes : [];
       hasLiveHub = true;
       render(list.length > 0 ? list : (location.protocol === "file:" ? MOCK_NODES : []), true);
-      return;
-    } catch {
-      if (!hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-        render(MOCK_NODES, false);
-      } else {
+    } catch (_err) {
+      const localPreview = !hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1");
+      if (localPreview) render(MOCK_NODES, false);
+      else {
         const badge = document.getElementById("mode-badge");
         if (badge) badge.textContent = IS_EN ? "OFFLINE" : "已离线";
       }
-    } finally {
-      pollInFlight = false;
-    }
+    } finally { pollInFlight = false; }
   }
 
   function syncPolling() {

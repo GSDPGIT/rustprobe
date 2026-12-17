@@ -1,6 +1,6 @@
 type ErrorBody = Record<string, unknown>
 
-export class ApiError extends Error {
+export class ApiError extends globalThis.Error {
   readonly status: number
   declare readonly data?: ErrorBody
 

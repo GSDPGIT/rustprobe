@@ -76,7 +76,8 @@ function Invoke-SC {
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw "sc.exe $($args[0]) failed ($($process.ExitCode)): $output $errors" }
         return $output
-    } finally {
+    }
+    finally {
         $process.Dispose()
     }
 }
@@ -115,7 +116,8 @@ function Protect-ServiceDirectory([string]$Path, [string]$ServiceRights) {
         throw "$Path is not a directory"
     } elseif ($PSVersionTable.PSVersion.Major -le 5) {
         [void][IO.Directory]::CreateDirectory($Path, $acl)
-    } else {
+    }
+    else {
         [void][System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path)
     }
     Assert-TrustedPath $Path
@@ -239,7 +241,8 @@ function Get-AgentSnapshot {
 function Set-AgentFile([string]$Source, [string]$Destination) {
     if ([IO.File]::Exists($Destination)) {
         [IO.File]::Replace($Source, $Destination, [NullString]::Value)
-    } else {
+    }
+    else {
         [IO.File]::Move($Source, $Destination)
     }
     Protect-AgentFile $Destination
@@ -290,7 +293,8 @@ function Restore-AgentTransaction([string]$Stage) {
             if ((Get-AgentServiceState) -eq "StopPending") { Wait-AgentServiceState "Stopped" }
             Start-Service -Name $ServiceName
             Wait-AgentServiceState "Running"
-        } finally {
+        }
+        finally {
             if ($snapshot.Start -eq "disabled") { Invoke-SC config $ServiceName start= disabled | Out-Null }
         }
     }
@@ -330,7 +334,8 @@ function Resolve-ReleaseVerifier {
     }
     try {
         $opensslVersion = [string]((& $opensslPath version 2>$null) | Select-Object -First 1)
-    } catch {
+    }
+    catch {
         $opensslVersion = ""
     }
     $opensslVersion = $opensslVersion.Trim()
@@ -346,7 +351,8 @@ function Set-AgentService($Snapshot) {
     if ($Snapshot.ServicePresent) {
         $start = if ($Snapshot.Start -eq "disabled") { "demand" } else { $Snapshot.Start }
         Invoke-SC config @settings $start | Out-Null
-    } else {
+    }
+    else {
         Invoke-SC create @settings auto DisplayName= "RustProbe Agent" | Out-Null
         Invoke-SC description $ServiceName "RustProbe lightweight cross-platform telemetry agent" | Out-Null
         Invoke-SC failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
@@ -385,7 +391,8 @@ function Save-AgentRelease([string]$StageExe, [string]$Arch) {
     $download = $null
     try {
         $download = Invoke-WebRequest -Uri $HubDownloadUrl -OutFile $StageExe -PassThru -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0
-    } catch {
+    }
+    catch {
         Write-Host "hub binary endpoint unavailable; fetching the signed GitHub release"
     }
     if ($download) {
@@ -394,7 +401,8 @@ function Save-AgentRelease([string]$StageExe, [string]$Arch) {
             if (-not $encoded) { throw "hub omitted $($proof.Header); upgrade the hub first" }
             [IO.File]::WriteAllBytes($proof.Path, [Convert]::FromBase64String($encoded))
         }
-    } else {
+    }
+    else {
         Invoke-WebRequest -Uri $GhDownloadUrl -OutFile $StageExe -UseBasicParsing -TimeoutSec 300 | Out-Null
         foreach ($proof in $proofs) {
             Invoke-WebRequest -Uri "$GhDownloadUrl$($proof.Suffix)" -OutFile $proof.Path -UseBasicParsing -TimeoutSec 30 | Out-Null
@@ -445,7 +453,8 @@ try {
 
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch {
+    }
+    catch {
         # Ignore on runtimes where system TLS defaults are enforced by the OS.
     }
 
@@ -583,7 +592,8 @@ try {
         if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne $expectedMachine) {
             throw "agent executable is not a Windows PE file for $Arch"
         }
-    } finally {
+    }
+    finally {
         $reader.Dispose()
     }
 
@@ -656,11 +666,13 @@ try {
         }
         if ($version) { Set-AgentFile $stagedVersion $ReleaseFile }
         [IO.Directory]::Move($RecoveryDir, (Join-Path $Stage "committed"))
-    } catch {
+    }
+    catch {
         $failure = $_
         try {
             Restore-AgentTransaction $Stage
-        } catch {
+        }
+        catch {
             throw "service update and rollback failed; run the installer again to retry recovery from $RecoveryDir. Update error: $failure. Recovery error: $_"
         }
         throw $failure
@@ -673,16 +685,19 @@ try {
     if (Test-Path -LiteralPath $OldBinPath) { Remove-Item -LiteralPath $OldBinPath -Force -ErrorAction Continue }
     if ((Get-AgentServiceState) -eq "Running") {
         Write-Host "rustprobe-agent installed, running, and connected to the Hub"
-    } else {
+    }
+    else {
         Write-Host "rustprobe-agent connected to the Hub during verification; existing stopped service state preserved"
     }
-} finally {
+}
+finally {
     try {
         if ($Stage -and (Test-Path -LiteralPath $Stage)) {
             Assert-TrustedPath $Stage
             Remove-Item -LiteralPath $Stage -Force -Recurse -ErrorAction Continue
         }
-    } finally {
+    }
+    finally {
         $installLock.Dispose()
     }
 }

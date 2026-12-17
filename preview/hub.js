@@ -1,10 +1,8 @@
 // Browser-local mock backend for RustProbe theme previews.
 // Answers public REST, SSE/SVG, and delta/gzip WebSocket reads deterministically.
-(() => {
-  "use strict"
-  window.__RUSTPROBE_PREVIEW_HUB__ = true
-
+void (function previewHub() {
   const DAYS_CAP = 365
+  window.__RUSTPROBE_PREVIEW_HUB__ = true
   const KB = 1024
   const MB = 1 << 20
   const GB = 1 << 30
@@ -118,7 +116,7 @@
     const cpu = +Math.min(100, 5 + 18 * wave * prng(id, 1) + 14 * jitter(2)).toFixed(2)
     const steal = +Math.min(35, id % 7 === 0 ? 6.2 + 4.5 * jitter(21) : 0.1 + 0.8 * jitter(21)).toFixed(2)
     const rx = Math.round((2e5 + 3.2e6 * prng(id, 3) * wave) * (0.5 + jitter(4)))
-    return {
+    const sample = {
       cpu,
       cpu_steal: steal,
       cpu_iowait: +(0.15 + 2.8 * jitter(22)).toFixed(2),
@@ -128,6 +126,7 @@
       disk_read: Math.round(4096 + 8e5 * prng(id, 25) * jitter(26)),
       disk_write: Math.round(8192 + 1.4e6 * prng(id, 27) * jitter(28)),
     }
+    return sample
   }
 
   const capacityOf = (id) => ({
@@ -177,41 +176,41 @@
 
   // Inventory is static in the preview. Only GPU readings depend on the clock.
   const inventory = id => {
-    const out = {}
+    const inv = {}
     const cRows = CONTAINER_PRESETS[id === 5 ? 2 : id]
     if (cRows) {
-      out.containers = cRows.map(([name, image, state, status, cpu, memMb]) => ({ name, image, state, status, cpu, mem: memMb * MB }))
-      out.containers_total = out.containers.length
-      out.containers_running = out.containers.filter((c) => c.state === "running").length
+      inv.containers = cRows.map(([name, image, state, status, cpu, memMb]) => ({ name, image, state, status, cpu, mem: memMb * MB }))
+      inv.containers_total = inv.containers.length
+      inv.containers_running = inv.containers.filter((c) => c.state === "running").length
     }
     if (id === 1 || id === 5 || id === 10) {
-      out.smart = [{ device: "nvme0n1", model: "Samsung SSD 990 PRO 2TB", health: "ok", temp: 41, wear_pct: 3, power_hours: 4280 + id * 120 }]
+      inv.smart = [{ device: "nvme0n1", model: "Samsung SSD 990 PRO 2TB", health: "ok", temp: 41, wear_pct: 3, power_hours: 4280 + id * 120 }]
     } else if (id === 7 || id === 12) {
-      out.smart = [
+      inv.smart = [
         { device: "nvme0n1", model: "WD Black SN850X 2TB", health: "ok", temp: 39, wear_pct: 6, power_hours: 9420 },
         { device: "sda", model: "Seagate Exos X18 16TB", health: id === 12 ? "warn" : "ok", temp: 44, wear_pct: id === 12 ? 84 : 18, power_hours: 36850 },
       ]
     }
     const rRows = ROUTE_PRESETS[id === 17 ? 5 : id]
-    if (rRows) out.routes = rRows.map(([carrier, detail, line, rtt_ms]) => ({ carrier, detail, line, rtt_ms }))
+    if (rRows) inv.routes = rRows.map(([carrier, detail, line, rtt_ms]) => ({ carrier, detail, line, rtt_ms }))
     const uRow = UNLOCK_PRESETS[id]
-    if (uRow) out.unlocks = uRow[1].map(([service, status, reg]) => ({ region: reg ?? uRow[0], service, status }))
+    if (uRow) inv.unlocks = uRow[1].map(([service, status, reg]) => ({ region: reg ?? uRow[0], service, status }))
     const sRow = servicesFor(id)
     if (sRow) {
-      out.oom_kills = sRow[0]
-      out.services = sRow[1].map(([kind, name, detail, ok]) => ({ detail, kind, name, ok, target: `${kind}:${name}` }))
+      inv.oom_kills = sRow[0]
+      inv.services = sRow[1].map(([kind, name, detail, ok]) => ({ detail, kind, name, ok, target: `${kind}:${name}` }))
     }
-    if (id === 2) out.ssh_failed = 386
+    if (id === 2) inv.ssh_failed = 386
     if (id === 12) {
-      out.ssh_failed = 1428
-      out.pve = { lxc_running: 6, lxc_total: 7, qemu_running: 2, qemu_total: 2 }
-      out.ups = { charge_pct: 100, load_pct: 22, power_w: 96, runtime_secs: 2640, status: "OL" }
-      out.zfs = [
+      inv.ssh_failed = 1428
+      inv.pve = { lxc_running: 6, lxc_total: 7, qemu_running: 2, qemu_total: 2 }
+      inv.ups = { charge_pct: 100, load_pct: 22, power_w: 96, runtime_secs: 2640, status: "OL" }
+      inv.zfs = [
         { alloc: Math.round(3.4 * 1024 * GB), health: "ONLINE", name: "tank", size: 8 * 1024 * GB },
         { alloc: 620 * GB, health: "ONLINE", name: "nvme-vm", size: 1024 * GB },
       ]
     }
-    return out
+    return inv
   }
 
   const baseRtt = (cc, tid) => {
@@ -308,9 +307,7 @@
   ]
 
   const stripHardware = (row) => {
-    const cleanMetrics = row.metrics
-      ? { ...row.metrics, containers: undefined, containers_running: undefined, containers_total: undefined, gpus: undefined, smart: undefined, disks: undefined, pve: undefined, ups: undefined, zfs: undefined, ssh_failed: undefined }
-      : null
+    const cleanMetrics = row.metrics ? { ...row.metrics, containers: undefined, containers_running: undefined, containers_total: undefined, gpus: undefined, smart: undefined, disks: undefined, pve: undefined, ups: undefined, zfs: undefined, ssh_failed: undefined } : null
     return { ...row, rbl_hits: undefined, price: 0, currency: "", expires_at: null, expires_in: null, billing_months: 0, cpu_name: "", os: "", kernel: "", virt: "", metrics: cleanMetrics }
   }
 
@@ -363,8 +360,7 @@
     const page = pageInfo(slug, url)
     const link = `${url.origin}/s/${encodeURIComponent(slug)}`
     const entries = incidentList(unixNow())
-      .map((i) => `    <item><guid isPermaLink="false">${xmlSafe(slug)}-incident-${i.id}</guid><title>[${xmlSafe(i.status.toUpperCase())}] ${xmlSafe(i.title)}</title><link>${xmlSafe(link)}</link><pubDate>${new Date(i.created_at * 1000).toUTCString()}</pubDate><description>${xmlSafe(i.message || "")}</description></item>`)
-      .join("\n")
+      .map((i) => `    <item><guid isPermaLink="false">${xmlSafe(slug)}-incident-${i.id}</guid><title>[${xmlSafe(i.status.toUpperCase())}] ${xmlSafe(i.title)}</title><link>${xmlSafe(link)}</link><pubDate>${new Date(i.created_at * 1000).toUTCString()}</pubDate><description>${xmlSafe(i.message || "")}</description></item>`).join("\n")
     return success("application/rss+xml; charset=utf-8",
       `<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${xmlSafe(page.title)}</title><link>${xmlSafe(link)}</link><description>${xmlSafe(page.subtitle || "Service Status RSS Feed")}</description><lastBuildDate>${new Date().toUTCString()}</lastBuildDate>\n${entries}\n</channel></rss>`,
     )
@@ -394,14 +390,15 @@
     const count = state === "fresh" ? 0 : Math.max(0, Math.floor((until - since) / step) + 1)
     const series = qp.get("series")
     const result = { metrics: [], ping: [], step, probes: {}, probe_meta: {}, loss: {} }
-    if (series !== "ping") {
+    const includeMetrics = series !== "ping"
+    if (includeMetrics) {
       const baseRatio = 0.14 + 0.78 * prng(entry.id, 10)
       result.metrics = Array.from({ length: count }, (_, index) => {
         const ts = since + index * step
         const smp = synthSample(entry.id, ts)
         const peak = 1 + 1.8 * prng(entry.id, ts, 11)
         const diskRatio = Math.max(0.05, baseRatio - Math.min(0.18, Math.max(0, (now - ts) / 86400) * 0.0004))
-        return {
+        const point = {
           ts, minutes: ts + step > until ? Math.max(1, Math.floor((until - ts) / 60)) : step / 60,
           cpu: smp.cpu, cpu_max: +Math.min(100, smp.cpu * peak).toFixed(2), cpu_steal: smp.cpu_steal,
           mem_used: Math.round(memCap * (0.3 + 0.22 * prng(entry.id, ts, 12))),
@@ -412,6 +409,7 @@
           udp: Math.round(4 + 2 * prng(entry.id, ts, 15)),
           procs: Math.round(88 + entry.id + 4 * prng(entry.id, ts, 16)), temp: smp.temp,
         }
+        return point
       })
     }
     if (series === "metrics") return result
@@ -430,17 +428,17 @@
         if (roll < 0.022) {
           dropped++
           result.ping.push({ ts, task_id: id, latency: null, loss: 100 })
-          continue
+        } else {
+          const spike = roll > 0.988 ? 160 + Math.round(180 * prng(entry.id, ts, 99)) : 0
+          const latency = Math.round(baseline + 12 * prng(entry.id, ts, id, 1) + spike)
+          const row = { ts, task_id: id, latency }
+          if (roll < 0.05) row.loss = Math.round(10 + 35 * prng(entry.id, ts, 71))
+          if (step > 60) {
+            const spread = Math.round(3 + 14 * prng(entry.id, ts, id, 2))
+            row.band = [Math.max(2, latency - spread), latency + spread]
+          }
+          result.ping.push(row)
         }
-        const spike = roll > 0.988 ? 160 + Math.round(180 * prng(entry.id, ts, 99)) : 0
-        const latency = Math.round(baseline + 12 * prng(entry.id, ts, id, 1) + spike)
-        const row = { ts, task_id: id, latency }
-        if (roll < 0.05) row.loss = Math.round(10 + 35 * prng(entry.id, ts, 71))
-        if (step > 60) {
-          const spread = Math.round(3 + 14 * prng(entry.id, ts, id, 2))
-          row.band = [Math.max(2, latency - spread), latency + spread]
-        }
-        result.ping.push(row)
       }
       if (dropped) result.loss[id] = +((100 * dropped) / count).toFixed(2)
     }
@@ -515,12 +513,13 @@
     const samples = pushSamples(id, count, 60, baseMs)
     const stale = age > 120
     const st = stale ? { failRate: 0, avg: 176, p99: 192 } : statsFromSamples(samples)
-    return {
+    const summary = {
       id, name, group_name, node_id, chain, interval_secs: 60, grace_secs: 60, alert_after: 3,
       fail_rate_1h: st.failRate, avg_ms_1h: st.avg, p99_ms_1h: st.p99, samples, bars: samples,
       last_push_at: now - age, last_status: "ok", last_ping_ms: fixed ?? samples[samples.length - 1]?.ping_ms ?? 265,
       last_msg, stale,
     }
+    return summary
   }
   const publicPushData = (now = unixNow()) => ({ checks: PUSH_CHECKS.map(check => checkSummary(check, now)) })
 
@@ -533,13 +532,14 @@
     const count = clamp(Math.floor((win * 3600) / stepSec), 24, 360)
     const samples = pushSamples(id, count, stepSec, id === 2 ? 268 : 176)
     const st = statsFromSamples(samples)
-    return {
+    const history = {
       check: mon, hours: win, samples,
       stats: {
         count: samples.length, latest_ms: st.max,
         avg_ms: st.avg, p99_ms: st.p99, min_ms: st.min, max_ms: st.max, fail_rate: st.failRate,
       },
     }
+    return history
   }
 
   const svgPill = (left, right, dot, dark) => {
@@ -615,12 +615,12 @@
 
   const toUrl = (raw) => new URL(raw, document.baseURI)
   const rawFetch = window.fetch
-  window.fetch = function fetch(input, init) {
+  window.fetch = function previewFetch(input, init) {
     let reply = null
     try {
       const req = input instanceof Request ? input : null
       reply = dispatchApi(init?.method ?? req?.method ?? "GET", toUrl(req ? req.url : String(input)))
-    } catch {}
+    } catch (_err) { reply = null }
     return reply ? Promise.resolve(new Response(reply.body, { status: reply.status, headers: { "content-type": reply.type } })) : rawFetch.call(this, input, init)
   }
 
@@ -637,8 +637,7 @@
 
   class MockStreamSocket extends EventTarget {
     constructor(url, gzip, delta) {
-      super()
-      Object.assign(this, { url: url.href.replace(/^http/, "ws"), readyState: 0, binaryType: "blob", protocol: "", extensions: "", bufferedAmount: 0, onopen: null, onmessage: null, onerror: null, onclose: null })
+      super(); Object.assign(this, { url: url.href.replace(/^http/, "ws"), readyState: 0, binaryType: "blob", protocol: "", extensions: "", bufferedAmount: 0, onopen: null, onmessage: null, onerror: null, onclose: null })
       this._gz = gzip
       this._delta = delta
       this._seq = 0
@@ -648,12 +647,12 @@
       })
     }
     _transition(from, to, event, onReady) {
-      setTimeout(() => {
+      window.setTimeout(() => {
         if (this.readyState !== from) return
         this.readyState = to
         this._fire(event)
         if (this.readyState === to) onReady?.()
-      })
+      }, 0)
     }
     _fire(ev) {
       this.dispatchEvent(ev)
@@ -672,22 +671,23 @@
       }
       if (this.readyState === this.OPEN) this._fire(new MessageEvent("message", { data: wire, origin: new URL(this.url).origin }))
     }
-    send() {
+    send(_payload) {
       if (this.readyState === this.CONNECTING) {
         throw new DOMException("Still in CONNECTING state.", "InvalidStateError")
       }
     }
-    close(code = 1000, reason = "") {
+    close(closeCode = 1000, closeReason = "") {
       if (this.readyState >= this.CLOSING) return
       this.readyState = this.CLOSING
       clearInterval(this._iv)
-      const event = new CloseEvent("close", { code, reason, wasClean: true })
+      const event = new CloseEvent("close", { code: closeCode, reason: closeReason, wasClean: true })
       this._transition(this.CLOSING, this.CLOSED, event)
     }
   }
   ;["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach((k, idx) => { MockStreamSocket.prototype[k] = idx })
 
-  window.WebSocket = new Proxy(window.WebSocket, {
+  const NativeSocket = window.WebSocket
+  window.WebSocket = new Proxy(NativeSocket, {
     get: (Orig, prop) => (prop === Symbol.hasInstance ? (val) => val instanceof MockStreamSocket || val instanceof Orig : Reflect.get(Orig, prop)),
     construct(Orig, args, target) {
       const u = toUrl(args[0])
@@ -697,8 +697,7 @@
     },
   })
 
-  if (/^\/admin(\/|$)/.test(location.pathname)) {
-    window.stop()
-    document.documentElement.innerHTML = "<head><meta charset=utf-8><meta name=viewport content='width=device-width'></head><body style='font:15px/1.6 system-ui,sans-serif;padding:16px'>这是主题预览站，没有后台。把主题装到你自己的 hub 上，再在那里登录。</body>"
+  if (location.pathname === "/admin" || location.pathname.startsWith("/admin/")) {
+    window.stop(); document.documentElement.innerHTML = "<head><meta charset=utf-8><meta name=viewport content='width=device-width'></head><body style='font:15px/1.6 system-ui,sans-serif;padding:16px'>这是主题预览站，没有后台。把主题装到你自己的 hub 上，再在那里登录。</body>"
   }
 })()

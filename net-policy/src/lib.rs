@@ -1,13 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net;
 
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => is_public_v4(ip),
-        IpAddr::V6(ip) => is_public_v6(ip),
+pub fn is_public(addr: net::IpAddr) -> bool {
+    match addr.to_canonical() {
+        net::IpAddr::V4(ip) => is_public_v4(ip),
+        net::IpAddr::V6(ip) => is_public_v6(ip),
     }
 }
 
-fn is_public_v4(ip: Ipv4Addr) -> bool {
+fn is_public_v4(ip: net::Ipv4Addr) -> bool {
     // Handle special-purpose blocks together, including the two public
     // anycast exceptions inside 192.0.0.0/24.
     match ip.octets() {
@@ -17,7 +17,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
     }
 }
 
-fn is_public_v6(ip: Ipv6Addr) -> bool {
+fn is_public_v6(ip: net::Ipv6Addr) -> bool {
     // Adjacent allocations are coalesced. Match the first two hextets
     // directly, except for the individual special-purpose assignments.
     match ip.segments() {
@@ -51,15 +51,8 @@ scenarios! {
     }
     @unit {
         excludes_non_global_ipv4_ranges_and_keeps_global_exceptions {
-            classify(false, [
-                "192.0.0.4",
-                "192.0.0.170",
-                "192.0.2.1",
-                "192.88.99.1",
-                "198.18.0.1",
-                "198.51.100.1",
-                "203.0.113.1",
-            ]);
+            classify(false, ["192.0.0.4", "192.0.0.170", "192.0.2.1", "192.88.99.1"]);
+            classify(false, ["198.18.0.1", "198.51.100.1", "203.0.113.1"]);
             classify(true, ["192.0.0.9", "192.0.0.10", "192.31.196.1", "192.52.193.1", "192.175.48.1"]);
         }
         only_allocated_global_ipv6_and_global_special_exceptions_are_public {

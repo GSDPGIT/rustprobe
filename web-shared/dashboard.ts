@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto"
 import { readdirSync, readFileSync } from "node:fs"
 import type { IncomingMessage, ServerResponse } from "node:http"
-import { join } from "node:path"
+import nodePath from "node:path"
 import { palette } from "./palette.ts"
 
 type Middleware = (req: IncomingMessage, res: ServerResponse, next: () => void) => void
@@ -15,13 +15,13 @@ export function dashboard(root: string, adminFlags?: readonly string[]) {
   const fallback = "http://127.0.0.1:28080"
   const hub = process.env.RUSTPROBE_HUB ?? fallback
   const target = admin ? hub || fallback : hub
-  const dir = join(root, "node_modules/country-flag-icons/3x2")
+  const dir = nodePath.join(root, "node_modules/country-flag-icons/3x2")
   const files = new Map<string, Uint8Array>()
   const digest = admin ? createHash("sha256") : null
   const codes: string[] = []
   for (const name of readdirSync(dir).sort()) {
     if (!/^[\w-]+\.svg$/.test(name)) continue
-    const data = readFileSync(join(dir, name))
+    const data = readFileSync(nodePath.join(dir, name))
     files.set(name, data)
     if (digest) {
       digest.update(name).update(data)
@@ -60,7 +60,7 @@ export function dashboard(root: string, adminFlags?: readonly string[]) {
   return <Renderer, Styles>(renderer: Renderer, styles: Styles) => ({
     plugins: [palette(admin), renderer, styles, flags],
     base,
-    resolve: { alias: { "@": join(root, "src") } },
+    resolve: { alias: { "@": nodePath.join(root, "src") } },
     server: { proxy },
     define: admin ? { __FLAG_CATALOG__: JSON.stringify({ path: base + path, catalog }) } : {},
   })
