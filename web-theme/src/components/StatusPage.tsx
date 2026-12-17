@@ -268,12 +268,12 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             <Action layout="label" onClick={openSubscribe} className="border border-brand/30 bg-brand/10 px-2.5 py-1.5 text-xs font-semibold text-brand shadow-2xs transition-colors hover:bg-brand/16">
               <IconBell className="size-3.5" /><span>{t("spSubscribe")}</span>
             </Action>
-            <a href={rssUrl} target="_blank" rel="noopener noreferrer" title="订阅状态事件 RSS 2.0 Feed"
+            <a href={rssUrl} target="_blank" rel="noopener noreferrer" title={t("spRssTitle")}
               className="inline-flex items-center gap-1.5 rounded-lg border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-accent">
               <IconRss className="size-3.5 text-warn" /><span className="hidden sm:inline">{t("spRss")}</span>
             </a>
             <LangSwitcher />
-            <Refresh title="立即刷新状态数据" loading={loading} onClick={() => fetchStatus()} />
+            <Refresh title={t("spRefreshTitle")} loading={loading} onClick={() => fetchStatus()} />
             <ThemeSwitch value={themePref} onChange={onThemeChange} />
           </Flow>
         </Flow>
@@ -282,8 +282,8 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
       <main className="mx-auto max-w-[1120px] space-y-5 px-4 pt-5 sm:px-6">
         {err && !data ? (
           <Stack space={3} className="surface py-16 text-center">
-            <p className="text-sm font-medium text-danger">无法加载公开状态页：{err}</p>
-            <Action onClick={() => fetchStatus(false)} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">重试加载</Action>
+            <p className="text-sm font-medium text-danger">{t("spLoadFailed")}{err}</p>
+            <Action onClick={() => fetchStatus(false)} className="rounded-lg bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground">{t("spRetryLoad")}</Action>
           </Stack>
         ) : !data ? (
           <Stack><Skeleton height="h-28" /><Skeleton height="h-72" /></Stack>
@@ -336,7 +336,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                             {sev && <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", sev.cls)}>{sev.label}</span>}
                             <h3 className="text-[13px] font-semibold text-foreground">{inc.title}</h3>
                           </Flow>
-                          <span className="tnum text-[11px] text-muted-foreground">{created}{resolved ? ` → 已恢复 (${resolved})` : ""}</span>
+                          <span className="tnum text-[11px] text-muted-foreground">{created}{resolved ? ` → ${t("spResolvedAt")} (${resolved})` : ""}</span>
                         </Flow>
                         {body && <p className="mt-2 whitespace-pre-wrap leading-relaxed text-muted-foreground">{body}</p>}
                       </article>
@@ -349,8 +349,8 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             {Array.isArray(data.domain_watches) && data.domain_watches.length > 0 && (
               <Surface section divided>
                 <Flow split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
-                  <Flow><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">HTTPS / SSL 拨测与证书监测</span></Flow>
-                  <span className="tnum text-[11px] text-muted-foreground">正常 {data.domain_watches.filter((w) => w.ok).length} / {data.domain_watches.length}</span>
+                  <Flow><IconLock className="size-3.5 text-online" /><span className="font-semibold text-foreground">{t("spSslSection")}</span></Flow>
+                  <span className="tnum text-[11px] text-muted-foreground">{t("spSslHealthy")} {data.domain_watches.filter((w) => w.ok).length} / {data.domain_watches.length}</span>
                 </Flow>
                 <div className="divide-y divide-border/60">
                   {data.domain_watches.map((w) => (
@@ -375,7 +375,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
               <Surface section key={groupName} divided>
                 <Flow split gap={0} className="bg-muted/35 px-4 py-2.5 text-xs">
                   <span className="font-semibold text-foreground">{groupName}</span>
-                  <span className="tnum text-[11px] text-muted-foreground">在线 {group.online} / {group.rows.length}</span>
+                  <span className="tnum text-[11px] text-muted-foreground">{t("spOnlineCount")} {group.online} / {group.rows.length}</span>
                 </Flow>
                 {group.rows.map(({ node, downSvc }) => {
                   const m = liveMetrics(node), services = m?.services ?? [], showHw = data.page.show_hardware
@@ -387,7 +387,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                           {showHw && node.os && <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><OsIcon os={node.os} /><span>{distroShort(node.os)}</span></span>}
                           {services.length > 0 && (
                             <span className={cn("tnum rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", downSvc > 0 ? "bg-danger/14 text-danger ring-danger/30" : "bg-online/11 text-online ring-online/25")}>
-                              {downSvc > 0 ? `${downSvc} 服务异常` : `${services.length}/${services.length} 守护正常`}
+                              {downSvc > 0 ? `${downSvc} ${t("spSvcDownSuffix")}` : `${services.length}/${services.length} ${t("spSvcOkSuffix")}`}
                             </span>
                           )}
                           <RemarkPills node={node} max={3} />
@@ -432,7 +432,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
               <Surface className="overflow-x-auto">
                 <MatrixTable columns={
                   <>
-                    <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">监控节点 ({matrixNodes.length})</th>
+                    <th className="sticky left-0 z-10 bg-card/95 px-3.5 py-2.5 text-left font-semibold text-foreground">{t("spMatrixNodeCol")} ({matrixNodes.length})</th>
                     {matrixTasks.map((task) => (
                       <th key={task.id} className="min-w-32 px-2.5 py-2.5 text-center font-semibold text-foreground">
                         <Flow column gap={0.5}>

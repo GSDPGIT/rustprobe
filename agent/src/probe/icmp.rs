@@ -168,7 +168,125 @@ async fn probe_single_ip(ip: IpAddr) -> i32 {
             return rtt;
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(rtt) = windows_native_echo(ip).await {
+            return rtt;
+        }
+    }
     cli_ping_fallback(ip).await
+}
+
+#[cfg(windows)]
+async fn windows_native_echo(ip: IpAddr) -> Result<i32, ()> {
+    tokio::task::spawn_blocking(move || windows_native_echo_blocking(ip))
+        .await
+        .map_err(|_| ())?
+}
+
+#[cfg(windows)]
+fn windows_native_echo_blocking(ip: IpAddr) -> Result<i32, ()> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
+        ICMPV6_ECHO_REPLY_LH, IP_SUCCESS,
+    };
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Win32::NetworkManagement::IpHelper::ICMP_ECHO_REPLY32 as EchoReplyV4;
+    #[cfg(not(target_pointer_width = "64"))]
+    use windows_sys::Win32::NetworkManagement::IpHelper::ICMP_ECHO_REPLY as EchoReplyV4;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+
+    struct IcmpHandle(HANDLE);
+    impl Drop for IcmpHandle {
+        fn drop(&mut self) {
+            // SAFETY: Handle was validated non-null and not INVALID_HANDLE_VALUE on construction.
+            unsafe {
+                let _ = IcmpCloseHandle(self.0);
+            }
+        }
+    }
+
+    let timeout_ms = ICMP_SOCKET_TIMEOUT.as_millis().min(u32::MAX as u128) as u32;
+    let payload = ICMP_ECHO_MAGIC;
+
+    match ip {
+        IpAddr::V4(v4) => {
+            // SAFETY: IcmpCreateFile takes no arguments and returns an opaque handle or INVALID_HANDLE_VALUE.
+            let raw = unsafe { IcmpCreateFile() };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return Err(());
+            }
+            let guard = IcmpHandle(raw);
+            let mut reply_buf = vec![0u8; size_of::<EchoReplyV4>() + payload.len() + 16];
+            let dest = u32::from_ne_bytes(v4.octets());
+            // SAFETY: Buffers and lengths are valid for the duration of this synchronous call.
+            let count = unsafe {
+                IcmpSendEcho(
+                    guard.0,
+                    dest,
+                    payload.as_ptr().cast(),
+                    payload.len() as u16,
+                    std::ptr::null(),
+                    reply_buf.as_mut_ptr().cast(),
+                    reply_buf.len() as u32,
+                    timeout_ms,
+                )
+            };
+            if count == 0 {
+                return Ok(-1);
+            }
+            // SAFETY: reply_buf is sized larger than EchoReplyV4 and populated by IcmpSendEcho.
+            let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<EchoReplyV4>()) };
+            if reply.Status == IP_SUCCESS {
+                Ok(i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
+            } else {
+                Ok(-1)
+            }
+        }
+        IpAddr::V6(v6) => {
+            // SAFETY: Icmp6CreateFile takes no arguments and returns an opaque handle or INVALID_HANDLE_VALUE.
+            let raw = unsafe { Icmp6CreateFile() };
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                return Err(());
+            }
+            let guard = IcmpHandle(raw);
+            let mut src: SOCKADDR_IN6 = unsafe { zeroed() };
+            src.sin6_family = AF_INET6;
+            let mut dst: SOCKADDR_IN6 = unsafe { zeroed() };
+            dst.sin6_family = AF_INET6;
+            dst.sin6_addr.u.Byte = v6.octets();
+            let mut reply_buf = vec![0u8; size_of::<ICMPV6_ECHO_REPLY_LH>() + payload.len() + 32];
+            // SAFETY: All pointers and buffer lengths are valid for this synchronous call.
+            let count = unsafe {
+                Icmp6SendEcho2(
+                    guard.0,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null(),
+                    &src,
+                    &dst,
+                    payload.as_ptr().cast(),
+                    payload.len() as u16,
+                    std::ptr::null(),
+                    reply_buf.as_mut_ptr().cast(),
+                    reply_buf.len() as u32,
+                    timeout_ms,
+                )
+            };
+            if count == 0 {
+                return Ok(-1);
+            }
+            // SAFETY: reply_buf is larger than ICMPV6_ECHO_REPLY_LH and populated by Icmp6SendEcho2.
+            let reply = unsafe { std::ptr::read_unaligned(reply_buf.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>()) };
+            if reply.Status == IP_SUCCESS {
+                Ok(i32::try_from(reply.RoundTripTime).unwrap_or(i32::MAX).max(1))
+            } else {
+                Ok(-1)
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -116,6 +116,20 @@ export const ZH_DICT = {
   spNoActive: "当前无活跃故障",
   spNoIncidents: "过去 30 天内无服务中断或故障事件记录，所有可用区持续稳定运行。",
   spMatrixTitle: "多地域服务连通性与延迟矩阵 (24h)",
+  spLoadFailed: "无法加载公开状态页：",
+  spRetryLoad: "重试加载",
+  spRefreshTitle: "立即刷新状态数据",
+  spRssTitle: "订阅状态事件 RSS 2.0 Feed",
+  spSslSection: "HTTPS / SSL 拨测与证书监测",
+  spSslHealthy: "正常",
+  spOnlineCount: "在线",
+  spMatrixNodeCol: "监控节点",
+  spResolvedAt: "已恢复",
+  spCoreGroup: "核心服务节点",
+  spSvcDownSuffix: "服务异常",
+  spSvcOkSuffix: "守护正常",
+  nodeNotFound: "节点不存在或未公开显示。",
+  backToFleet: "返回节点列表",
 } as const
 
 export type I18nKey = keyof typeof ZH_DICT

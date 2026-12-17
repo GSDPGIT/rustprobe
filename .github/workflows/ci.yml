@@ -65,6 +65,10 @@ jobs:
           toolchain: 1.100.1
           components: clippy
 
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          prefix-key: linux-check-1.100.1
+
       - name: Check standalone Agent without dev dependencies
         run: cargo check --locked -p rustprobe-agent
 
@@ -95,6 +99,9 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          prefix-key: win-agent-1.100.1
       - name: Windows installer transactions
         shell: pwsh
         run: ./scripts/windows-install-transaction.ps1
@@ -115,6 +122,9 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          prefix-key: mac-agent-1.100.1
       - name: Clippy & Unit Tests for native macOS Agent
         run: |
           cargo clippy --locked -p rustprobe-agent --all-targets --keep-going -- -D warnings

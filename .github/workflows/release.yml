@@ -121,6 +121,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -192,13 +194,16 @@ jobs:
           done
           cp install.sh install.ps1 install-hub.sh compose.yaml bin/
           cp scripts/install.sh bin/rustprobe-install.sh
+          python3 scripts/generate-sbom.py --version "$GITHUB_REF_NAME" -o bin/rustprobe-sbom.cdx.json
           cd bin
           printf '%s\n' "$GITHUB_REF_NAME" > release-version.txt
           sha256sum rustprobe-hub-* rustprobe-agent-* install.sh install.ps1 install-hub.sh \
-            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb release-version.txt > sha256sums.txt
+            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb \
+            rustprobe-sbom.cdx.json release-version.txt > sha256sums.txt
           sha256sum -c sha256sums.txt
           for file in rustprobe-hub-* rustprobe-agent-* install.sh install.ps1 install-hub.sh \
-            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb sha256sums.txt; do
+            rustprobe-install.sh compose.yaml rustprobe-container-linux-*.tar.gz rustprobe-*.deb \
+            rustprobe-sbom.cdx.json sha256sums.txt; do
             openssl pkeyutl -sign -rawin -inkey "$key" -in "$file" -out "$file.sig"
             openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$file" -sigfile "$file.sig" >/dev/null
           done
@@ -221,6 +226,17 @@ jobs:
           trap 'docker compose down --volumes' EXIT
           docker compose up --pull never -d --wait --wait-timeout 75
           curl -fsS -o /dev/null http://127.0.0.1:28080/healthz
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: |
+            bin/rustprobe-hub-*
+            bin/rustprobe-agent-*
+            bin/rustprobe-container-linux-*.tar.gz
+            bin/rustprobe-*.deb
+            bin/rustprobe-sbom.cdx.json
+            bin/sha256sums.txt
 
       - name: Publish signed release
         env:

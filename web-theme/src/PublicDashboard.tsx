@@ -332,7 +332,7 @@ export const App = () => {
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><Skeleton height="h-20" /><Skeleton height="h-80" /></Stack>
               : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)
-              : <EmptyPanel size="large">节点不存在或未公开显示。<Action onClick={() => openNode(null)} className="ml-2 text-brand underline">返回节点列表</Action></EmptyPanel>
+              : <EmptyPanel size="large">{t("nodeNotFound")}<Action onClick={() => openNode(null)} className="ml-2 text-brand underline">{t("backToFleet")}</Action></EmptyPanel>
           ) : !nodes || !cfg ? (
             <Columns gap={3.5} className="lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} height="h-64" />)}</Columns>
           ) : (
