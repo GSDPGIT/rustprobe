@@ -35,19 +35,28 @@ enum Gauge { Cpu, Mem, Disk, Loss }
 const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
 
 #[derive(Debug, Default, Clone, Copy)]
-struct Latch { streak: u8, active: bool }
+struct Latch { streak: u8, since: Option<i64>, active: bool }
 
 impl Latch {
-    fn feed(&mut self, value: f64, limit: i64, required: u8) -> Option<bool> {
+    fn feed(&mut self, value: f64, limit: i64, required: u8, steady: Option<i64>) -> Option<bool> {
         let was_active = self.active;
         let floor = if limit > DEADBAND_PCT { limit - DEADBAND_PCT } else { limit };
         match was_active {
             true if value < floor as f64 => *self = Self::default(),
             false if value >= limit as f64 => {
                 self.streak = self.streak.saturating_add(1);
-                self.active = self.streak >= required.max(1);
+                let needed = required.max(1);
+                let sustained = steady.is_some_and(|now| {
+                    let start = *self.since.get_or_insert(now);
+                    let min_span = i64::from(needed.saturating_sub(1)) * SWEEP_PERIOD.as_secs() as i64;
+                    self.streak >= 2 && now.saturating_sub(start) >= min_span
+                });
+                self.active = self.streak >= needed || sustained;
             }
-            false => self.streak = 0,
+            false => {
+                self.streak = 0;
+                self.since = None;
+            }
             true => {}
         }
         (self.active != was_active).then_some(self.active)
@@ -130,6 +139,7 @@ impl Failures {
 #[derive(Default)]
 struct Health {
     gauges: [Latch; GAUGES.len()],
+    last_gauge_stamp: Option<(u64, u64)>,
     containers: Failures,
     disks: Failures,
     services: Failures,
@@ -192,6 +202,7 @@ struct Sample<'a> {
     scope: Scope,
     online: bool,
     report: Option<Arc<Report>>,
+    report_stamp: Option<(u64, u64)>,
 }
 
 impl Sample<'_> {
@@ -520,7 +531,7 @@ fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Vec<Note>> {
     let nodes = app.db.watch_nodes()?;
     let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
-    let cycle = Cycle { app, now, policy, armed: has_any_channel(app) };
+    let cycle = Cycle { app, now, steady, policy, armed: has_any_channel(app) };
     let samples: Vec<_> = {
         let agents = app.agents();
         nodes.iter().map(|node| {
@@ -530,10 +541,10 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> Result<Ve
                 true if node.mute_until > now => Scope::Paused,
                 true => Scope::Visible,
             };
-            let report = agent
-                .filter(|_| cycle.armed && scope == Scope::Visible && node.notify)
-                .and_then(|live| live.metrics.clone());
-            Sample { node, scope, online: agent.is_some(), report }
+            let eligible = agent.filter(|_| cycle.armed && scope == Scope::Visible && node.notify);
+            let report = eligible.and_then(|live| live.metrics.clone());
+            let report_stamp = report.as_ref().and_then(|_| eligible.map(|live| (live.session, live.report_seq)));
+            Sample { node, scope, online: agent.is_some(), report, report_stamp }
         }).collect()
     };
 
@@ -571,6 +582,7 @@ struct Cycle<'a> {
     app: &'a App,
     armed: bool,
     now: i64,
+    steady: i64,
     policy: AlertPolicy,
 }
 
@@ -656,7 +668,7 @@ struct Threshold<'a> {
 }
 
 impl<'a> Threshold<'a> {
-    fn read(&mut self, health: &mut Health, node: &'a Node, rep: &Report) {
+    fn read(&mut self, health: &mut Health, node: &'a Node, rep: &Report, steady: i64) {
         let reading = match self.gauge {
             Gauge::Cpu => rep.figure("cpu").and_then(serde_json::Number::as_f64).map(|pct| (pct, None)),
             Gauge::Mem => used_pct(rep, "mem_used", "mem_total", node.mem_total).map(|pct| (pct, None)),
@@ -664,13 +676,13 @@ impl<'a> Threshold<'a> {
             Gauge::Loss => None, // queried once per fleet below
         };
         if let Some((pct, source)) = reading {
-            self.sample(health, node, pct, source);
+            self.sample(health, node, pct, source, Some(steady));
         }
     }
 
-    fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>) {
+    fn sample(&mut self, health: &mut Health, node: &'a Node, pct: f64, source: Option<&str>, steady: Option<i64>) {
         let latch = &mut health.gauges[self.gauge as usize];
-        if let Some(high) = latch.feed(pct, self.limit, self.required) {
+        if let Some(high) = latch.feed(pct, self.limit, self.required, steady) {
             let mut detail = match (self.gauge, source, high) {
                 (Gauge::Disk, Some(mount), true) => format!("分区 {mount} 已用 {pct:.1}%"),
                 (Gauge::Loss, Some(probe), _) => format!("{probe} 丢包 {pct:.1}%"),
@@ -760,6 +772,7 @@ impl NodeWatch {
                 *latch = Latch::default();
             } else if cycle.armed && !active {
                 latch.streak = 0;
+                latch.since = None;
             }
         }
         for (enabled, tracked) in [
@@ -789,7 +802,7 @@ impl Cycle<'_> {
     }
 
     fn health(&self, st: &mut WatchState, samples: &[Sample<'_>], notes: &mut Vec<Note>) {
-        let Self { app, armed, now, ref policy } = *self;
+        let Self { app, armed, now, steady, ref policy } = *self;
         let cert_lim = policy.notify_cert;
         let metric_req = required_sweeps(policy.notify_metric_mins);
         let mut thresholds = GAUGES.map(|gauge| {
@@ -818,14 +831,17 @@ impl Cycle<'_> {
             let watch = st.nodes.entry(node.id).or_default();
             let Some(health) = watch.active_health(self, sample, &thresholds) else { continue };
             if let Some((probe, pct)) = losses.as_ref().and_then(|map| map.get(&node.id)) {
-                thresholds[Gauge::Loss as usize].sample(health, node, *pct, Some(probe));
+                thresholds[Gauge::Loss as usize].sample(health, node, *pct, Some(probe), None);
             }
             let Some(rep) = sample.report.as_deref() else { continue };
             let name = node.name.as_str();
             let group = node.group.as_str();
 
-            for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
-                threshold.read(health, node, rep);
+            if sample.report_stamp != health.last_gauge_stamp {
+                health.last_gauge_stamp = sample.report_stamp;
+                for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
+                    threshold.read(health, node, rep, steady);
+                }
             }
 
             let mut items = ItemSweep { node, sampled_at: now, cooldowns: &mut st.cooldowns };
@@ -1223,6 +1239,31 @@ scenarios! {
             assert!(publish(90, 77.0, 3, true)?.is_empty());
             let n4 = publish(120, 74.0, 3, true)?;
             assert_eq!(n4.iter().map(|n| n.event).collect::<Vec<_>>(), ["cpu_ok"]);
+
+            // G1: a single cached spike must not accumulate across repeated sweeps without a new report,
+            // while a 60s low-frequency agent with a 5-min window still fires at 5 min (not 10 min).
+            let mut slow_state = WatchState::default();
+            app.db.set("notify_metric_mins", "5")?;
+            app.agents_mut().get_mut(&id).unwrap().publish_report(
+                serde_json::from_value(json!({"boot_id": "b1", "cpu": 95.0}))?,
+            );
+            for step in [0, 30, 60, 90, 120] {
+                let res = run_sweep(&app, &mut slow_state, now + 500 + step, step)?;
+                assert!(res.iter().all(|n| n.event != "cpu"), "stale report fired at {step}s");
+            }
+            // Now emit fresh 60s reports: at t=300s (5 min elapsed, 6 unique samples) it must fire
+            let mut fired_at = None;
+            for step in [60, 120, 180, 240, 300] {
+                app.agents_mut().get_mut(&id).unwrap().publish_report(
+                    serde_json::from_value(json!({"boot_id": "b1", "cpu": 95.0}))?,
+                );
+                let res = run_sweep(&app, &mut slow_state, now + 500 + step, step)?;
+                if res.iter().any(|n| n.event == "cpu") {
+                    fired_at = Some(step);
+                    break;
+                }
+            }
+            assert_eq!(fired_at, Some(300));
 
             // Fleet digest
             app.db.set("digest_schedule", "daily")?;

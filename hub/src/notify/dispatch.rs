@@ -25,6 +25,7 @@ use crate::calendar_zone::Zone;
 pub(crate) const QUEUE: usize = 64;
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+const RECEIPT_LIMIT: usize = 16 * 1024;
 
 // Delivery, event selectors and log replay must agree on each event.
 // The fallback retains the original "retry" label for unknown log entries.
@@ -231,31 +232,60 @@ async fn send_to_target(app: &App, target: &Target, note: &Note) -> Result<u16, 
         }
     };
 
-    let mut resp = req.send().await.map_err(|err| SendErr {
+    let resp = req.send().await.map_err(|err| SendErr {
         retryable: true,
         http_code: 0,
         shown: if err.is_timeout() { "请求超时" } else { "连不上对方服务器" }.into(),
         detail: format!("{:#}", anyhow::Error::from(err.without_url())),
     })?;
     let status = resp.status();
-    let snippet = resp.chunk().await.ok().flatten().unwrap_or_default();
-    target.delivery.receipt(status, &snippet)
+    if !status.is_success() {
+        return target.delivery.receipt(status, &[]);
+    }
+    if target.delivery.checks_receipt() {
+        let body = read_bounded_receipt(resp, status.as_u16()).await?;
+        return target.delivery.receipt(status, &body);
+    }
+    Ok(status.as_u16())
+}
+
+async fn read_bounded_receipt(mut resp: reqwest::Response, code: u16) -> Result<Vec<u8>, SendErr> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| receipt_anomaly(code, "stream read failed"))? {
+        if chunk.len() > RECEIPT_LIMIT.saturating_sub(buf.len()) {
+            return Err(receipt_anomaly(code, "response exceeded 16 KiB limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn receipt_anomaly(code: u16, reason: &'static str) -> SendErr {
+    SendErr {
+        retryable: false,
+        http_code: i64::from(code),
+        shown: "机器人接口返回异常回执，请核查渠道状态（未自动重试以避免重复通知）".into(),
+        detail: format!("receipt anomaly ({reason}, http {code})"),
+    }
 }
 
 impl Delivery {
+    fn checks_receipt(&self) -> bool {
+        matches!(self, Self::Feishu { .. } | Self::Dingtalk { .. } | Self::Wecom { .. })
+    }
+
     fn receipt(&self, status: StatusCode, body: &[u8]) -> Result<u16, SendErr> {
         let code = status.as_u16();
         if !status.is_success() {
             let hint = self.error_hint(code);
-            let preview: String = String::from_utf8_lossy(body).chars().take(300).collect();
             return Err(SendErr {
                 retryable: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
                 http_code: i64::from(code),
                 shown: format!("{hint}（HTTP {code}）"),
-                detail: format!("{status}: {}", preview.trim()),
+                detail: format!("http status {code}"),
             });
         }
-        if matches!(self, Self::Feishu { .. } | Self::Dingtalk { .. } | Self::Wecom { .. }) {
+        if self.checks_receipt() {
             check_receipt(body, code)?;
         }
         Ok(code)
@@ -279,11 +309,27 @@ impl Delivery {
 scenarios!(@group check {
     notification_receipts_keep_retry_and_provider_semantics {
         let route = Delivery::Wecom { url: String::new() };
-        let receipt = |status| route.receipt(status, br#"{"errcode":42}"#).err().unwrap();
-        assert!(!receipt(StatusCode::OK).retryable);
-        assert!(!receipt(StatusCode::FORBIDDEN).retryable);
+        let receipt = |status| route.receipt(status, br#"{"errcode":42,"errmsg":"secret-token-leak"}"#).err().unwrap();
+        let biz = receipt(StatusCode::OK);
+        assert!(!biz.retryable);
+        assert!(!biz.detail.contains("secret-token-leak"));
+        let denied = receipt(StatusCode::FORBIDDEN);
+        assert!(!denied.retryable);
+        assert!(!denied.detail.contains("secret-token-leak"));
         assert!(receipt(StatusCode::TOO_MANY_REQUESTS).retryable);
         assert!(receipt(StatusCode::BAD_GATEWAY).retryable);
+        // Truncated or non-JSON provider receipt must fail as non-retryable anomaly, never Ok
+        let malformed = route.receipt(StatusCode::OK, br#"{"errcode":"#).err().unwrap();
+        assert!(!malformed.retryable);
+        assert!(malformed.detail.contains("receipt anomaly"));
+        // Valid multi-chunk JSON assembled in full passes when errcode == 0
+        let mut assembled = Vec::new();
+        assembled.extend_from_slice(br#"{"errco"#);
+        assembled.extend_from_slice(br#"de":0,"errmsg":"ok"}"#);
+        assert_eq!(route.receipt(StatusCode::OK, &assembled).ok(), Some(200));
+        // Generic webhook stays purely HTTP-status-driven even on non-JSON body
+        let hook = Delivery::Webhook { url: String::new(), headers: String::new(), body: String::new() };
+        assert_eq!(hook.receipt(StatusCode::OK, b"plain ok").ok(), Some(200));
         assert_eq!(event("service_ok").bucket, "service");
         assert_eq!(event("service_ok").palette, GREEN);
         assert_eq!(event("unlisted").name, "retry");
@@ -291,15 +337,18 @@ scenarios!(@group check {
 });
 
 fn check_receipt(body: &[u8], code: u16) -> Result<(), SendErr> {
-    let Ok(data) = serde_json::from_slice::<Value>(body) else { return Ok(()) };
-    let result = ["code", "errcode"].into_iter().find_map(|key| data[key].as_i64());
+    let data: Value = serde_json::from_slice(body)
+        .map_err(|_| receipt_anomaly(code, "invalid json payload"))?;
+    let Some(obj) = data.as_object() else {
+        return Err(receipt_anomaly(code, "non-object json payload"));
+    };
+    let result = ["code", "errcode"].into_iter().find_map(|key| obj.get(key).and_then(Value::as_i64));
     let Some(error) = result.filter(|&v| v != 0) else { return Ok(()) };
-    let text = data.get("msg").or_else(|| data.get("errmsg")).and_then(Value::as_str);
     Err(SendErr {
         retryable: false,
         http_code: i64::from(code),
         shown: format!("机器人接口返回错误码 {error}，请检查 Webhook 地址或加签密钥"),
-        detail: format!("errcode {error}: {}", text.unwrap_or("unknown error")),
+        detail: format!("provider business error code={error}"),
     })
 }
 

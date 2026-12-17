@@ -182,6 +182,26 @@ for role in operator viewer; do
 		die "${role} /api/nodes group isolation failed"
 done
 
+# G8: Crash-restart Hub drill — verify SQLite/key continuity, persisted node ID,
+# same Agent PID, and fresh metrics after automatic reconnect.
+sleep 2
+PRE_SEEN=$(curl -fsS "${BASE_URL}/api/nodes" | jq -r '.nodes[0].last_seen // 0')
+children=$(printf '%s\n' $children | awk -v drop="$HUB_PID" '$1 != drop { printf "%s ", $1 }')
+kill -9 "$HUB_PID" 2>/dev/null || true
+wait "$HUB_PID" 2>/dev/null || true
+kill -0 "$AGENT_PID" 2>/dev/null || die "agent exited unexpectedly after hub SIGKILL"
+
+launch hub-restart "$HUB_BIN" --listen "$LISTEN_ADDR" --site "$SITE_ORIGIN" --db "${TMP_ROOT}/hub.db" --themes "${TMP_ROOT}/themes"
+HUB_PID=$latest_pid
+poll_until "restarted hub healthcheck" "$HUB_BIN" --healthcheck --listen "$LISTEN_ADDR"
+
+node_recovered() {
+	kill -0 "$AGENT_PID" 2>/dev/null || return 1
+	curl -fs "${BASE_URL}/api/nodes" | jq -e --argjson id "$NODE_ID" --argjson prev "$PRE_SEEN" \
+		'.nodes[] | select(.id == $id) | .online and .metrics != null and (.last_seen > $prev)'
+}
+poll_until "agent auto-recovery after hub crash" node_recovered
+
 # Linux peak resident memory for the two live processes, not the build runner.
 if [ -r "/proc/$HUB_PID/status" ] && [ -r "/proc/$AGENT_PID/status" ]; then
 	awk '/^VmHWM:/ { print "e2e peak hub KiB:", $2 }' "/proc/$HUB_PID/status"

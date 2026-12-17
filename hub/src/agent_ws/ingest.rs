@@ -112,6 +112,7 @@ pub(crate) struct Agent {
     pub(crate) path: Option<crate::path_probe::Participant>,
     pub(crate) ops_identity: Option<OpsIdentity>,
     pub(crate) metrics: Option<Arc<Report>>,
+    pub(crate) report_seq: u64,
     history: Option<MinuteState>,
 }
 
@@ -125,6 +126,7 @@ impl Agent {
         let (tx, inbox) = mpsc::channel(slots);
         let live = Agent {
             session, tx, cmd_tx, path: None, ops_identity: None, metrics: None,
+            report_seq: 0,
             history: None,
         };
         app.agents_mut().insert(id, live);
@@ -146,6 +148,7 @@ impl Agent {
     // Sweeps can keep a stable sample without holding the agent lock. Reuse
     // the existing allocation on the much more common unshared write path.
     pub(crate) fn publish_report(&mut self, sample: Report) {
+        self.report_seq = self.report_seq.wrapping_add(1);
         match self.metrics.as_mut().and_then(Arc::get_mut) {
             Some(slot) => *slot = sample,
             None => self.metrics = Some(Arc::new(sample)),

@@ -408,6 +408,12 @@ scenarios! {
             }
             assert!(HUB_SILENCE > Duration::from_secs(60));
             assert_eq!(format_error_chain(&anyhow!("reset").context("write")), "write: reset");
+            // Equal Jitter stays exact at 1s and spreads [base/2, base] for higher bases
+            assert_eq!(super::session::jittered_backoff(1, 12345), Duration::from_secs(1));
+            assert_eq!(super::session::jittered_backoff(60, 0), Duration::from_secs(30));
+            assert_eq!(super::session::jittered_backoff(60, 30_000), Duration::from_secs(60));
+            let mid = super::session::jittered_backoff(60, 15_000);
+            assert!(mid >= Duration::from_secs(30) && mid <= Duration::from_secs(60));
         }
     }
 }

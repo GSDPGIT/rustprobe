@@ -158,6 +158,25 @@ pub fn next_backoff_secs(prev_secs: u64, session_duration: Duration) -> u64 {
     }
 }
 
+/// Applies Equal Jitter ([base/2, base]) so fleets spread reconnects after a Hub restart.
+pub fn jittered_backoff(base_secs: u64, sample: u32) -> Duration {
+    let base_ms = base_secs.saturating_mul(1_000);
+    if base_ms <= 1_000 {
+        return Duration::from_millis(base_ms);
+    }
+    let floor = base_ms / 2;
+    let span = base_ms - floor;
+    let offset = u64::from(sample) % (span + 1);
+    Duration::from_millis(floor + offset)
+}
+
+fn random_jitter_sample() -> u32 {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    u32::from_le_bytes(bytes)
+}
+
 pub fn secondary_echo_is_v6(primary_v6: bool, ipv4: &str, ipv6: &str) -> Option<bool> {
     let other = if primary_v6 { ipv4 } else { ipv6 };
     other.parse::<IpAddr>().is_ok_and(|ip| !collect::is_public(ip)).then_some(!primary_v6)
@@ -222,7 +241,8 @@ pub async fn run_agent_loop(
                 eprintln!("session ended: {}", format_error_chain(&err));
             }
             backoff = next_backoff_secs(backoff, established.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
-            let _ = tokio::time::timeout(Duration::from_secs(backoff), stop_rx.changed()).await;
+            let wait = jittered_backoff(backoff, random_jitter_sample());
+            let _ = tokio::time::timeout(wait, stop_rx.changed()).await;
         }
     }
     Ok(())
