@@ -220,11 +220,12 @@ fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
         let _serial = crate::agent_ws::lock_traffic_persist();
         let res = hub.db.restore_from_tracked(&src, &mut replaced);
         if replaced {
-            let mut agents = hub.agents_mut();
-            agents.clear();
+            // Clear registry and ledger separately (never nest agents -> pending per main.rs:183-184).
+            // Bump restore_epoch again after clearing agents so any in-flight ingest or teardown
+            // that observed the old session before clear aborts under TRAFFIC_PERSIST_LOCK.
+            hub.agents_mut().clear();
             crate::db::lock(&hub.fleet.pending).clear();
             hub.db.bump_restore_epoch();
-            drop(agents);
             invalidate_snapshot(&hub);
         }
         res

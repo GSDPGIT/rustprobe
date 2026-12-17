@@ -307,6 +307,10 @@ impl App {
 
     pub(crate) fn flush_traffic(&self, only: Option<i64>) {
         let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
+        self.flush_traffic_locked(only);
+    }
+
+    fn flush_traffic_locked(&self, only: Option<i64>) {
         let ledger = &self.fleet.pending;
         let mut todo = Vec::new();
         let epoch = {
@@ -504,19 +508,21 @@ fn unregister_session(app: &App, node_id: i64, sid: u64) -> Option<Agent> {
     map.remove(&node_id)
 }
 
-fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, state: &mut ConnState) {
+fn teardown_session(app: &App, node_id: i64, dropped: Option<&Agent>, restore_epoch: u64, state: &mut ConnState) {
     if let Some(sid) = state.session_id {
         crate::db::lock(&app.fleet.replies).retain(|(nid, tag, _), _| (*nid, *tag) != (node_id, sid));
     }
-    // Only flush buffered probes when this connection still owns the node;
-    // a superseded session must never overwrite a newer session's probe state.
-    if dropped.is_some() {
-        if let Err(err) = state.flush_pings(app, node_id) {
-            warn!("node {node_id}: filing its last probe results failed: {err:#}");
-        }
-    }
+    // Only flush buffered probes, traffic, and last-seen when this connection still
+    // owned the node and no database restore intervened.
     let Some(agent) = dropped else { return };
-    app.flush_traffic(Some(node_id));
+    let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
+    if app.db.restore_epoch() != restore_epoch {
+        return;
+    }
+    if let Err(err) = state.flush_pings(app, node_id) {
+        warn!("node {node_id}: filing its last probe results failed: {err:#}");
+    }
+    app.flush_traffic_locked(Some(node_id));
     if let Some(seen) = agent.reported_at() {
         let capacities = agent.metrics.as_deref().map(Report::capacities).unwrap_or_default();
         let last = db::ReportWrite { seen, capacities, minute: None };
@@ -545,12 +551,13 @@ impl Peer<'_> {
         self.state.session_id = Some(session);
         let outcome = self.pump(ws, inbox).await;
 
+        let restore_epoch = app.db.restore_epoch();
         let closed = unregister_session(app, id, session);
         app.path_probes.disconnect((id, session));
         if closed.is_some() {
             info!("node {id} went offline");
         }
-        run_blocking(|| teardown_session(app, id, closed.as_ref(), &mut self.state));
+        run_blocking(|| teardown_session(app, id, closed.as_ref(), restore_epoch, &mut self.state));
         outcome
     }
 
@@ -805,16 +812,20 @@ impl<'a> Inbound<'a> {
         match (write, ssh_ip) {
             (None, None) => Ok(()),
             (heartbeat, source) => run_blocking(|| {
-                if app.db.restore_epoch() != restore_epoch
-                    || !app.agents().get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid))
-                {
-                    return Ok(());
-                }
-                heartbeat.map(|data| app.db.record_report(node_id, data)).transpose().map(|_| {
-                    if let Some(ip) = source {
-                        self.notify_login(&ip);
+                let notify_ip = {
+                    let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
+                    if app.db.restore_epoch() != restore_epoch
+                        || !app.agents().get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid))
+                    {
+                        return Ok(());
                     }
-                })
+                    heartbeat.map(|data| app.db.record_report(node_id, data)).transpose()?;
+                    source
+                };
+                if let Some(ip) = notify_ip {
+                    self.notify_login(&ip);
+                }
+                Ok(())
             }),
         }
     }
@@ -1313,7 +1324,7 @@ scenarios! {
             feed(&app, id, &mut st, 70, &mk_report("b1", 9_000, 0))?;
             feed(&app, id, &mut st, 71, &mk_ping(task, 33))?;
             let ended = unregister_session(&app, id, 1).expect("session was live");
-            teardown_session(&app, id, Some(&ended), &mut st);
+            teardown_session(&app, id, Some(&ended), app.db.restore_epoch(), &mut st);
             assert_eq!(rx_total(&app, id), 8_000);
             assert_eq!(recorded_pings(&app, id), vec![(task, 33)]);
         }

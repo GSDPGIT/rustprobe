@@ -143,6 +143,7 @@ impl Db {
         let prev_marks = issued_tables().map(|table| (table, issued(&conn, table))).collect::<Vec<_>>();
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
         *replaced = true;
+        self.bump_restore_epoch();
         for (table, prev) in prev_marks {
             let preserved = prev.and_then(|mark| preserve_ids(&conn, table, Some(mark)));
             if let Err(err) = preserved {

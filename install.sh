@@ -100,7 +100,7 @@ load_settings() {
 check_no_ctrl() {
 	case "$2" in
 	"") ;;
-	*[[:cntrl:]]* | *"$CH_NL"* | *"$CH_CR"* | *[[:space:]]* | *\'* | *\"* | *\`* | *\$* | *\;* | *\&* | *\|* | *\(* | *\)* | *\<* | *\>* | *\\*)
+	*[[:cntrl:]]* | *"$CH_NL"* | *"$CH_CR"* | *[[:space:]]* | *\'* | *\"* | *\`* | *\$* | *\;* | *\&* | *\|* | *\(* | *\)* | *\<* | *\>* | *\\* | *\** | *\?* | *\[* | *\]*)
 		fail "invalid $1 in $ENV_PATH: unsafe characters not allowed" 2 ;;
 	esac
 }
@@ -341,8 +341,11 @@ fi
 
 if [ -n "$SAVED_ALLOWLIST" ]; then
 	SAVED_ALLOWLIST=$(printf '%s' "$SAVED_ALLOWLIST" | sed 's/[[:space:]]*,[[:space:]]*/,/g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+	case "$SAVED_ALLOWLIST" in
+	*[!A-Za-z0-9._:@,-]*)
+		fail "invalid RUSTPROBE_OPS_RESTART_ALLOWLIST in $ENV_PATH: unsafe characters not allowed" 2 ;;
+	esac
 fi
-check_no_ctrl RUSTPROBE_OPS_RESTART_ALLOWLIST "$SAVED_ALLOWLIST"
 check_no_ctrl RUSTPROBE_PATH_CONFIG "$SAVED_PATH_CFG"
 
 SCHEME="https"
