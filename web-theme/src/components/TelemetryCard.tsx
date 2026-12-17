@@ -4,23 +4,8 @@ import { useEffect, useState } from "preact/hooks"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import { StudioNodeCard, type Card } from "@/components/StudioNodeCard"
 
-const pendingSlotUpdates: (() => void)[] = []
-let slotFlushScheduled = false
-const flushSlotUpdates = () => {
-  slotFlushScheduled = false
-  const batch = pendingSlotUpdates.splice(0)
-  for (const apply of batch) apply()
-}
-const batchSlotUpdates = (apply: () => void) => {
-  pendingSlotUpdates.push(apply)
-  if (!slotFlushScheduled) {
-    slotFlushScheduled = true
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(flushSlotUpdates)
-    else queueMicrotask(flushSlotUpdates)
-  }
-}
-
-const observeSlot = slotObserver(84, batchSlotUpdates)
+const MOUNTED_STYLE = { contain: "layout style" } as const
+const observeSlot = slotObserver(84)
 
 export type Density = "compact" | "standard" | "comfortable"
 
@@ -107,7 +92,7 @@ export class TelemetryCard extends Component<Slot, Visibility> {
       onFocusOut={this.leaveFocus}
       role={mounted ? undefined : "button"} tabIndex={mounted ? -1 : 0}
       onClick={mounted ? undefined : this.openDormant}
-      style={mounted ? { contain: "layout style" } : { minHeight, contain: "layout style" }}>
+      style={mounted ? MOUNTED_STYLE : { minHeight, contain: "layout style" }}>
       {mounted ? <StudioNodeCard {...view} node={node}
         focusProbes={options.probes[node.id]} pushChecks={options.pushByNode.get(node.id)} /> : node.name}
     </div>

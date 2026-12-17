@@ -132,10 +132,17 @@ impl Db {
     }
 
     /// Replaces the live database page-by-page from a validated backup while preserving ID high-water marks.
+    #[cfg(test)]
     pub(crate) fn restore_from(&self, src: &str) -> Result<()> {
+        let mut replaced = false;
+        self.restore_from_tracked(src, &mut replaced)
+    }
+
+    pub(crate) fn restore_from_tracked(&self, src: &str, replaced: &mut bool) -> Result<()> {
         let mut conn = self.conn();
         let prev_marks = issued_tables().map(|table| (table, issued(&conn, table))).collect::<Vec<_>>();
         conn.restore(rusqlite::MAIN_DB, src, None::<fn(rusqlite::backup::Progress)>)?;
+        *replaced = true;
         for (table, prev) in prev_marks {
             let preserved = prev.and_then(|mark| preserve_ids(&conn, table, Some(mark)));
             if let Err(err) = preserved {

@@ -1227,6 +1227,9 @@ scenarios! {
             // Fleet digest
             app.db.set("digest_schedule", "daily")?;
             app.db.set("digest_hour", "8")?;
+            let digest_at = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+            assert!(Digest::Fleet { hour: 8, weekly: false }.collect_with(&app, digest_at, Some(|_, _| false))?.is_none());
+            assert!(app.db.get(DIGEST_SENT).is_none(), "failed enqueue must not mark digest sent");
             let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
             assert!(d.message.contains("USD 12.00"));
         }

@@ -63,12 +63,16 @@ it("reports timeouts on the first poll instead of nesting retries inside polling
   }
 })
 
-it("strips image-set, @namespace and brace-quoted @import in custom CSS", () => {
+it("strips image-set, @namespace, bad-string newline escapes and url-bearing CSS functions", () => {
   const dirty = [
+    '.x { content: "unclosed\n}@import "https://evil.test/escape.css";',
     '@namespace x url("http://evil.test");',
     '@import "https://evil.test/{a}";',
     'body { background-image: image-set("http://evil.test/a.png" 1x); }',
     '.b { background: -webkit-image-set(url("http://evil.test/b.png") 1x); }',
+    '.c { background: src("http://evil.test/c.png"); }',
+    '.d { background: image("http://evil.test/d.png"); }',
+    '.e { background: cross-fade(url("http://evil.test/e.png"), red); }',
     '.ok { background: url("https://cdn.example.com/bg.webp"); }',
   ].join("\n")
   const clean = sanitizeCustomCss(dirty)

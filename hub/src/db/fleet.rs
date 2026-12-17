@@ -604,8 +604,10 @@ impl Db {
             let rows = query.query_map([today], |row| Ok((row.get(0)?, read(row)?)))?;
             let mut result = T::default();
             for row in rows {
-                let (id, counters) = row?;
-                include(&mut result, id, counters);
+                match row {
+                    Ok((id, counters)) => include(&mut result, id, counters),
+                    Err(err) => warn!("skipping unreadable traffic row: {err:#}"),
+                }
             }
             Ok(result)
         }).unwrap_or_else(|err| {

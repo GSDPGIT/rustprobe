@@ -26,7 +26,7 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_FLUSH_MAX_AGE_SECS: i64 = 10;
-const PING_RETRY_CAP: usize = 64;
+const PING_RETRY_CAP: usize = 256;
 const REPORT_MIN_GAP: Duration = Duration::from_millis(500);
 const HELLO_MIN_GAP: Duration = Duration::from_secs(30);
 const PROBE_WINDOW: Duration = Duration::from_secs(Db::MIN_PROBE_INTERVAL as u64);
@@ -36,6 +36,10 @@ const CONFIG_DIRTY_SIGNAL: &str = "node_config_changed";
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_PERSIST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+pub(crate) fn lock_traffic_persist() -> std::sync::MutexGuard<'static, ()> {
+    db::lock(&TRAFFIC_PERSIST_LOCK)
+}
 
 // Rates use monotonic elapsed time. Wall-clock slot boundaries must be
 // identical for probe results, ledger entries and minute history.
@@ -195,6 +199,9 @@ enum Booking {
 
 impl Reading {
     fn plan(&mut self, sample: &Transfer<&str>, boot: Option<i64>, epoch: db::ReportEpoch) -> Option<Booking> {
+        if sample.arrival.tick < self.transfer.arrival.tick {
+            return None;
+        }
         epoch.revoke_stale(&mut self.receipt);
         let prior = &mut self.transfer;
         let restart = sample.epoch != prior.epoch
@@ -242,17 +249,21 @@ impl App {
 
     fn record_transfer(&self, node: i64, sample: &Transfer<&str>, booted_at: Option<i64>) -> Result<()> {
         let ledger = &self.fleet.pending;
-        let (epoch, plan) = {
+        let (restore_epoch, epoch, plan) = {
             let mut held = db::lock(ledger);
+            let restore_epoch = self.db.restore_epoch();
             let epoch = self.db.report_epoch();
             let action = held.get_mut(&node).map_or(Some(Booking::Baseline), |previous| {
                 previous.plan(sample, booted_at, epoch)
             });
             let Some(plan) = action else { return Ok(()) };
-            (epoch, plan)
+            (restore_epoch, epoch, plan)
         };
         run_blocking(|| {
             let _serial = db::lock(&TRAFFIC_PERSIST_LOCK);
+            if self.db.restore_epoch() != restore_epoch {
+                return Ok(());
+            }
             let mut current = Reading {
                 transfer: sample.save(sample.arrival),
                 booted_at,
@@ -391,6 +402,7 @@ impl ConnState {
             Err(err) => {
                 if batch.len() > PING_RETRY_CAP {
                     let drop_count = batch.len() - PING_RETRY_CAP;
+                    warn!("node {node_id}: ping retry buffer overflowed, dropping {drop_count} oldest samples");
                     batch.drain(..drop_count);
                 }
                 Err(err)
@@ -761,9 +773,12 @@ impl<'a> Inbound<'a> {
         run_blocking(|| persist_facts(app, node_id, peer, &facts))
     }
 
-    fn ingest(&self, mut rep: Report) -> Result<()> {
+    fn ingest(&self, session: Option<u64>, mut rep: Report) -> Result<()> {
         let Self { app, node_id, arrival } = *self;
         rep.check_numbers()?;
+        if !app.agents().get(&node_id).is_some_and(|a| session.is_none_or(|sid| a.session == sid)) {
+            return Ok(());
+        }
         let ssh_ip = rep.ssh_alert_ip.take().filter(|ip| !ip.is_empty());
         let sample = rep.transfer_at(arrival);
         if let Some(reading) = &sample {
@@ -771,7 +786,7 @@ impl<'a> Inbound<'a> {
         }
         let write = {
             let mut agents = app.agents_mut();
-            let Some(live) = agents.get_mut(&node_id) else { return Ok(()) };
+            let Some(live) = agents.get_mut(&node_id).filter(|a| session.is_none_or(|sid| a.session == sid)) else { return Ok(()) };
             let pending = live.observe(node_id, arrival, &rep, sample);
             live.publish_report(rep);
             pending
@@ -790,7 +805,7 @@ impl<'a> Inbound<'a> {
 
     fn report(&self, state: &mut ConnState, raw: &str) -> Result<()> {
         if state.reports.admit(self.arrival.tick, REPORT_MIN_GAP, 1) {
-            return self.ingest(state.sticky.decode(raw)?);
+            return self.ingest(state.session_id, state.sticky.decode(raw)?);
         }
         state.sticky.remember(raw);
         debug!("node {}: a report within {REPORT_MIN_GAP:?} of the last was dropped", self.node_id);
@@ -844,9 +859,15 @@ impl<'a> Inbound<'a> {
         let chain = params.get("chain_ok").and_then(Value::as_bool);
         let details = meta.iter().any(Option::is_some).then_some(meta);
         let source = db::ProbeOrigin { node: node_id, task: task_id };
-        match (details, chain) {
-            (None, None) => Ok(()),
-            (details, chain) => run_blocking(|| {
+        let flush_now = app.db.is_push_relay_task(task_id);
+        match (flush_now, details, chain) {
+            (false, None, None) => Ok(()),
+            (flush_now, details, chain) => run_blocking(|| {
+                if flush_now {
+                    if let Err(error) = state.flush_pings(app, node_id) {
+                        state.note_issue(node_id, format_args!("filing push relay probe failed: {error:#}"));
+                    }
+                }
                 if let Some(fields) = details {
                     if let Err(err) = app.db.update_ping_task_meta(&source, fields) {
                         state.note_issue(node_id, format_args!("updating probe metadata failed: {err:#}"));
@@ -1228,7 +1249,7 @@ scenarios! {
                 ("array instead of report", "[]"),
             ];
             for (label, raw) in invalid {
-                let outcome = Report::parse(raw).and_then(|rep| Inbound::new(&app, id, arrival_sec(15)).ingest(rep));
+                let outcome = Report::parse(raw).and_then(|rep| Inbound::new(&app, id, arrival_sec(15)).ingest(None, rep));
                 assert!(outcome.is_err(), "accepted {label}");
                 assert_eq!(app.agents()[&id].metrics_json(), snap, "published {label}");
             }
@@ -1238,7 +1259,7 @@ scenarios! {
             app.db.set_traffic(id, &totals)?;
             for (second, count) in [(120, 0), (180, i64::MAX)] {
                 let input = json!({"boot_id": "sat", "net_rx_total": count, "net_tx_total": 0});
-                Inbound::new(&app, id, arrival_sec(second)).ingest(Report::parse(&input.to_string())?)?;
+                Inbound::new(&app, id, arrival_sec(second)).ingest(None, Report::parse(&input.to_string())?)?;
             }
             assert_eq!(rx_total(&app, id), i64::MAX);
 
@@ -1384,6 +1405,48 @@ scenarios! {
             let ev = json!({"method":"ssh_event","params":{"id":"aaaaaaaaaaaaaaaaaaaaaa","ip":"198.51.100.200"}}).to_string();
             feed(&app, id, &mut st, 15, &ev).unwrap();
             assert_eq!(st.pending_ssh_ack.take().as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaa"));
+
+            // Out-of-order older tick must not overwrite newer Reading baseline
+            let newer = arrival_sec(300);
+            let older = arrival_sec(290);
+            let mut reading = Reading {
+                transfer: Transfer { epoch: "b2".to_owned(), counters: (5_000, 1_000), arrival: newer },
+                booted_at: None,
+                receipt: None,
+                next_reset: i64::MAX,
+            };
+            let late_sample = Transfer { epoch: "b2", counters: (100, 100), arrival: older };
+            assert!(reading.plan(&late_sample, None, app.db.report_epoch()).is_none());
+            assert_eq!(reading.transfer.counters, (5_000, 1_000));
+
+            // Push relay ping must flush and commit last_push_at immediately (no 10s/20s buffer lag)
+            let (pm_id, _) = app.db.create_push_check(&crate::db::PushCheckInput {
+                name: "relay-hb".into(),
+                group_name: String::new(),
+                interval_secs: 60,
+                grace_secs: 15,
+                notify: false,
+                public: false,
+                node_id: Some(id),
+                chain: String::new(),
+                alert_after: 1,
+            })?;
+            let relay_task = app.db.save_ping_task(&crate::db::PingTask {
+                name: "relay-ping".into(),
+                target: "1.1.1.1:443".into(),
+                kind: "tcp".into(),
+                interval: 15,
+                nodes: vec![id],
+                chain: format!("push:{pm_id}"),
+                ..Default::default()
+            })?;
+            assert!(app.db.is_push_relay_task(relay_task));
+            let ping_frame = json!({"method":"ping","params":{"task_id":relay_task,"latency_ms":12}}).to_string();
+            feed(&app, id, &mut st, 25, &ping_frame)?;
+            assert!(st.buffered_pings.is_empty());
+            let checks = app.db.push_checks(false)?;
+            let hb = checks.iter().find(|c| c.id == pm_id).expect("push check present");
+            assert!(hb.last_push_at > 0, "relay ping must commit last_push_at immediately");
         }
     }
 }

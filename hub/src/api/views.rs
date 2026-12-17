@@ -585,6 +585,8 @@ pub(crate) fn invalidate_snapshot(app: &App) {
     }
     for slot in write_snapshot(app).iter_mut() {
         slot.at = 0;
+        slot.json = Utf8Bytes::default();
+        slot.gzip = None;
         slot.delta = None;
     }
     app.views.availability.expire();

@@ -382,10 +382,12 @@ impl Db {
 
     pub(crate) fn save_ping_task(&self, task: &PingTask) -> Result<i64> {
         let save = |tx: &Transaction<'_>| Self::save_ping_task_in(tx, task);
-        match task.id {
-            ..=0 => self.create_record("ping_task", save),
-            _ => self.edit(save),
-        }
+        let id = match task.id {
+            ..=0 => self.create_record("ping_task", save)?,
+            _ => self.edit(save)?,
+        };
+        self.set_push_relay_task(id, task.chain.trim().starts_with("push:"));
+        Ok(id)
     }
 
     pub(crate) fn save_ping_task_in(tx: &Transaction<'_>, task: &PingTask) -> Result<i64> {
@@ -480,6 +482,7 @@ impl Db {
         let nodes = {
             let writer = self.conn();
             apply_sql(&writer, "DELETE FROM ping_task WHERE id = ?1", [id])?;
+            self.set_push_relay_task(id, false);
             history_nodes(&writer)?
         };
         let prune = "DELETE FROM ping_record WHERE node_id = ?1 AND task_id = ?2";

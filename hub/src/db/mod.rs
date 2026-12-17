@@ -312,6 +312,7 @@ type Settings = HashMap<String, String>;
 pub(crate) struct CachedState {
     settings: Settings,
     has_passkeys: bool,
+    push_relay_tasks: std::collections::HashSet<i64>,
 }
 
 fn decode_setting(keyring: &Keyring, key: &str, raw: String) -> String {
@@ -325,7 +326,8 @@ pub(crate) fn load_caches(conn: &Connection, keyring: &Keyring) -> Result<Cached
         Ok((key, value))
     })?;
     let has_passkeys = scalar(conn, "SELECT EXISTS(SELECT 1 FROM passkey)", [])?;
-    Ok(CachedState { settings, has_passkeys })
+    let push_relay_tasks = read_rows(conn, "SELECT id FROM ping_task WHERE TRIM(chain) LIKE 'push:%'", [], |row| row.get(0))?;
+    Ok(CachedState { settings, has_passkeys, push_relay_tasks })
 }
 
 // A failed explicit COMMIT and a statement-triggered rollback both invalidate
@@ -423,6 +425,8 @@ pub(crate) struct Db {
     keyring: Keyring,
     settings: RwLock<Settings>,
     has_passkeys: AtomicBool,
+    push_relay_tasks: RwLock<std::collections::HashSet<i64>>,
+    restore_epoch: AtomicU64,
     reports: ReportJournal,
 }
 
@@ -569,12 +573,14 @@ impl Db {
     pub(crate) fn open(path: &str) -> Result<Self> {
         let (conn, keyring) = schema::connect(path)?;
         let pool = ReadPool::open(&conn)?;
-        let CachedState { settings, has_passkeys } = load_caches(&conn, &keyring)?;
+        let CachedState { settings, has_passkeys, push_relay_tasks } = load_caches(&conn, &keyring)?;
         Ok(Self {
             pool,
             keyring,
             settings: settings.into(),
             has_passkeys: has_passkeys.into(),
+            push_relay_tasks: push_relay_tasks.into(),
+            restore_epoch: AtomicU64::new(0),
             reports: ReportJournal::attach(conn),
         })
     }
@@ -729,7 +735,29 @@ impl Db {
         load_caches(conn, &self.keyring).map(|cached| {
             *self.settings_mut() = cached.settings;
             self.has_passkeys.store(cached.has_passkeys, Ordering::Relaxed);
+            *self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner()) = cached.push_relay_tasks;
         })
+    }
+
+    pub(crate) fn is_push_relay_task(&self, task_id: i64) -> bool {
+        self.push_relay_tasks.read().unwrap_or_else(|e| e.into_inner()).contains(&task_id)
+    }
+
+    pub(crate) fn set_push_relay_task(&self, task_id: i64, is_relay: bool) {
+        let mut guard = self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner());
+        if is_relay {
+            guard.insert(task_id);
+        } else {
+            guard.remove(&task_id);
+        }
+    }
+
+    pub(crate) fn restore_epoch(&self) -> u64 {
+        self.restore_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_restore_epoch(&self) -> u64 {
+        self.restore_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub(crate) fn keyring(&self) -> &Keyring {
@@ -883,13 +911,17 @@ impl Db {
         &self,
         apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.publish_settings(|tx, updates| {
+        let mut relays = std::collections::HashSet::new();
+        let outcome = self.publish_settings(|tx, updates| {
             let result = apply(tx)?;
             // Read the post-apply cache delta with one prepared statement.
             let marks = ["node", "ping_task", "domain_watch", "push_check", "status_page"].map(schema::issued_key);
             let sql = "SELECT key, value FROM setting WHERE key IN (?1, ?2, ?3, ?4, ?5) OR key GLOB 'theme_config:*'";
             *updates = read_rows(tx, sql, rusqlite::params_from_iter(marks), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            relays = read_rows(tx, "SELECT id FROM ping_task WHERE TRIM(chain) LIKE 'push:%'", [], |row| row.get(0))?;
             Ok(result)
-        })
+        })?;
+        *self.push_relay_tasks.write().unwrap_or_else(|e| e.into_inner()) = relays;
+        Ok(outcome)
     }
 }

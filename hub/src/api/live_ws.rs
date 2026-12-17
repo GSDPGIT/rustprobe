@@ -432,7 +432,7 @@ impl<'a> SnapshotKey<'a> {
     fn resolve<T: Default>(
         &self, app: &App, builders: &[Mutex<()>; 2],
         lookup: impl Fn(&super::Frame, i64) -> Option<T>,
-        build: impl Fn(i64) -> Option<T>,
+        mut build: impl FnMut(i64) -> Option<T>,
         store: impl Fn(&mut super::Frame, &T),
     ) -> T {
         let cached = |at| self.read(app, |frame| lookup(frame, at)).flatten();
@@ -440,7 +440,7 @@ impl<'a> SnapshotKey<'a> {
             return hit;
         }
         let _writer = db::lock(self.build_lock(app, builders));
-        let attempt = || {
+        let mut attempt = || {
             let generation = app.views.generation();
             let at = Utc::now().timestamp_millis();
             if let Some(hit) = cached(at) {
@@ -461,21 +461,28 @@ impl<'a> SnapshotKey<'a> {
     }
 
     pub(super) fn http(&self, app: &App, gzip: bool) -> super::Frame {
-        self.resolve(app, &app.views.builders,
+        let mut fallback: Option<super::Frame> = None;
+        let frame = self.resolve(app, &app.views.builders,
             |frame, at| frame.ready(at, gzip).then(|| frame.clone()),
             |at| {
                 let prior = self.read(app, Clone::clone).unwrap_or_default();
-                Some(prior.render(at, gzip, || match self.encode(app) {
-                    Ok(json) => json,
+                if prior.ready(at, false) {
+                    return Some(prior.render(at, gzip, Default::default));
+                }
+                match self.encode(app) {
+                    Ok(json) => Some(prior.render(at, gzip, || json)),
                     Err(err) => {
                         tracing::warn!("building fleet snapshot failed: {err:#}");
-                        if !prior.json.is_empty() {
+                        let body = if !prior.json.is_empty() {
                             prior.json.clone()
                         } else {
                             format!("{{\"admin\":{},\"nodes\":[]}}", self.admin()).into()
-                        }
+                        };
+                        let compressed = gzip.then(|| super::gzip_bytes(body.as_bytes())).flatten();
+                        fallback = Some(super::Frame { at: 0, json: body, gzip: compressed, delta: None });
+                        None
                     }
-                }))
+                }
             },
             |slot, result| {
                 // JSON and WS have separate clocks. Adding gzip must refresh neither.
@@ -483,7 +490,8 @@ impl<'a> SnapshotKey<'a> {
                 slot.json = result.json.clone();
                 slot.gzip = result.gzip.clone();
             },
-        )
+        );
+        if !frame.json.is_empty() { frame } else { fallback.unwrap_or(frame) }
     }
 
     fn rebuild(&self, app: &App, now: i64) -> anyhow::Result<Arc<DeltaSnapshot>> {
@@ -635,6 +643,16 @@ scenarios!(@group check (app = App::for_test(db::Db::open(":memory:")?)) {
         let admin = read(Audience::Admin, false)?;
         assert_eq!(admin["nodes"].as_array().unwrap().len(), 2);
         assert_eq!(admin["admin"], true);
+
+        // invalidate_snapshot must clear cached json & gzip so stale frames cannot be resurrected
+        let built = SnapshotKey::Global(true).http(&app, true);
+        assert!(!built.json.is_empty());
+        assert!(built.gzip.is_some());
+        super::invalidate_snapshot(&app);
+        let cleared = read_snapshot(&app)[1].clone();
+        assert_eq!(cleared.at, 0);
+        assert!(cleared.json.is_empty());
+        assert!(cleared.gzip.is_none());
         for (audience, group) in [
             (viewer("north"), "north"),
             (viewer("south"), "south"),

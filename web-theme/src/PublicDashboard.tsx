@@ -242,15 +242,6 @@ export const App = () => {
   const liveInc = useMemo(() => incidents.filter(isIncidentActive), [incidents])
   const incKey = useMemo(() => liveInc.map((i) => `${i.id}:${i.status}:${i.updated_at ?? ""}`).join("|"), [liveInc])
 
-  if (slug) return StatusView
-    ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} />
-    : pendingView(t("spLoading"))
-  if (!me) return pendingView(t("connecting"), meErr, fetchMe)
-  if (privatePage) return null
-
-  const wpOn = isValidWallpaperUrl(cfg?.wallpaper_url)
-  const wpVars = wpOn && cfg ? ({ "--wp-card-opacity": `${Math.round(cfg.card_opacity * 100)}%`, "--wp-blur": `${Math.max(8, Math.round(cfg.wallpaper_blur * 0.85))}px` } as CSSProperties) : undefined
-
   const skin = resolveStudioSkin(activeLayout, isDark) ?? resolveStudioSkin("s317", isDark)!
   // Prime two full rows on three-column grids. Taller viewports keep
   // the larger initial window until the first intersection delivery.
@@ -275,6 +266,16 @@ export const App = () => {
     [visibleNodes, firstRows],
   )
   const gridSpecMemo = useMemo(() => gridSpec(activeLayout), [activeLayout])
+
+  if (slug) return StatusView
+    ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} />
+    : pendingView(t("spLoading"))
+  if (!me) return pendingView(t("connecting"), meErr, fetchMe)
+  if (privatePage) return null
+
+  const wpOn = isValidWallpaperUrl(cfg?.wallpaper_url)
+  const wpVars = wpOn && cfg ? ({ "--wp-card-opacity": `${Math.round(cfg.card_opacity * 100)}%`, "--wp-blur": `${Math.max(8, Math.round(cfg.wallpaper_blur * 0.85))}px` } as CSSProperties) : undefined
+
   const cardsOf = (list: Node[]) => {
     const g = gridSpecMemo
     const options = cardOptions!
@@ -333,8 +334,8 @@ export const App = () => {
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()
-                : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={(id) => openNode(id, "all")} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
-                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={(id) => openNode(id, "all")} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
+                : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
+                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
             </>
           )}
         </main>
@@ -343,7 +344,7 @@ export const App = () => {
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
       <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom || density !== "standard"}
         density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />
-      {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={(id) => openNode(id, "all")} />}
+      {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={openNode} />}
       {shareNode !== undefined && ShareView && cfg && <ShareView node={shareNode === null ? null : (ordered.find((n) => n.id === shareNode.id) ?? shareNode)} siteName={siteBrand} defaultCurrency={cfg.target_currency} onClose={() => setShareNode(undefined)} />}
     </div>
   )

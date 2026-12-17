@@ -593,16 +593,25 @@ fn build_export_config(db: &Db) -> Result<GitOpsConfig> {
     let lookup = |id: i64| names.get(&id).copied().cloned();
     let linked = |ids: Vec<i64>| ids.into_iter().filter_map(lookup).collect();
     let checks = db.push_checks(false)?;
-    let check_names: HashMap<i64, String> = checks.iter().map(|row| (row.id, row.name.clone())).collect();
+    let mut check_name_counts: HashMap<&str, usize> = HashMap::new();
+    for row in &checks {
+        *check_name_counts.entry(row.name.as_str()).or_insert(0) += 1;
+    }
+    if let Some((&dup, _)) = check_name_counts.iter().find(|(_, &count)| count > 1) {
+        bail!("被动心跳名称「{dup}」存在重复，请先重命名后再导出 GitOps");
+    }
+    let check_names: HashMap<i64, &str> = checks.iter().map(|row| (row.id, row.name.as_str())).collect();
     let tasks = db.ping_tasks()?;
-    let ping_tasks = tasks.into_iter().map(|mut task| {
+    let mut ping_tasks = Vec::with_capacity(tasks.len());
+    for mut task in tasks {
         if let Some(id) = task.chain.trim().strip_prefix("push:").and_then(|s| s.trim().parse::<i64>().ok()) {
-            if let Some(check_name) = check_names.get(&id) {
-                task.chain = format!("push-name:{check_name}");
-            }
+            let Some(&check_name) = check_names.get(&id) else {
+                bail!("探测任务「{}」引用了不存在的被动心跳 ID {}", task.name, id);
+            };
+            task.chain = format!("push-name:{check_name}");
         }
-        GitOpsPingTask::export(task, linked)
-    }).collect();
+        ping_tasks.push(GitOpsPingTask::export(task, linked));
+    }
     let domain_watches = db.domain_watches()?.into_iter().map(GitOpsDomainWatch::from).collect();
     let push_checks = checks.into_iter().map(|row| {
         let crate::db::PushCheckRow {
@@ -689,8 +698,10 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
         };
         let resolve_all = |list: &[String]| list.iter().map(|n| resolve_node(n)).collect::<Result<Vec<_>>>();
         let mut existing_pms = config_ids(tx, "push_check", "name")?;
+        let mut seen_pms = std::collections::HashSet::with_capacity(cfg.push_checks.len());
         for pm in cfg.push_checks {
-            let name = import_name(&pm.name, "被动心跳监控")?;
+            let name = import_name(&pm.name, "被动心跳监控", 80)?;
+            anyhow::ensure!(seen_pms.insert(name.clone()), "GitOps 配置中存在重复的被动心跳监控名称：{name}");
             let chain = import_chain(&pm.chain, "被动心跳监控", &name)?;
             let node_id = (!pm.node_name.trim().is_empty())
                 .then(|| resolve_node(&pm.node_name))
@@ -714,7 +725,7 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
 
         let mut existing_tasks = config_ids(tx, "ping_task", "name")?;
         for pt in cfg.ping_tasks {
-            let name = import_name(&pt.name, "探测任务")?;
+            let name = import_name(&pt.name, "探测任务", 64)?;
             let kind = pt.kind.trim().to_ascii_lowercase();
             if !matches!(kind.as_str(), "tcp" | "icmp" | "http") {
                 bail!("探测任务 {name} 类型不合法: {kind}");
@@ -805,9 +816,9 @@ pub fn apply_gitops_config(app: &Shared, cfg: GitOpsConfig) -> Result<serde_json
     Ok(applied)
 }
 
-fn import_name(raw: &str, kind: &str) -> Result<String> {
+fn import_name(raw: &str, kind: &str, max_len: usize) -> Result<String> {
     let name = raw.trim();
-    anyhow::ensure!(!name.is_empty() && name.chars().count() <= 64, "{kind}名称不合法");
+    anyhow::ensure!(!name.is_empty() && name.chars().count() <= max_len, "{kind}名称不合法");
     Ok(name.to_owned())
 }
 
@@ -1159,6 +1170,63 @@ scenarios! {
             assert_ne!(target_id, pm_id);
             let dest_tasks = dest.db.ping_tasks()?;
             assert_eq!(dest_tasks[0].chain, format!("push:{target_id}"));
+
+            // 80-char push check name round-trips cleanly
+            let long_name = "p".repeat(80);
+            let mut long_cfg = GitOpsConfig {
+                version: default_version(),
+                theme_config: None,
+                nodes: vec![],
+                ping_tasks: vec![],
+                domain_watches: vec![],
+                push_checks: vec![GitOpsPushCheck {
+                    name: long_name.clone(),
+                    group_name: String::new(),
+                    interval_secs: 60,
+                    grace_secs: 15,
+                    notify: false,
+                    public: false,
+                    node_name: String::new(),
+                    chain: String::new(),
+                    alert_after: 1,
+                }],
+                status_pages: vec![],
+            };
+            apply_gitops_config(&dest, long_cfg.clone())?;
+            assert!(dest.db.push_checks(false)?.iter().any(|c| c.name == long_name));
+
+            // Duplicate push_checks in import are rejected
+            long_cfg.push_checks.push(long_cfg.push_checks[0].clone());
+            assert!(apply_gitops_config(&dest, long_cfg).is_err());
+
+            // Dangling push:<id> reference is rejected on export
+            app.db.save_ping_task(&PingTask {
+                name: "dangling-relay".into(),
+                target: "1.1.1.1:443".into(),
+                kind: "tcp".into(),
+                interval: 60,
+                nodes: vec![node_id],
+                chain: "push:999999".into(),
+                ..Default::default()
+            })?;
+            assert!(build_export_config(&app.db).is_err());
+
+            // Duplicate push_check names in DB are rejected on export
+            let dup_app = config_fixture();
+            for _ in 0..2 {
+                dup_app.db.create_push_check(&PushCheckInput {
+                    name: "dup-check".into(),
+                    group_name: String::new(),
+                    interval_secs: 60,
+                    grace_secs: 15,
+                    notify: false,
+                    public: false,
+                    node_id: None,
+                    chain: String::new(),
+                    alert_after: 1,
+                })?;
+            }
+            assert!(build_export_config(&dup_app.db).is_err());
         }
     }
 }

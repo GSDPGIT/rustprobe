@@ -271,7 +271,7 @@ function stripBlockedAtRules(css: string): string {
         const ch = css[i++]
         out += ch
         if (ch === "\\" && i < css.length) out += css[i++]
-        else if (ch === q) break
+        else if (ch === q || ch === "\n" || ch === "\r" || ch === "\f") break
       }
       continue
     }
@@ -294,7 +294,7 @@ function stripBlockedAtRules(css: string): string {
       const ch = css[cursor++]
       if (quote) {
         if (ch === "\\" && cursor < css.length) cursor++
-        else if (ch === quote) quote = ""
+        else if (ch === quote || ch === "\n" || ch === "\r" || ch === "\f") quote = ""
       } else if (ch === '"' || ch === "'") quote = ch
       else if (ch === ";") break
       else if (ch === "{" || ch === "}") { cursor--; break }
@@ -303,6 +303,10 @@ function stripBlockedAtRules(css: string): string {
   }
   return out
 }
+
+const STRIPPED_URL_FNS = new Set([
+  "image-set", "-webkit-image-set", "src", "image", "cross-fade", "-webkit-cross-fade",
+])
 
 function sanitizeCssTokens(css: string): string {
   let result = "", cursor = 0
@@ -318,7 +322,7 @@ function sanitizeCssTokens(css: string): string {
     let next = cursor
     while (next < css.length && /[ \t\r\n\f]/.test(css[next])) next++
 
-    if ((key === "url" || key === "expression" || key === "image-set" || key === "-webkit-image-set") && css[next] === "(") {
+    if ((key === "url" || key === "expression" || STRIPPED_URL_FNS.has(key)) && css[next] === "(") {
       const end = argumentEnd(css, next)
       const closed = css[end] === ")"
       cursor = closed ? end + 1 : end
@@ -326,7 +330,7 @@ function sanitizeCssTokens(css: string): string {
         result += closed
           ? wallpaperToken(css.slice(next + 1, end).trim(), css.slice(start, cursor), ident.toLowerCase() === "url")
           : "none"
-      } else if (key === "image-set" || key === "-webkit-image-set") {
+      } else if (STRIPPED_URL_FNS.has(key)) {
         result += "none"
       }
     } else if (css[next] === ":" && (key === "-moz-binding" || key === "behavior")) {

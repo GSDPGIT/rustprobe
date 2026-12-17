@@ -266,6 +266,9 @@
     } catch {
       if (!hasLiveHub && (location.protocol === "file:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
         render(MOCK_NODES, false);
+      } else {
+        const badge = document.getElementById("mode-badge");
+        if (badge) badge.textContent = IS_EN ? "OFFLINE" : "已离线";
       }
     } finally {
       pollInFlight = false;

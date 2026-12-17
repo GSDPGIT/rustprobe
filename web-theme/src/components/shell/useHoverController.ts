@@ -223,7 +223,9 @@ export function useHoverController({
     const onTouch = () => {
       ctx.current.lastTouchMs = Date.now()
     }
-    const onScroll = () => {
+    const onScroll = (event: Event) => {
+      const panel = popoverElRef.current
+      if (panel && event.target instanceof globalThis.Node && panel.contains(event.target)) return
       if (ctx.current.openState || ctx.current.pendingId !== null) close()
     }
     const onDrop = () => close()

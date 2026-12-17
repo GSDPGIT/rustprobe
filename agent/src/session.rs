@@ -315,14 +315,14 @@ async fn run_single_session(
     *connected_at = Some(Instant::now());
 
     let mut echoes = JoinSet::new();
-    let mut trigger_echo = |f: &Facts| {
+    let trigger_echo = |echoes: &mut JoinSet<_>, f: &Facts| {
         if let Some(use_v6) = secondary_echo_is_v6(peer.is_ipv6(), &f.ipv4, &f.ipv6) {
-            echoes = JoinSet::new();
+            *echoes = JoinSet::new();
             let echo = run_echo_probe(hub.clone(), route.host.clone(), route.port, use_v6);
             echoes.spawn(echo);
         }
     };
-    trigger_echo(&facts);
+    trigger_echo(&mut echoes, &facts);
 
     let mut clock = HubClock::inbound();
     let caps = svc.sample(Collector::capacities).await.context("capacity collection failed")?;
@@ -397,7 +397,7 @@ async fn run_single_session(
                     .inspect_err(|err| eprintln!("facts recheck task failed: {err}")).ok();
                 if let Some(fresh) = update.filter(|f| !Arc::ptr_eq(f, &facts) && *f != facts) {
                     if fresh.ipv4 != facts.ipv4 || fresh.ipv6 != facts.ipv6 {
-                        trigger_echo(&fresh);
+                        trigger_echo(&mut echoes, &fresh);
                     }
                     let frame = encode_rpc("hello", fresh.as_ref(), use_cbor)?;
                     clock.send(&mut ws, frame).await?;
@@ -407,6 +407,7 @@ async fn run_single_session(
             _ = tokio::time::sleep(clock.remaining()) => {
                 break Err(HubClock::expired());
             }
+            Some(_) = echoes.join_next() => {}
             Some(_) = path_jobs.join_next() => {}
             Some(_) = ops_jobs.join_next() => {}
             Some(msg) = out_rx.recv() => {

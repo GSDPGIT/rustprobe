@@ -209,6 +209,7 @@ pub async fn db_backup(Admin(app): Admin) -> Response {
 }
 
 fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
+    let mut replaced = false;
     let outcome = (|| -> anyhow::Result<()> {
         hub.db.check_backup(&src)?;
         let conn = rusqlite::Connection::open(&src)?;
@@ -216,16 +217,21 @@ fn restore(hub: Shared, src: String) -> anyhow::Result<()> {
             "BEGIN; DELETE FROM session; DELETE FROM webpush_subscription WHERE scope = 'admin'; COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
         drop(conn);
-        hub.db.restore_from(&src)
+        let _serial = crate::agent_ws::lock_traffic_persist();
+        let res = hub.db.restore_from_tracked(&src, &mut replaced);
+        if replaced {
+            hub.db.bump_restore_epoch();
+            hub.agents_mut().clear();
+            crate::db::lock(&hub.fleet.pending).clear();
+            invalidate_snapshot(&hub);
+        }
+        res
     })();
     for path in [src.clone(), format!("{src}-wal"), format!("{src}-shm")] {
         let _ = std::fs::remove_file(path);
     }
     outcome?;
     info!("database restored from an uploaded backup");
-    hub.agents_mut().clear();
-    crate::db::lock(&hub.fleet.pending).clear();
-    invalidate_snapshot(&hub);
     hub.db.set("origin_cdn_only", "off")
 }
 

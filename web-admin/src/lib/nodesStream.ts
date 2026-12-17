@@ -37,22 +37,25 @@ function publish(update: Partial<StreamState>) {
 const publishFrame = ({ nodes, admin }: SnapshotFrame) => publish({ nodes, admin, error: null })
 
 function connect() {
+  let activeSocket: WebSocket | undefined
   let disconnect: (() => void) | undefined
   let poll: ReturnType<typeof setInterval> | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
   let revision = 0
+  let backoffStep = 0
   let loading = false
+  let disposed = false
 
   // A delayed bootstrap response must never replace a newer live frame.
   async function pull() {
-    if (loading) return
+    if (loading || disposed) return
     loading = true
     const ticket = revision
     await api<SnapshotFrame>("/nodes").then(data => {
-      if (ticket === revision) publishFrame(data)
+      if (ticket === revision && !disposed) publishFrame(data)
     }).catch((reason: Error) => {
-      if (ticket !== revision) return
+      if (ticket !== revision || disposed) return
       const error = reason.message
       publish(reason instanceof ApiError && reason.status === 401 ? { error, admin: false } : { error })
     }).finally(() => { loading = false })
@@ -64,31 +67,60 @@ function connect() {
     if (poll !== undefined) clearInterval(poll)
     poll = undefined
   }
+  const clearRetry = () => {
+    if (retry !== undefined) clearTimeout(retry)
+    retry = undefined
+  }
 
   function arm() {
     clearTimeout(watchdog)
     watchdog = setTimeout(() => {
+      if (disposed) return
       publish({ error: "实时数据中断，正在重新连接" })
       stream?.refresh()
-    }, 2 * reconnectMs)
+    }, 3 * reconnectMs)
   }
 
-  function fallback() {
+  function scheduleReconnect() {
+    if (disposed) return
+    clearRetry()
+    const capMs = Math.min(30_000, 1000 * 2 ** Math.min(backoffStep, 5))
+    backoffStep += 1
+    const delayMs = Math.round(capMs * (0.5 + Math.random() * 0.5))
+    retry = setTimeout(() => {
+      retry = undefined
+      if (!disposed) dial()
+    }, delayMs)
+  }
+
+  function fallback(source?: WebSocket) {
+    if (disposed) return
+    if (source && activeSocket !== source) return
+    activeSocket = undefined
+    disconnect = undefined
     clearTimeout(watchdog)
     startPolling()
-    retry = setTimeout(dial, reconnectMs)
+    scheduleReconnect()
   }
 
   function dial() {
+    if (disposed) return
+    clearRetry()
+    disconnect?.()
+    disconnect = undefined
+    activeSocket = undefined
     const scheme = location.protocol === "https:" ? "wss" : "ws"
     const current = attempt(() => new WebSocket(`${scheme}://${location.host}/api/ws`))
-    if (!current) return startPolling()
+    if (!current) return fallback()
+    activeSocket = current
     arm()
     current.onmessage = event => {
+      if (activeSocket !== current || disposed) return
       try {
         const frame: SnapshotFrame = JSON.parse(event.data)
         if (!Array.isArray(frame?.nodes)) return
         revision++
+        backoffStep = 0
         stopPolling()
         arm()
         publishFrame(frame)
@@ -97,7 +129,7 @@ function connect() {
       }
     }
     current.onerror = () => current.close()
-    current.onclose = fallback
+    current.onclose = () => fallback(current)
     disconnect = () => {
       current.onmessage = current.onclose = current.onerror = null
       current.close()
@@ -107,10 +139,13 @@ function connect() {
   void pull()
   dial()
   function dispose() {
+    disposed = true
     revision++
+    activeSocket = undefined
     disconnect?.()
+    disconnect = undefined
     stopPolling()
-    clearTimeout(retry)
+    clearRetry()
     clearTimeout(watchdog)
   }
   return dispose

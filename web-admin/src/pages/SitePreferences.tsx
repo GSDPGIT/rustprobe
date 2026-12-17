@@ -12,6 +12,14 @@ export { Update } from "./ReleaseCenter"
 const ICON_CAP = 20 * 1024
 const dataUrlSize = (u: string) => Math.floor(((u.length - u.indexOf(",") - 1) * 3) / 4)
 
+function safeIconSrc(raw: string): string {
+  const s = raw.trim()
+  if (!s) return "/favicon.svg?theme"
+  if (/^https:\/\//i.test(s) || (s.startsWith("/") && !s.startsWith("//"))) return s
+  if (/^data:image\/(?:png|webp|x-icon|vnd\.microsoft\.icon|jpeg|gif|svg\+xml)(?:;charset=utf-8)?;base64,[A-Za-z0-9+/=]+$/i.test(s)) return s
+  return "/favicon.svg?theme"
+}
+
 function drawSquare(img: HTMLImageElement, px: number, bg?: string) {
   const c = document.createElement("canvas")
   c.width = c.height = px
@@ -111,7 +119,7 @@ export function SettingsTab({ site, onSaved }: { site: string; onSaved: () => vo
         {fieldBody({ label: "站点图标", hint: "标签页、书签和手机主屏幕上的图标，选好即生效，换主题也保留" },
           <Flow>
             {!hasIcon && <span className="text-sm text-muted-foreground">默认</span>}
-            <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={str("favicon", "/favicon.svg?theme")} alt="站点图标" className="size-6 object-contain" /></Flow>
+            <Flow fixed gap={0} className="size-9 justify-center rounded-md border"><img src={safeIconSrc(str("favicon"))} alt="站点图标" className="size-6 object-contain" /></Flow>
             <Button size="sm" variant="outline" onClick={siteIcon.open}><Upload /> 选择图标</Button>
             {hasIcon && <Button size="sm" variant="ghost" onClick={() => void applyIcons({ favicon: "", touch_icon: "" }, "已换回主题自带的图标")}>用主题自带的</Button>}
             {siteIcon.input(file => void buildIconPair(file).then(pair => applyIcons(pair, "站点图标已更新"), error => showFailure(error)))}

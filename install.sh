@@ -100,8 +100,8 @@ load_settings() {
 check_no_ctrl() {
 	case "$2" in
 	"") ;;
-	*[[:cntrl:]]* | *"$CH_NL"* | *"$CH_CR"*)
-		fail "invalid $1 in $ENV_PATH: control characters not allowed" 2 ;;
+	*[[:cntrl:]]* | *"$CH_NL"* | *"$CH_CR"* | *[[:space:]]* | *\'* | *\"* | *\`* | *\$* | *\;* | *\&* | *\|* | *\(* | *\)* | *\<* | *\>* | *\\*)
+		fail "invalid $1 in $ENV_PATH: unsafe characters not allowed" 2 ;;
 	esac
 }
 

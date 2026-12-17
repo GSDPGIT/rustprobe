@@ -4,7 +4,10 @@ import type { ConfigField, ConfigTitle } from "./types.ts"
 const ALLOWED_TYPES = new Set<string>(["string", "text", "number", "boolean", "select"])
 const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const META_KEYS = new Set(["schema", "theme", "exported_at", "version"])
-const FORBIDDEN_CSS = ["@import", "@charset", "javascript:", "vbscript:", "expression(", "-moz-binding", "behavior:"]
+const FORBIDDEN_CSS = [
+  "@import", "@charset", "@namespace", "javascript:", "vbscript:", "expression(", "-moz-binding", "behavior:",
+  "image-set(", "-webkit-image-set(", "cross-fade(", "-webkit-cross-fade(", "src(", "image(",
+]
 // oxlint-disable-next-line no-control-regex
 const UNSAFE_URL_CHARS = /[\s\x00-\x1f\x7f"'()\\@<>;]/
 
