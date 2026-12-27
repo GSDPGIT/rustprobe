@@ -35,7 +35,7 @@ enum Gauge { Cpu, Mem, Disk, Loss }
 const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
 
 #[derive(Debug, Default, Clone, Copy)]
-struct Latch { streak: u8, since: Option<i64>, active: bool }
+struct Latch { streak: u8, since: Option<i64>, pending_limit: i64, active: bool }
 
 impl Latch {
     // Unknown is neither another high sample nor evidence of recovery.
@@ -50,6 +50,11 @@ impl Latch {
         match was_active {
             true if value < floor as f64 => *self = Self::default(),
             false if value >= limit as f64 => {
+                // Earlier readings are only known to exceed the old limit.
+                if limit > self.pending_limit {
+                    self.interrupt();
+                }
+                self.pending_limit = limit;
                 self.streak = self.streak.saturating_add(1);
                 let needed = required.max(1);
                 let sustained = steady.is_some_and(|now| {
@@ -759,8 +764,8 @@ impl<'a> ItemSweep<'a, '_> {
 }
 
 impl NodeWatch {
-    // Pausing delivery preserves state. Removing a node from the policy
-    // forgets it, and a muted/offline sample breaks only consecutive runs.
+    // Pausing delivery preserves active incidents, not unobserved streaks.
+    // Removing a node from the policy forgets its health history.
     fn active_health(&mut self, cycle: &Cycle<'_>, sample: &Sample<'_>, gauges: &[Threshold<'_>]) -> Option<&mut Health> {
         let policy = &cycle.policy;
         if cycle.is_armed && (!sample.host.notify || sample.scope == Scope::Outside) {
@@ -776,7 +781,7 @@ impl NodeWatch {
             let latch = &mut state.gauges[gauge.gauge as usize];
             if gauge.limit <= 0 {
                 *latch = Latch::default();
-            } else if cycle.is_armed && !active {
+            } else if !active {
                 latch.interrupt();
             }
         }
@@ -1030,6 +1035,38 @@ scenarios! {
     }
 
     @check {
+        raising_a_metric_limit_discards_only_the_old_pending_breach {
+            let (app, id) = fixture("changed-limit", &["notify_cpu", "notify_mem"]);
+            let mut observe = samples(&app, id, START);
+            let elevated = json!({"cpu": 85, "mem_used": 85, "mem_total": 100});
+            let spike = json!({"cpu": 95, "mem_used": 85, "mem_total": 100});
+            assert!(observe(0, elevated.clone())?.is_empty());
+            assert!(observe(30, elevated)?.is_empty());
+            app.db.set("notify_cpu", "90")?;
+            let events = observe(60, spike.clone())?;
+            assert_eq!(events.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem"]);
+            assert!(observe(90, spike.clone())?.is_empty());
+            assert_eq!(observe(120, spike)?[0].event, "cpu");
+        }
+
+        unobserved_time_with_no_channels_does_not_count_as_load {
+            let (app, id) = fixture("paused-delivery", &["notify_cpu"]);
+            let mut observe = samples(&app, id, START);
+            let high = json!({"cpu": 95});
+            assert!(observe(0, high.clone())?.is_empty());
+            app.db.set("notify_webhook_url", "")?;
+            assert!(observe(30, json!({"cpu": 5}))?.is_empty());
+            arm(&app);
+            assert!(observe(60, high.clone())?.is_empty(), "streak crossed pause");
+            assert!(observe(90, high.clone())?.is_empty());
+            assert_eq!(observe(120, high.clone())?[0].event, "cpu");
+            app.db.set("notify_webhook_url", "")?;
+            assert!(observe(150, high.clone())?.is_empty());
+            arm(&app);
+            assert!(observe(180, high)?.is_empty());
+            assert_eq!(observe(210, json!({"cpu": 5}))?[0].event, "cpu_ok");
+        }
+
         loss_debounce_requires_consecutive_checks_across_empty_windows {
             let (app, id) = fixture("loss-gap", &["notify_loss"]);
             let probe = PingTask::fixture(id, "sample", "https://example.com", "http", 30);
