@@ -228,7 +228,15 @@ const CATALOG: &[Tool] = &[
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(20)
                 .clamp(1, 100);
-            hub.db.alert_logs(count).map(|logs| json!(logs)).map_err(|_| "Recent alert query failed".into())
+            let mut logs = hub.db.alert_logs(count).map_err(|_| "Recent alert query failed".to_owned())?;
+            // These alerts interpolate the observed address into free text. Keep
+            // delivery metadata and the original audit log, even for older formats.
+            for log in &mut logs {
+                if matches!(log.event.as_str(), "login" | "ssh" | "rbl") {
+                    log.message.clear();
+                }
+            }
+            Ok(json!(logs))
         },
     },
 ];
@@ -554,6 +562,35 @@ scenarios! {
             assert_eq!(recent["result"]["isError"], false, "get_recent_alerts");
             assert_eq!(recent["result"]["structuredContent"].as_array().unwrap().len(), 1);
             assert_eq!(recent["result"]["structuredContent"][0]["title"], "mcp-second");
+        }
+
+        recent_alerts_hide_observed_addresses_without_changing_the_audit_log {
+            let (state, _) = fleet();
+            for (event, message) in [
+                ("rbl", "节点公网 IP 203.0.113.7 被列入黑名单：fixture"),
+                ("login", "passkey · 来自 192.0.2.14"),
+                ("ssh", "节点「fixture-node」观察到 root 账号成功通过 SSH 登录，来源 IP 2001:db8::10"),
+                ("offline", "最后上报 12:00"),
+            ] {
+                state.db.insert_alert_log(&crate::db::AlertLogInput {
+                    event, node_name: "fixture-node", channel_id: 1, channel_name: "test",
+                    channel_kind: "webhook", title: event, message, status: "sent",
+                    http_code: 200, error_msg: "",
+                })?;
+            }
+            let before = serde_json::to_value(state.db.alert_logs(4)?)?;
+            let body = call(state.clone(), 8, "get_recent_alerts", json!({})).await;
+            let result = &body["result"];
+            let logs = &result["structuredContent"];
+            assert_eq!(logs[0], before[0]);
+            assert_eq!(logs[1]["event"], "ssh");
+            assert_eq!(logs[2]["event"], "login");
+            assert_eq!(logs[3]["event"], "rbl");
+            assert_eq!(result["content"][0]["text"], logs.to_string());
+            for address in ["192.0.2.14", "2001:db8::10", "203.0.113.7"] {
+                assert!(!body.to_string().contains(address));
+            }
+            assert_eq!(serde_json::to_value(state.db.alert_logs(4)?)?, before);
         }
 
         unknown_tool_returns_a_tool_error {
