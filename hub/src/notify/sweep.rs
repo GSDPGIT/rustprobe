@@ -1898,6 +1898,71 @@ scenarios! {
             assert!(!check(85)?);
         }
 
+        fleet_sweeps_across_rolling_reconnections_and_wall_clock_jumps {
+            // The same schedule runs at fleet scale when explicitly requested.
+            let (count, hours) = if std::env::var_os("RUSTPROBE_FLEET_STRESS").is_some() {
+                (500usize, 24i64)
+            } else {
+                (10, 2)
+            };
+            arm(&app);
+            app.db.set("notify_cpu", "80")?;
+            let fleet: Vec<_> = (0..count).map(|index| {
+                let name = format!("host-{index:03}");
+                let id = mk_node(&app, &name, true, START);
+                online(&app, id);
+                (id, name)
+            }).collect();
+            let mut state = WatchState::default();
+            let base = Instant::now();
+            for dt in (0..hours * 3600).step_by(30) {
+                let hour = dt / 3600;
+                let offset = dt % 3600;
+                let wall = START + dt - (hour % 2) * 3600;
+                let cohort = hour as usize % 5;
+                if offset <= 90 {
+                    let value = if offset < 90 { 95 } else { 5 };
+                    let mut agents = app.agents_mut();
+                    for (id, _) in &fleet {
+                        let report = serde_json::from_value(json!({"cpu":value}))?;
+                        let stamp = base + Duration::from_secs(dt as u64);
+                        agents.get_mut(id).unwrap().publish_at(*id, stamp, report);
+                    }
+                }
+                if offset == 120 || offset == 330 {
+                    for (id, _) in fleet.iter().skip(cohort).step_by(5) {
+                        if offset == 120 {
+                            app.db.record_report(*id, crate::db::ReportWrite { seen: wall - 30, ..Default::default() })?;
+                            app.agents_mut().remove(id);
+                        } else {
+                            drop(Agent::attach(&app, *id, 2 + hour as u64, 1, None));
+                        }
+                    }
+                }
+                let notes = run_sweep(&app, &mut state, wall, dt)?;
+                let (event, all) = match offset {
+                    60 => ("cpu", true),
+                    90 => ("cpu_ok", true),
+                    300 => ("offline", false),
+                    330 => ("online", false),
+                    _ => {
+                        assert!(notes.is_empty(), "unexpected event at {dt}");
+                        continue;
+                    }
+                };
+                assert_eq!(notes.len(), 1, "batch count at {dt}");
+                assert_eq!(notes[0].event, event, "event at {dt}");
+                let mut actual = notes[0].node.split(", ").collect::<Vec<_>>();
+                actual.sort_unstable();
+                let expected: Vec<_> = fleet.iter().enumerate().filter(|(i, _)| all || i % 5 == cohort)
+                    .map(|(_, (_, name))| name.as_str()).collect();
+                assert_eq!(actual, expected, "membership at {dt}");
+            }
+            assert_eq!(state.nodes.len(), count);
+            assert!(app.db.watch_nodes()?.iter().all(|node| node.down_since == 0));
+            assert!(state.cooldowns.is_empty());
+        }
+
         offline_flap_traffic_and_expiry_lifecycle {
             const EPOCH: i64 = 1_000_000;
             let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
