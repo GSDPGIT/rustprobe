@@ -413,6 +413,7 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
         Err(e) => ("failed", e.http_code, e.shown.as_str()),
     };
     let row = AlertLogInput {
+        route_tag: &target.route_tag(app),
         event: note.event,
         node_name: &note.node,
         channel_id: target.id,
@@ -517,6 +518,59 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    logged_delivery_cannot_be_replayed_to_a_new_recipient_or_scope {
+        for change in ["address", "headers", "groups", "same scope", "rename", "template"] {
+            let app = App::isolated();
+            let mut input = crate::db::NotifyChannelInput {
+                name: "team".into(), kind: "webhook".into(), target: "https://example.invalid/team".into(),
+                secret: "X-Team: east".into(), groups: "east,west".into(), enabled: true, ..Default::default()
+            };
+            let id = app.db.create_notify_channel(&input)?;
+            let note = Note::compose("offline", "outage", "old".into()).for_node("node", "east");
+            let target = resolve_targets(&app, &note).pop().unwrap();
+            match change {
+                "address" => input.target = "https://example.invalid/new".into(),
+                "headers" => input.secret = "X-Team: west".into(),
+                "groups" => input.groups = "west".into(),
+                "same scope" => input.groups = " WEST,east,West ".into(),
+                "rename" => input.name = "display only".into(),
+                "template" => app.db.set("notify_webhook_body", "{}")?,
+                _ => unreachable!(),
+            }
+            app.db.update_notify_channel(id, &input)?;
+            // A delayed result must bind to the target used when sending.
+            log_attempt(&app, &target, &note, &Ok(200));
+            let row = &app.db.alert_logs(1)?[0];
+            let json = serde_json::to_string(row)?;
+            assert!(!json.contains("example.invalid") && !json.contains("X-Team"));
+            assert_eq!(serde_json::to_value(row)?["route_recorded"], true);
+            assert!(!json.contains(&row.route_tag) && !json.contains("route_tag"));
+            let allowed = matches!(change, "same scope" | "rename");
+            assert_eq!(prepare_retry(&app, row.id).is_ok(), allowed, "{change}");
+        }
+    }
+
+    logged_default_channel_cannot_be_retargeted {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        log_attempt(&app, &target, &Note::test("fixture".into()), &Ok(200));
+        let row = &app.db.alert_logs(1)?[0];
+        assert!(prepare_retry(&app, row.id).is_ok());
+        app.db.set("notify_webhook_url", "https://example.invalid/b")?;
+        assert!(prepare_retry(&app, row.id).is_err());
+    }
+
+    logs_without_original_route_remain_readable_but_cannot_be_replayed {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        app.db.execute_for_test("INSERT INTO alert_log(created_at,event,channel_kind,message)
+            VALUES (1,'offline','webhook','old')");
+        let row = &app.db.alert_logs(1)?[0];
+        assert_eq!(row.message, "old");
+        assert!(prepare_retry(&app, row.id).is_err());
+    }
+
     automatic_retry_stops_when_its_channel_or_scope_was_replaced {
         for change in ["disabled", "deleted", "groups", "events", "address", "unchanged", "same groups"] {
             let app = App::isolated();
@@ -724,12 +778,23 @@ pub async fn clear_logs(Admin(app): Admin) -> Response {
 }
 
 pub async fn retry_log((Admin(app), Path(id)): AdminPath) -> ApiResult {
+    let (target, note) = prepare_retry(&app, id)?;
+    Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
+}
+
+fn prepare_retry(app: &App, id: i64) -> ApiResult<(Target, Note)> {
     let logged = db_blocking(|| app.db.alert_log(id));
     let row = reply::required(logged, StatusCode::NOT_FOUND, "告警记录不存在")?;
+    if row.route_tag.is_empty() {
+        return Err(answer(StatusCode::CONFLICT, "旧日志缺少原投递配置记录，无法核实接收方，已停止重试"));
+    }
     let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now());
     note.node = row.node_name;
-    let target = retry_target(&app, row.channel_id, &row.channel_kind, &note)?;
-    Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
+    let target = retry_target(app, row.channel_id, &row.channel_kind, &note)?;
+    if target.route_tag(app) != row.route_tag {
+        return Err(answer(StatusCode::CONFLICT, "原通道的投递配置或分组已改变，已停止重试"));
+    }
+    Ok((target, note))
 }
 
 // A retry reuses one already scoped log body. Never re-route it through

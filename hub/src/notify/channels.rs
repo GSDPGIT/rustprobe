@@ -290,6 +290,21 @@ pub(super) enum Delivery {
     Webhook { url: String, headers: String, body: String },
 }
 
+impl Target {
+    pub(super) fn route_tag(&self, app: &App) -> String {
+        let kind = self.delivery.kind();
+        let groups = group_scope(&self.scope);
+        let tag = |fields: &[&str]| app.db.alert_route_tag(self.id, fields, &groups);
+        match &self.delivery {
+            Delivery::Telegram { token, chat, text } => tag(&[kind, token, chat, text]),
+            Delivery::Bark { url, secret } | Delivery::Feishu { url, secret }
+            | Delivery::Dingtalk { url, secret } => tag(&[kind, url, secret]),
+            Delivery::Wecom { url } | Delivery::Discord { url } => tag(&[kind, url]),
+            Delivery::Webhook { url, headers, body } => tag(&[kind, url, headers, body]),
+        }
+    }
+}
+
 impl Delivery {
     pub(super) fn kind(&self) -> &'static str {
         match self {

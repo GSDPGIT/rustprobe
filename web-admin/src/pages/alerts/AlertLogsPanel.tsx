@@ -67,7 +67,9 @@ export function AlertLogsPanel() {
             {entry.message && <div className="line-clamp-2 text-[11px] text-muted-foreground">{entry.message}</div>}
             {entry.error_msg && <div className="mt-1 rounded bg-destructive/10 px-2 py-1 font-mono text-[11px] text-destructive">{entry.error_msg}</div>}
           </>,
-        }, <Button size="xs" variant={ok ? "ghost" : "outline"} disabled={retryingId === entry.id} onClick={() => retryEntry(entry.id)}><RotateCcw className={`size-3 ${retryingId === entry.id ? "animate-spin" : ""}`} />{retryingId === entry.id ? "重试中" : "重试投递"}</Button>)
+        }, entry.route_recorded !== true
+          ? <span className="text-xs text-muted-foreground" title="无法核实原接收方，旧日志仅供查看">仅供查看</span>
+          : <Button size="xs" variant={ok ? "ghost" : "outline"} disabled={retryingId !== null} onClick={() => retryEntry(entry.id)}><RotateCcw className={`size-3 ${retryingId === entry.id ? "animate-spin" : ""}`} />{retryingId === entry.id ? "重试中" : "重试投递"}</Button>)
       })}
     </audit.Table>,
     confirmPurge && <ConfirmDialog title="清空全部告警投递审计日志？" description="历史投递记录将被清空，不影响已配置的通知通道与告警规则。" confirmLabel="确认清空" busy={purging} onClose={() => setConfirmPurge(false)} onConfirm={purgeLogs} />,

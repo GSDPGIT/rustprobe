@@ -1,4 +1,4 @@
-//! SQLite DDL, incremental schema migrations (v1..v26), credential encryption audit, and monotonic ID issuance.
+//! SQLite DDL, incremental schema migrations (v1..v27), credential encryption audit, and monotonic ID issuance.
 
 use super::sql::*;
 use std::collections::hash_map::Entry;
@@ -8,7 +8,7 @@ pub(super) use crate::auth::sha256 as sha256_hex;
 use crate::crypto::{Keyring, ENC_PREFIX};
 
 /// Current SQLite `PRAGMA user_version` stamped by this Hub build.
-pub(super) const SCHEMA_VERSION: i64 = 26;
+pub(super) const SCHEMA_VERSION: i64 = 27;
 
 // Keep version, credential checks and DDL in one ordered entry point.
 // No schema write precedes successful verification of existing credentials.
@@ -391,7 +391,7 @@ const PUBLISHING: &str = tables!(
         channel_name TEXT NOT NULL DEFAULT '', channel_kind TEXT NOT NULL DEFAULT '',
         title TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'ok', http_code INTEGER NOT NULL DEFAULT 0,
-        error_msg TEXT NOT NULL DEFAULT ''"#,
+        error_msg TEXT NOT NULL DEFAULT '', route_tag TEXT NOT NULL DEFAULT ''"#,
     status_page => r#"
         slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
         subtitle TEXT NOT NULL DEFAULT '', logo_url TEXT NOT NULL DEFAULT '',
@@ -683,6 +683,7 @@ fn apply_steps(tx: &Connection, from_ver: i64, keyring: &Keyring) -> Result<()> 
                 tx.execute_batch(SAMPLES)?;
             }
             25 => changes.append("node", &[("ip_rir_country", EMPTY)], true)?,
+            27 => changes.append("alert_log", &[("route_tag", EMPTY)], true)?,
             _ => {} // No column changes for v2 without load1, or for v26.
         }
     }
@@ -724,6 +725,35 @@ scenarios! {
             tx.rollback()?;
             preserve_ids(&conn, "node", Some(1))?;
             assert_eq!(issued(&conn, "node")?, i64::MAX);
+        }
+    }
+
+    @check(dir = crate::scratch::TempDir::new("alert-upgrade")) {
+        upgrade_keeps_legacy_logs_unbound_and_new_routes_across_reopen {
+            let file = dir.0.join("v26.db");
+            let path = file.to_str().expect("fixture path");
+            {
+                let db = Db::open(path)?;
+                db.conn().execute_batch("
+                    ALTER TABLE alert_log DROP COLUMN route_tag;
+                    INSERT INTO alert_log(created_at,event,message) VALUES (1,'offline','original');
+                    PRAGMA user_version = 26;
+                ")?;
+            }
+            let tag = {
+                let db = Db::open(path)?;
+                let old = db.alert_log(1)?.unwrap();
+                assert_eq!(old.message, "original");
+                assert!(old.route_tag.is_empty());
+                let tag = db.alert_route_tag(1, &["webhook", "fixture"], &[]);
+                db.conn().execute("INSERT INTO alert_log(created_at,event,route_tag)
+                    VALUES (2,'offline',?1)", [&tag])?;
+                tag
+            };
+            let db = Db::open(path)?;
+            assert_eq!(db.alert_log(2)?.unwrap().route_tag, tag);
+            assert_eq!(db.alert_route_tag(1, &["webhook", "fixture"], &[]), tag);
+            assert_eq!(serde_json::to_value(db.alert_log(1)?)?["route_recorded"], false);
         }
     }
 

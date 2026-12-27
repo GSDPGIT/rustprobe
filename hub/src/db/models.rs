@@ -761,6 +761,8 @@ read_model! {
         status: String,
         http_code: i64,
         error_msg: String,
+        #[serde(rename = "route_recorded", serialize_with = "secret_present")]
+        route_tag: String,
     }
 }
 
@@ -768,6 +770,7 @@ pub struct AlertLogInput<'a> {
     pub event: &'a str, pub node_name: &'a str, pub channel_id: i64, pub channel_name: &'a str,
     pub channel_kind: &'a str, pub title: &'a str, pub message: &'a str, pub status: &'a str,
     pub http_code: i64, pub error_msg: &'a str,
+    pub route_tag: &'a str,
 }
 
 read_model! {

@@ -541,6 +541,7 @@ scenarios! {
                         status: "sent",
                         http_code: 200,
                         error_msg: "",
+                        route_tag: "",
                     })?;
             }
 
@@ -575,7 +576,7 @@ scenarios! {
                 state.db.insert_alert_log(&crate::db::AlertLogInput {
                     event, node_name: "fixture-node", channel_id: 1, channel_name: "test",
                     channel_kind: "webhook", title: event, message, status: "sent",
-                    http_code: 200, error_msg: "",
+                    http_code: 200, error_msg: "", route_tag: "",
                 })?;
             }
             let before = serde_json::to_value(state.db.alert_logs(4)?)?;
