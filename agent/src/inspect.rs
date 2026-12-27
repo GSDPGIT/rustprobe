@@ -53,7 +53,7 @@ struct NodeConfig {
 
 // Each feed publishes an immutable batch. A tick copies only the Arc,
 // even for the first sticky report after a configuration change.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Snapshot {
     services: Samples<ServiceStatus>,
     routes: Samples<RouteInfo>,
@@ -119,12 +119,7 @@ impl Survey {
     fn schedule(&mut self, tls: &ClientTls, immediate: bool) {
         let Some(cfg) = &self.config else { return };
         self.checks = tokio::task::JoinSet::new();
-        let targets: Vec<_> = cfg.watch_targets.iter().filter_map(|s| watch_spec(s)).take(MAX_WATCH_TARGETS).collect();
-        if let Ok(mut data) = self.snapshot.lock() {
-            if targets.is_empty() { data.services = None; }
-            if !cfg.enable_route_check { data.routes = None; }
-            if !cfg.enable_unlock_check { data.unlocks = None; }
-        }
+        let targets = prepare_checks(&mut self.snapshot, cfg);
         let delay = |seconds| if immediate { Duration::ZERO } else { Duration::from_secs(seconds) };
         if !targets.is_empty() {
             let state = self.snapshot.clone();
@@ -158,6 +153,24 @@ impl Survey {
             }));
         }
     }
+}
+
+fn prepare_checks(snapshot: &mut Arc<Mutex<Snapshot>>, cfg: &NodeConfig) -> Vec<ServiceStatus> {
+    let targets: Vec<_> = cfg.watch_targets.iter().filter_map(|s| watch_spec(s)).take(MAX_WATCH_TARGETS).collect();
+    // Dropping a JoinSet requests cancellation, but a previous poll may
+    // still publish. Only new jobs can write to the replacement snapshot.
+    let mut data = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+    data.services = if cfg.watch_targets.is_empty() {
+        // An explicit removal is distinct from awaiting an observation.
+        Some(Arc::from([]))
+    } else {
+        data.services.filter(|rows| !targets.is_empty() &&
+            rows.iter().map(|s| &s.target).eq(targets.iter().map(|s| &s.target)))
+    };
+    if !cfg.enable_route_check { data.routes = None; }
+    if !cfg.enable_unlock_check { data.unlocks = None; }
+    *snapshot = Arc::new(Mutex::new(data));
+    targets
 }
 
 // ---- 1. Service / Process / Port Health Watcher ----
@@ -931,6 +944,35 @@ async fn check_bahamut(tls_cfg: &ClientTls) -> Option<UnlockInfo> {
 scenarios! {
     #[allow(clippy::unwrap_used)]
     @check {
+        empty_watch_list_reaches_the_wire_even_if_a_previous_poll_finishes_late {
+            let mut survey = Survey { config: Some(NodeConfig::default()), ..Default::default() };
+            let old = survey.snapshot.clone();
+            let previous = shared(vec![watch_spec("proc:old").unwrap()]);
+            old.lock().unwrap().services = previous.clone();
+            assert!(prepare_checks(&mut survey.snapshot, survey.config.as_ref().unwrap()).is_empty());
+            old.lock().unwrap().services = previous;
+            let mut frame = Metrics::default();
+            survey.project(&mut frame, &crate::homelab::new_shared_homelab(None));
+            let mut encoder = crate::sticky::StickyEncoder::default();
+            let mut scratch = Vec::new();
+            encoder.encode_report(&frame, &mut scratch, false)?;
+            let sent: serde_json::Value = serde_json::from_slice(&scratch)?;
+            assert_eq!(sent["params"]["services"], serde_json::json!([]));
+        }
+
+        replacing_a_watch_target_waits_for_its_own_sample_and_reprobes_keep_current_data {
+            let mut state = Arc::new(Mutex::new(Snapshot::default()));
+            let original = shared(vec![watch_spec("proc:old").unwrap()]);
+            state.lock().unwrap().services = original.clone();
+            let mut cfg = NodeConfig { watch_targets: vec!["proc:old".into()], ..Default::default() };
+            prepare_checks(&mut state, &cfg);
+            assert_eq!(state.lock().unwrap().services, original);
+            cfg.watch_targets = vec!["proc:new".into()];
+            let tasks = prepare_checks(&mut state, &cfg);
+            assert_eq!(tasks[0].target, "proc:new");
+            assert!(state.lock().unwrap().services.is_none());
+        }
+
         route_hop_classifier_distinguishes_premium_and_standard_carrier_tiers {
             for (carrier, path, tier, label) in [
                 ("CT", "10.0.0.1 59.43.187.21 113.108.81.189", "CN2 GIA", "59.43.* 全程精品网"),
