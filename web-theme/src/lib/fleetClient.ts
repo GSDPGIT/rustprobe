@@ -174,12 +174,15 @@ export async function fetchNodeHistory(
   }
 
   const suffix = series === "all" ? "" : `&series=${series}`
-  const task = api<HistoryResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}${suffix}`)
+  const task: Promise<HistoryResponse> = api<HistoryResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}${suffix}`)
     .catch((err) => {
       if (demo.isDemoShowcaseHost()) return demo.buildDemoNodeHistory(nodeId, hours) as HistoryResponse
       throw err
     })
     .then((payload) => {
+      // A forced refresh can replace this request. Its predecessor still
+      // resolves for existing callers but no longer owns the shared cache.
+      if (historyPending.get(key) !== task) return payload
       historyStore.set(key, { at: Date.now(), data: payload })
       if (historyStore.size > HISTORY_CACHE_CAP) {
         const firstKey = historyStore.keys().next().value
@@ -187,7 +190,9 @@ export async function fetchNodeHistory(
       }
       return payload
     })
-    .finally(() => historyPending.delete(key))
+    .finally(() => {
+      if (historyPending.get(key) === task) historyPending.delete(key)
+    })
 
   historyPending.set(key, task)
   return task
