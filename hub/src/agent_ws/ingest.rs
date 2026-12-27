@@ -6,7 +6,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     net::IpAddr,
-    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, RwLock, RwLockReadGuard},
     time::{Duration, Instant},
 };
 
@@ -39,6 +39,14 @@ static TRAFFIC_PERSIST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
 
 pub(crate) fn lock_traffic_persist() -> std::sync::MutexGuard<'static, ()> {
     db::lock(&TRAFFIC_PERSIST_LOCK)
+}
+
+// A replacement waits for already admitted writes, including the gap between
+// unregistering and flushing. Readers on the same shard can run concurrently.
+// Take this before registry or journal locks, and never across an await.
+fn session_gate(node: i64) -> &'static RwLock<()> {
+    static GATES: [RwLock<()>; 256] = [const { RwLock::new(()) }; 256];
+    &GATES[node as usize % GATES.len()]
 }
 
 // Rates use monotonic elapsed time. Wall-clock slot boundaries must be
@@ -134,6 +142,7 @@ impl crate::agent_ws::ingest::Agent {
             report_seq: 0,
             history: Option::None,
         };
+        let _handoff = session_gate(node_key).write().unwrap_or_else(|err| err.into_inner());
         hub.agents_mut().insert(node_key, live);
         inbox
     }
@@ -366,6 +375,13 @@ struct ConnState {
 }
 
 impl ConnState {
+    fn admit_session(&self, app: &App, node: i64) -> Option<RwLockReadGuard<'static, ()>> {
+        let gate = session_gate(node);
+        let guard = gate.try_read().unwrap_or_else(|_| run_blocking(|| gate.read().unwrap_or_else(|err| err.into_inner())));
+        let current = self.session_id.is_none_or(|sid| app.agents().get(&node).is_some_and(|a| a.session == sid));
+        current.then_some(guard)
+    }
+
     fn take_due_hello(&mut self, tick: Instant) -> Option<Value> {
         self.deferred_hello.as_ref()?;
         self.hello.admit(tick, HELLO_MIN_GAP, 1).then(|| self.deferred_hello.take()).flatten()
@@ -558,13 +574,16 @@ impl Peer<'_> {
         self.state.session_id = Some(session);
         let res = self.pump(ws, inbox).await;
 
-        let restore_epoch = app.db.restore_epoch();
-        let closed = unregister_session(app, id, session);
-        app.path_probes.disconnect((id, session));
-        if closed.is_some() {
-            info!("node {id} went offline");
-        }
-        run_blocking(|| teardown_session(app, id, closed.as_ref(), restore_epoch, &mut self.state));
+        run_blocking(|| {
+            let _gate = session_gate(id).read().unwrap_or_else(|err| err.into_inner());
+            let restore_epoch = app.db.restore_epoch();
+            let closed = unregister_session(app, id, session);
+            app.path_probes.disconnect((id, session));
+            if closed.is_some() {
+                info!("node {id} went offline");
+            }
+            teardown_session(app, id, closed.as_ref(), restore_epoch, &mut self.state);
+        });
         res
     }
 
@@ -594,13 +613,16 @@ impl Peer<'_> {
                 _ = hb.tick() => {
                     let idle = last_activity.elapsed();
                     ensure!(idle <= SILENCE_LIMIT, "silent for {}s", idle.as_secs());
-                    let now_ts = crate::unix_now();
-                    self.state.finish_minute(self.app, self.node_key, now_ts, Arrival::bucket(now_ts));
-                    self.refresh_location();
-                    self.sync(&mut ws, self.state.retry_tasks).await?;
-                    if let Some(addr) = self.trusted_peer {
-                        crate::ddns::observe_peer(self.app, self.node_key, addr);
+                    {
+                        let Some(_gate) = self.state.admit_session(self.app, self.node_key) else { return anyhow::Ok(()) };
+                        let now_ts = crate::unix_now();
+                        self.state.finish_minute(self.app, self.node_key, now_ts, Arrival::bucket(now_ts));
+                        self.refresh_location();
+                        if let Some(addr) = self.trusted_peer {
+                            crate::ddns::observe_peer(self.app, self.node_key, addr);
+                        }
                     }
+                    self.sync(&mut ws, self.state.retry_tasks).await?;
                     Self::send_msg(&mut ws, Message::Ping(Vec::new().into())).await?;
                 },
                 msg = ws.recv() => {
@@ -721,6 +743,7 @@ impl<'a> Inbound<'a> {
 
     fn dispatch(&self, conn_ip: &str, raw: &str, state: &mut ConnState) -> Result<Option<String>> {
         let Self { app, nid, stamp } = *self;
+        let Some(_gate) = state.admit_session(app, nid) else { return anyhow::Ok(Option::None) };
         let RpcEnvelope { rpc_method, rpc_params } = serde_json::from_str(raw)?;
         let params = rpc_params.map_or("null", RawValue::get);
         let method = rpc_method.as_ref();
@@ -1199,6 +1222,33 @@ scenarios! {
             }
             assert!(unregister_session(&app, id, 1).is_none());
             assert!(app.agents().contains_key(&id));
+        }
+
+        replaced_connection_cannot_flush_or_replace_probe_results_and_facts {
+            let (node, _old_rx) = connect_node(&app);
+            let (other, _other_rx) = connect_node(&app);
+            let task = add_probe(&app, node, "primary");
+            let second = add_probe(&app, other, "secondary");
+            let connection = |sid| ConnState { session_id: Some(sid), ..ConnState::default() };
+            let mut old = connection(1);
+            let mut peer = connection(1);
+            feed(&app, node, &mut old, 59, &mk_ping(task, 90))?;
+
+            let _new_rx = Agent::attach(&app, node, 2, 1, None);
+            let mut live = connection(2);
+            let hello = |name: &str| rpc("hello", json!({"hostname": name})).to_string();
+            feed(&app, node, &mut live, 60, &mk_ping(task, 12))?;
+            feed(&app, other, &mut peer, 60, &mk_ping(second, 34))?;
+            // A queued frame can win the select against the old inbox closing.
+            feed(&app, node, &mut old, 60, &mk_ping(task, 99))?;
+            feed(&app, node, &mut live, 70, &hello("live"))?;
+            feed(&app, other, &mut peer, 70, &hello("peer"))?;
+            feed(&app, node, &mut old, 70, &hello("stale"))?;
+
+            assert_eq!(recorded_pings(&app, node), vec![(task, 12)]);
+            assert_eq!(recorded_pings(&app, other), vec![(second, 34)]);
+            assert_eq!(app.db.node(node)?.unwrap().hostname, "live");
+            assert_eq!(app.db.node(other)?.unwrap().hostname, "peer");
         }
 
         config_ack_suppresses_only_the_matching_revision {
