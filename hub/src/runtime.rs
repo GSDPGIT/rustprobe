@@ -166,7 +166,7 @@ pub(crate) fn renew_online_nodes(app: &App) -> AnyResult<()> {
         let expected_expiry = node.expires_at.as_deref().unwrap_or("");
         if app.db.set_expiry_if(node.id, &next_date, expected_expiry, &node.billing_cycle)? {
             log_info!("node {} is still up past {expiry}, expiry rolled to {next}", node.name);
-            renewed.push((node.name.as_str(), format!("{expiry} → {next}")));
+            renewed.push((node.name.as_str(), node.group.as_str(), format!("{expiry} → {next}")));
         }
     }
     notify::renewed(app, renewed);

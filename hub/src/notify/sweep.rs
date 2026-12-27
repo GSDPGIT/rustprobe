@@ -310,18 +310,11 @@ fn format_note<'a>(
     Some(note)
 }
 
-fn pack_simple(
-    event: &'static str,
-    icon: &'static str,
-    suffix: &'static str,
-    entries: Vec<(&str, String)>,
-) -> Option<Note> {
-    pack_note(event, icon, suffix, entries.into_iter().map(|(n, d)| (n, "", d)))
-}
-
-pub fn renewed(app: &App, rolled: Vec<(&str, String)>) {
-    if app.db.read_settings(AlertPolicy::notify_expiry) > 0 {
-        if let Some(note) = pack_simple("renew", "🔁", "已自动续期", rolled) {
+pub fn renewed(app: &App, rolled: Rows<'_>) {
+    if !rolled.is_empty() && app.db.read_settings(AlertPolicy::notify_expiry) > 0 {
+        let allowed = group_filter(app);
+        let rows = rolled.into_iter().filter(|(_, group, _)| allowed(group));
+        if let Some(note) = pack_note("renew", "🔁", "已自动续期", rows) {
             super::dispatch::send(app, note);
         }
     }
@@ -609,7 +602,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
     // Use the persistent watch index as this sweep's membership set.
     st.nodes.retain(|_, watch| std::mem::take(&mut watch.present));
     st.cooldowns.retain(|(id, _), ts| {
-        st.nodes.contains_key(id) && (0..ITEM_COOLDOWN_SECS).contains(&now.saturating_sub(*ts))
+        st.nodes.contains_key(id) && (0..ITEM_COOLDOWN_SECS).contains(&steady.saturating_sub(*ts))
     });
     let mut emitted = Vec::new();
     changes.append_to(&mut emitted, ("offline", "🔴", "离线"), ("online", "恢复在线"));
@@ -897,7 +890,7 @@ impl Cycle<'_> {
                 }
             }
 
-            let mut items = ItemSweep { host: node, sampled_at: now, cooldowns: &mut st.cooldowns };
+            let mut items = ItemSweep { host: node, sampled_at: steady, cooldowns: &mut st.cooldowns };
             if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
                 health.containers.inventory(list, |seen, c| {
                     if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, "c", &c.name, true).is_some() {
@@ -1069,6 +1062,51 @@ scenarios! {
     }
 
     @check {
+        rolling_expiry_keeps_group_scope_without_filtering_billing_updates {
+            let mut app = App::isolated();
+            let (tx, mut inbox) = tokio::sync::mpsc::channel(4);
+            app.notes = tx;
+            app.db.set("notify_groups", "aPAc")?;
+            let expired = (Utc::now().date_naive() - chrono::Duration::days(7)).to_string();
+            let mut ids = Vec::new();
+            for (name, group) in [("east", "APAC"), ("west", "EU")] {
+                let node = Node {
+                    name: name.into(), group: group.into(), billing_cycle: "monthly".into(),
+                    ..Node::default()
+                };
+                let id = app.db.create_node(&node, name)?;
+                app.db.set_expiry(id, &expired)?;
+                online(&app, id);
+                ids.push(id);
+            }
+            crate::runtime::renew_online_nodes(&app)?;
+            for id in ids {
+                assert_ne!(app.db.node(id)?.unwrap().expires_at.as_deref(), Some(expired.as_str()));
+            }
+            let note = inbox.try_recv()?;
+            assert_eq!(note.node, "east");
+            assert_eq!(note.groups, ["APAC"]);
+            assert_eq!(note.event, "renew");
+            assert!(inbox.try_recv().is_err());
+        }
+
+        service_cooldown_ignores_wall_clock_adjustments {
+            for jump in [-3600, 3600] {
+                let (app, id) = fixture("clock", &[]);
+                let mut state = WatchState::default();
+                let mut observe = |dt, wall, ok| -> AnyResult<Vec<Note>> {
+                    let report = serde_json::from_value(json!({"services":[{"name":"db","ok":ok}]}))?;
+                    app.agents_mut().get_mut(&id).unwrap().publish_report(report);
+                    run_sweep(&app, &mut state, START + wall, dt)
+                };
+                assert_eq!(observe(0, 0, false)?[0].event, "service");
+                assert_eq!(observe(30, 30, true)?[0].event, "service");
+                assert!(observe(60, 60 + jump, false)?.is_empty(), "wall clock jump {jump}");
+                assert_eq!(observe(270, 270 + jump, true)?[0].event, "service");
+                assert_eq!(observe(300, 300 + jump, false)?[0].event, "service");
+            }
+        }
+
         raising_a_metric_limit_discards_only_the_old_pending_breach {
             let (app, id) = fixture("changed-limit", &["notify_cpu", "notify_mem"]);
             let mut observe = samples(&app, id, START);
@@ -1257,7 +1295,7 @@ scenarios! {
                 .contains("&timestamp=1000&sign="));
 
             let names: Vec<String> = (0..30).map(|i| format!("n{i}")).collect();
-            let note = pack_simple("offline", "🔴", "离线", names.iter().map(|n| (n.as_str(), "d".into())).collect()).unwrap();
+            let note = pack_note("offline", "🔴", "离线", names.iter().map(|n| (n.as_str(), "", "d".into()))).unwrap();
             assert_eq!(note.message.lines().count(), MAX_LISTED_ITEMS + 1);
         }
 
