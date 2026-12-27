@@ -1,6 +1,7 @@
 import { Box, Tracks, Flow, Tiles, surfaceBox } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useRef, useState } from "@/lib/lifetime"
+import { useCallback, useEffect, useState } from "@/lib/lifetime"
+import { useWindowedRow } from "@/lib/useWindowedRow"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -45,16 +46,10 @@ export function CompactFleetList({ nodes, showBilling, targetCurrency, onOpen, o
 const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer, cols, showBilling, targetCurrency, isEn, isJa, onOpen, onWarmDetail }: {
   node: Node; eager: boolean; observer: ReturnType<typeof slotObserver> | null; cols: string; showBilling: boolean; targetCurrency: TargetCurrency; isEn: boolean; isJa: boolean; onOpen: (id: number) => void; onWarmDetail: () => void
 }) {
-  const [near, setNear] = useState(eager || !observer)
-  const slotRef = useRef<HTMLDivElement | null>(null)
-  useEffect(function trackCompactVisibility() {
-    if (!observer) { setNear(true); return }
-    const rowEl = slotRef.current
-    if (rowEl) return observer(rowEl, (visible) => setNear(visible))
-  }, [observer])
   const openNode = useCallback(() => onOpen(node.id), [onOpen, node.id])
-  if (observer && !near) {
-    return <div ref={slotRef} style={COMPACT_PLACEHOLDER_STYLE} aria-hidden="true" />
+  const { mounted, rowProps } = useWindowedRow<HTMLDivElement>(eager, observer, openNode)
+  if (!mounted) {
+    return <div {...rowProps} role="button" style={COMPACT_PLACEHOLDER_STYLE} aria-label={node.name} />
   }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node), offline = !node.online && active
   const leadRemark = remarks(node)[0]
@@ -64,7 +59,7 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
   const dotCls = muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40"
 
   const item = (
-    <div ref={slotRef} role="button" tabIndex={0} onPointerEnter={onWarmDetail} onClick={openNode} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), openNode())}
+    <div {...rowProps} role="button" onPointerEnter={onWarmDetail}
       className={cn("grid cursor-pointer items-center gap-x-3 gap-y-2 px-3.5 py-2.5 transition-colors hover:bg-accent/55", cols, offline && (muted ? "bg-maint/[0.03] hover:bg-maint/[0.06]" : "bg-danger/[0.03] hover:bg-danger/[0.06]"))}>
       <Flow split shrinkable>
         <Flow shrinkable className="flex-1">

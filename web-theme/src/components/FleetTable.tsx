@@ -1,6 +1,7 @@
 import { Inline, Action, Flow, MatrixTable, Columns, surfaceBox, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useRef, useState } from "@/lib/lifetime"
+import { useCallback, useEffect, useState } from "@/lib/lifetime"
+import { useWindowedRow } from "@/lib/useWindowedRow"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
@@ -79,24 +80,19 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
   const [expanded, setExpanded] = useState<boolean>(false)
-  const [near, setNear] = useState(eager || !observer)
-  const slotRef = useRef<HTMLTableRowElement | null>(null)
-  useEffect(function trackRowVisibility() {
-    if (!observer) { setNear(true); return }
-    const rowEl = slotRef.current
-    if (rowEl) return observer(rowEl, (visible) => setNear(visible))
-  }, [observer])
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
-  if (observer && !near && !expanded) {
-    return <><tr ref={slotRef} style={TABLE_PLACEHOLDER_STYLE} aria-hidden="true"><td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} /></tr></>
+  const { mounted, rowProps } = useWindowedRow<HTMLTableRowElement>(eager, observer, toggle)
+  if (!mounted && !expanded) {
+    return <><tr {...rowProps} style={TABLE_PLACEHOLDER_STYLE} aria-label={node.name} aria-expanded={false}>
+      <td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} />
+    </tr></>
   }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node)
   const bars = resourceBars(node, live)
 
   const content = (
     <>
-      <tr ref={slotRef} tabIndex={0} aria-expanded={expanded} onPointerEnter={onWarmDetail} onClick={toggle}
-        onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && (ev.preventDefault(), toggle())}
+      <tr {...rowProps} aria-expanded={expanded} onPointerEnter={onWarmDetail}
         className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), expanded && "bg-accent/40")}>
         <td className={cellSpacing.first}>
           <Flow>
