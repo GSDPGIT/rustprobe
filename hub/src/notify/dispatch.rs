@@ -483,10 +483,25 @@ pub fn signed_in(app: &App, method: &str, ip: IpAddr) {
 }
 
 async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>, _work: tokio::sync::SemaphorePermit<'static>) {
+    deliver_attempts(&hub, &target, &note, || send_to_target(&hub, &target, &note)).await;
+}
+
+async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>(
+    hub: &App, target: &Target, note: &Note, mut send: impl FnMut() -> F,
+) {
     static HTTP_SLOTS: Semaphore = Semaphore::const_new(16);
     for attempt in 1..=MAX_ATTEMPTS {
         let Ok(slot) = HTTP_SLOTS.acquire().await else { return };
-        let result = send_to_target(&hub, &target, &note).await;
+        let result = if db_blocking(|| super::channels::still_selected(hub, target, note)) {
+            send().await
+        } else {
+            Err(SendErr {
+                retryable: false,
+                http_code: 0,
+                detail: "delivery configuration changed or unavailable".into(),
+                shown: "无法确认原通道配置及订阅范围仍然有效，已停止自动投递".into(),
+            })
+        };
         drop(slot);
         if let Err(error) = &result {
             if error.retryable && attempt < MAX_ATTEMPTS {
@@ -496,10 +511,64 @@ async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>, _work: tokio:
             }
             warn!("{} alert {:?} not delivered: {}", target.label, note.title, error.detail);
         }
-        log_attempt(&hub, &target, &note, &result);
+        log_attempt(hub, target, note, &result);
         return;
     }
 }
+
+scenarios!(@group paused {
+    automatic_retry_stops_when_its_channel_or_scope_was_replaced {
+        for change in ["disabled", "deleted", "groups", "events", "address", "unchanged", "same groups"] {
+            let app = App::isolated();
+            let mut input = crate::db::NotifyChannelInput {
+                name: "team".into(), kind: "webhook".into(), target: "https://example.invalid/a".into(),
+                groups: "east,west".into(), enabled: true, ..Default::default()
+            };
+            let id = app.db.create_notify_channel(&input)?;
+            let note = Note::compose("offline", "outage", "old".into()).for_node("node", "east");
+            let target = resolve_targets(&app, &note).pop().unwrap();
+            let mut attempts = 0;
+            deliver_attempts(&app, &target, &note, || {
+                attempts += 1;
+                if attempts == 1 {
+                    match change {
+                        "disabled" => input.enabled = false,
+                        "deleted" => assert!(app.db.delete_notify_channel(id).unwrap()),
+                        "groups" => input.groups = "east".into(),
+                        "same groups" => input.groups = "West, East, east".into(),
+                        "events" => input.events = "traffic".into(),
+                        "address" => input.target = "https://example.invalid/b".into(),
+                        _ => {}
+                    }
+                    if change != "deleted" { app.db.update_notify_channel(id, &input).unwrap(); }
+                    return std::future::ready(Err(SendErr {
+                        retryable: true, http_code: 503, detail: "busy".into(), shown: "busy".into(),
+                    }));
+                }
+                std::future::ready(Ok(200))
+            }).await;
+            let same = matches!(change, "unchanged" | "same groups");
+            assert_eq!(attempts, if same { 2 } else { 1 }, "{change}");
+            let rows = app.db.alert_logs(10)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, if same { "ok" } else { "failed" });
+        }
+    }
+
+    queued_legacy_target_is_rechecked_before_first_network_attempt {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        app.db.set("notify_webhook_url", "")?;
+        let mut attempts = 0;
+        deliver_attempts(&app, &target, &Note::default(), || {
+            attempts += 1;
+            std::future::ready(Ok(200))
+        }).await;
+        assert_eq!(attempts, 0);
+        assert_eq!(app.db.alert_logs(10)?[0].status, "failed");
+    }
+});
 
 pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     static WORK_SLOTS: Semaphore = Semaphore::const_new(64);

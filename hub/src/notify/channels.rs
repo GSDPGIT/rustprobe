@@ -276,8 +276,10 @@ pub(super) struct Target {
     pub id: i64,
     pub label: String,
     pub delivery: Delivery,
+    scope: String,
 }
 
+#[derive(PartialEq)]
 pub(super) enum Delivery {
     Telegram { token: String, chat: String, text: String },
     Bark { url: String, secret: String },
@@ -302,7 +304,7 @@ impl Delivery {
     }
 
     fn legacy(self, label: &str) -> Target {
-        Target { id: 0, label: label.to_owned(), delivery: self }
+        Target { id: 0, label: label.to_owned(), delivery: self, scope: String::new() }
     }
 }
 
@@ -356,7 +358,7 @@ pub(super) fn build_target(app: &App, row: &NotifyChannelRow) -> Option<Target> 
         _ => return None,
     };
     let label = if row.name.trim().is_empty() { &row.kind } else { &row.name };
-    Some(Target { id: row.id, label: label.clone(), delivery })
+    Some(Target { id: row.id, label: label.clone(), delivery, scope: row.groups.clone() })
 }
 
 pub(super) fn legacy_targets(app: &App) -> Vec<Target> {
@@ -388,31 +390,42 @@ pub(super) fn has_any_channel(app: &App) -> bool {
         })
 }
 
-fn matched_targets(app: &App, note: &Note) -> Vec<(Target, String)> {
-    let mut list: Vec<_> = legacy_targets(app).into_iter().map(|t| (t, String::new())).collect();
+pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
+    let mut list = legacy_targets(app);
     if let Ok(rows) = app.db.notify_channels() {
-        list.extend(rows.into_iter().filter(|row| channel_matches(row, note)).filter_map(|row| {
-            Some((build_target(app, &row)?, row.groups))
-        }));
+        list.extend(rows.into_iter().filter(|row| channel_matches(row, note))
+            .filter_map(|row| build_target(app, &row)));
     }
     list
 }
 
-// Manual tests and individual delivery-log retries have no batch to split.
-pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
-    matched_targets(app, note).into_iter().map(|(target, _)| target).collect()
+fn group_scope(raw: &str) -> Vec<String> {
+    let mut groups = crate::csv_items(raw).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+// The queued body is already scoped. Matching just one group again could
+// re-send details from a group which has since been removed.
+pub(super) fn still_selected(app: &App, target: &Target, note: &Note) -> bool {
+    if target.id == 0 {
+        return legacy_targets(app).iter().any(|t| t.delivery == target.delivery);
+    }
+    let Ok(Some(row)) = app.db.notify_channel(target.id) else { return false };
+    accepts_event(&row, note)
+        && (target.scope == row.groups || group_scope(&target.scope) == group_scope(&row.groups))
+        && build_target(app, &row).is_some_and(|current| current.delivery == target.delivery)
 }
 
 pub(super) fn deliveries(app: &App, note: &Arc<Note>) -> Vec<(Target, Arc<Note>)> {
     // Only the immutable alert body is shared. Credentials, templates,
     // delivery attempts and logs are still specific to each target.
     let mut scoped = std::collections::HashMap::new();
-    matched_targets(app, note).into_iter().filter_map(|(target, filter)| {
+    resolve_targets(app, note).into_iter().filter_map(|target| {
         if let Some(batch) = &note.batch {
-            let mut groups = crate::csv_items(&filter).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+            let groups = group_scope(&target.scope);
             if !groups.is_empty() {
-                groups.sort_unstable();
-                groups.dedup();
                 let body = scoped.entry(groups).or_insert_with_key(|groups| {
                     batch.scoped(note.event, groups).map(|n| Arc::new(n.at(note.time)))
                 });
