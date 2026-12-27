@@ -2,8 +2,8 @@ import { expect, it, vi } from "vitest"
 import { useWindowedRow } from "./useWindowedRow"
 
 // Reuse a row's hook state across renders and deliver intersections manually.
-const child = {} as HTMLElement
-const row = { contains: (target: unknown) => target === child } as HTMLElement
+const child: EventTarget = new EventTarget()
+const row: EventTarget = Object.assign(new EventTarget(), { contains: (target: unknown) => target === child })
 const state: boolean[] = []
 let slot = 0
 vi.mock("@/lib/lifetime", () => ({
@@ -20,7 +20,7 @@ function mount() {
   state.length = 0
   let count = 0
   let intersect: (near: boolean) => void
-  const render = () => {
+  const render = function RowHarness() {
     slot = 0
     return useWindowedRow<HTMLElement>(false, (_, visit) => {
       intersect = near => visit(near, 44)

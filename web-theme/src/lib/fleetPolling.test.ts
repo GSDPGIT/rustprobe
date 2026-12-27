@@ -19,6 +19,10 @@ vi.mock("../../../web-shared/viewport.ts", () => ({
   disposeTogether: () => () => {},
 }))
 
+function PollingHarness() {
+  return useNodes()
+}
+
 async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promise<void>) {
   const nodes: Reply[] = [], incidents: Reply[] = []
   vi.useFakeTimers()
@@ -30,7 +34,7 @@ async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promis
     replies.push(body => body instanceof Error ? reject(body) : resolve({ ok: true, json: async () => body } as Response))
   }))
   try {
-    useNodes()
+    PollingHarness()
     await vi.advanceTimersByTimeAsync(5000)
     await check(nodes, incidents)
   } finally {

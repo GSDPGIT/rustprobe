@@ -28,7 +28,7 @@ const card = () => ({
   getBoundingClientRect: () => ({ top: 120, left: 50, bottom: 300, right: 480, width: 430, height: 180 }),
 }) as HTMLElement
 
-function render(visibleNodes = nodes) {
+const render = function HoverHarness(visibleNodes = nodes) {
   slot = 0
   return useHoverController({ enabled: true, suspended: false, needsHistory: false, onlineIdsKey: "", series: "ping", visibleNodes })
 }
