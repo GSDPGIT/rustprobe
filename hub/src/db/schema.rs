@@ -51,7 +51,7 @@ const ORIGINAL: &[(&str, bool)] = &[
 ];
 const EXTENSIONS: &[(&str, bool)] = &[
     ("metric_hour", false), ("ping_hour", false), ("notify_channel", true), ("passkey", true),
-    ("alert_log", false), ("status_page", true), ("incident", true), ("api_key", true),
+    ("alert_log", true), ("status_page", true), ("incident", true), ("api_key", true),
     ("metric_chunk", false), ("domain_watch", true), ("push_check", true), ("push_sample", false),
     ("panel_user", true), ("status_subscriber", true), ("ddns_rule", true),
     ("webpush_sub", true), ("webpush_subscription", true), ("agent_event", false),

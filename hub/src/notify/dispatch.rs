@@ -518,6 +518,18 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    stale_retry_after_clear_cannot_select_an_unrelated_new_log {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        log_attempt(&app, &target, &Note::test("first".into()), &Ok(200));
+        let original = app.db.alert_logs(1)?[0].id;
+        app.db.clear_alert_logs()?;
+        log_attempt(&app, &target, &Note::test("second".into()), &Ok(200));
+        assert!(prepare_retry(&app, original).is_err());
+        assert!(app.db.alert_logs(1)?[0].id > original);
+    }
+
     logged_delivery_cannot_be_replayed_to_a_new_recipient_or_scope {
         for change in ["address", "headers", "groups", "same scope", "rename", "template"] {
             let app = App::isolated();

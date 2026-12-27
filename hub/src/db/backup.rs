@@ -184,6 +184,12 @@ scenarios! {
             // Advance ID mark after snapshot.
             let n2 = db.seed_node("beta", false, "tok-b");
             assert!(n2 > n1);
+            let record = || db.insert_alert_log(&crate::db::AlertLogInput {
+                event: "offline", node_name: "alpha", channel_id: 1, channel_name: "ops",
+                channel_kind: "webhook", title: "offline", message: "test", status: "sent",
+                http_code: 200, error_msg: "", route_tag: "fixture",
+            });
+            let previous = record()?;
 
             db.check_backup(snap_path.to_str().unwrap()).unwrap();
             db.restore_from(snap_path.to_str().unwrap()).unwrap();
@@ -193,6 +199,8 @@ scenarios! {
             // Next allocated ID must still exceed n2.
             let n3 = db.seed_node("gamma", false, "tok-c");
             assert!(n3 > n2);
+            assert!(record()? > previous);
+            assert!(db.alert_log(previous)?.is_none());
         }
     }
 

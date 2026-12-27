@@ -49,20 +49,22 @@ impl Db {
 
     pub fn insert_alert_log(&self, entry: &AlertLogInput<'_>) -> Result<i64> {
         let insert = "INSERT INTO alert_log
-                      (created_at, event, node_name, channel_id, channel_name, channel_kind,
+                      (id, created_at, event, node_name, channel_id, channel_name, channel_kind,
                        title, message, status, http_code, error_msg, route_tag)
-                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) RETURNING id";
+                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
         // Trim by rank, not by subtracting IDs: a restore can leave gaps.
         // With fewer than MAX_ALERT_LOGS entries the subquery yields NULL.
         let trim = "DELETE FROM alert_log WHERE id < (
                         SELECT id FROM alert_log ORDER BY id DESC LIMIT 1 OFFSET ?1
                     )";
         self.immediate(|tx| {
-            let id = scalar(tx, insert, (
-                crate::unix_now(), entry.event, entry.node_name,
+            // An old open tab can still request a retry after clear or restore.
+            let id = super::schema::next_id(tx, "alert_log")?;
+            apply_sql(tx, insert, params![
+                id, crate::unix_now(), entry.event, entry.node_name,
                 entry.channel_id, entry.channel_name, entry.channel_kind,
                 entry.title, entry.message, entry.status, entry.http_code, entry.error_msg, entry.route_tag,
-            ))?;
+            ])?;
             apply_sql(tx, trim, [Self::MAX_ALERT_LOGS - 1])?;
             Ok(id)
         })
