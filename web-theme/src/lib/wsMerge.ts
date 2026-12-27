@@ -8,7 +8,7 @@ export type UnlockInfo = { region: string; service: "Netflix" | "YouTube" | "Cha
 export type NetDiagState = "port_blocked" | "ip_blocked" | "true_down" | "ok" | ""
 export type PveInfo = { lxc_running: number; lxc_total: number; qemu_running: number; qemu_total: number }
 export type UpsInfo = { status: string; charge_pct?: number; runtime_secs?: number; load_pct?: number; power_w?: number }
-export type ZfsPool = { name: string; health: string; size: number; alloc: number }
+export type ZfsPool = { name: string; health: string; size: number; alloc: number; errors?: number }
 
 type Traffic = Record<"total_rx" | "total_tx" | "month_rx" | "month_tx", number>
 type Accounting = Traffic & { month_used?: number; day_rx: number; day_tx: number }

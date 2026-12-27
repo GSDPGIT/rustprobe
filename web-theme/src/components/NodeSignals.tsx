@@ -5,6 +5,7 @@ import { useState } from "@/lib/lifetime"
 import type { Node, RouteInfo, UnlockInfo } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
+import { poolState, upsTone } from "@/lib/hardware"
 import { liveMetrics, compactRate, cycleShort, deployed, FOREVER, isInMaintenance, money, billingSnapshot, muteRemainingText, pair, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
 import { getLang, t as translate, useI18n, type LangCode } from "@/lib/i18n"
 
@@ -97,16 +98,21 @@ export function collectEdgePills(node: Node, compact = false): EdgePillItem[] {
   if (!m) return pills
   const lab: { prio: number; pill: EdgePillItem }[] = []
   if (m.zfs?.length) {
-    const bad = m.zfs.find((z) => (z.health || "").toUpperCase() !== "ONLINE")
-    const st = bad ? bad.health.toUpperCase() : "ONLINE"
-    lab.push({ prio: bad ? 0 : 2, pill: { key: "zfs", label: compact && !bad ? "ZFS" : `ZFS ${st}`, title: m.zfs.map((z) => `zpool ${z.name}: ${z.health} (${pair(z.alloc, z.size)})`).join("\n"), tone: bad ? (st === "DEGRADED" ? "warn" : "danger") : "ok" } })
+    const states = m.zfs.map(poolState)
+    const severity = { danger: 3, warn: 2, info: 1, ok: 0 }
+    const worst = states.reduce((a, b) => severity[b.tone] > severity[a.tone] ? b : a)
+    const title = m.zfs.map((z, i) => `zpool ${z.name}: ${states[i].label} (${pair(z.alloc, z.size)})`).join("\n")
+    lab.push({ prio: worst.tone === "ok" ? 2 : 0, pill: {
+      key: "zfs", label: compact && worst.tone === "ok" ? "ZFS" : `ZFS ${worst.label}`, title, tone: worst.tone,
+    } })
   }
   if (m.ups?.status) {
     const st = m.ups.status.toUpperCase()
-    const batt = st.includes("OB") || st.includes("LB")
+    const tone = upsTone(st)
     const chg = m.ups.charge_pct != null ? `${Math.round(m.ups.charge_pct)}%` : st
     const tip = [`UPS: ${m.ups.status}`, m.ups.charge_pct != null ? `${Math.round(m.ups.charge_pct)}%` : "", m.ups.power_w != null ? `${Math.round(m.ups.power_w)}W` : "", m.ups.runtime_secs != null ? `续航 ${Math.round(m.ups.runtime_secs / 60)}m` : ""].filter(Boolean).join(" · ")
-    lab.push({ prio: batt ? 0 : 2, pill: { key: "ups", label: batt ? translate("upsOnBattery") : `UPS ${chg}`, title: tip, tone: st.includes("LB") ? "danger" : batt ? "warn" : "ok" } })
+    const label = tone === "warn" ? translate("upsOnBattery") : `UPS ${tone === "ok" ? chg : st}`
+    lab.push({ prio: tone === "ok" ? 2 : 0, pill: { key: "ups", label, title: tip, tone } })
   }
   if (m.pve && m.pve.lxc_total + m.pve.qemu_total > 0) {
     lab.push({ prio: 1, pill: { key: "pve", label: `PVE ${m.pve.lxc_running + m.pve.qemu_running}/${m.pve.lxc_total + m.pve.qemu_total}`, title: `Proxmox VE: LXC ${m.pve.lxc_running}/${m.pve.lxc_total} · QEMU ${m.pve.qemu_running}/${m.pve.qemu_total}`, tone: "info" } })

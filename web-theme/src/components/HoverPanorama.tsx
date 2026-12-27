@@ -8,6 +8,7 @@ import { carrierName, nodeHeading, IpNativeBadge, ipNativeStatus, isCrossRegionU
 import { LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconArrowDown, IconArrowUp, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
+import { poolState, upsTone } from "@/lib/hardware"
 import { liveMetrics, baseOf, bytes, cpuName, cycle, distroShort, FOREVER, isInMaintenance, money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, splitRemarks, trafficResetCountdown } from "@/lib/readings"
 
 type Reading = { label: string; value: ComponentChildren; hint?: ComponentChildren; mode?: "traffic" | "rate" | "credit"; hardware?: { tip?: string; subTip?: string; upper?: boolean } }
@@ -59,9 +60,12 @@ function collectAlerts(node: Node, m: ReturnType<typeof liveMetrics>) {
   if (memPct >= 85) items.push({ tone: memPct >= 95 ? "danger" : "warn", title: `内存占用偏高 ${memPct.toFixed(1)}%`, detail: pair(m.mem_used, m.mem_total) })
   if (diskPct >= 85) items.push({ tone: diskPct >= 95 ? "danger" : "warn", title: `磁盘空间偏紧 ${diskPct.toFixed(1)}%`, detail: pair(m.disk_used, m.disk_total) })
   if (m.temp && m.temp >= 75) items.push({ tone: m.temp >= 85 ? "danger" : "warn", title: `CPU 温度偏高 ${Math.round(m.temp)}°C`, detail: "请注意散热与功耗" })
-  const badZfs = (m.zfs ?? []).filter((z) => (z.health ?? "").toUpperCase() !== "ONLINE")
-  if (badZfs.length) items.push({ tone: "danger", title: "ZFS 存储池降级", detail: badZfs.map((z) => `${z.name}:${z.health}`).join(" · ") })
-  if (m.ups?.status && /OB|LB/i.test(m.ups.status)) items.push({ tone: "warn", title: "UPS 正在电池供电", detail: `${m.ups.status}${m.ups.charge_pct != null ? ` (${Math.round(m.ups.charge_pct)}%)` : ""}` })
+  const badZfs = (m.zfs ?? []).map(z => ({ name: z.name, ...poolState(z) })).filter(z => z.tone === "warn" || z.tone === "danger")
+  if (badZfs.length) items.push({ tone: badZfs.some(z => z.tone === "danger") ? "danger" : "warn", title: "ZFS 存储池异常", detail: badZfs.map(z => `${z.name}: ${z.label}`).join(" · ") })
+  if (m.ups?.status) {
+    const tone = upsTone(m.ups.status)
+    if (tone === "warn" || tone === "danger") items.push({ tone, title: tone === "warn" ? "UPS 正在电池供电" : "UPS 电量低", detail: `${m.ups.status}${m.ups.charge_pct != null ? ` (${Math.round(m.ups.charge_pct)}%)` : ""}` })
+  }
   return items
 }
 

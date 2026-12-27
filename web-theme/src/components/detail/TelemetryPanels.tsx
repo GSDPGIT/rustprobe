@@ -4,6 +4,7 @@ import { carrierName, hasDnsCrossRegionUnlock, IpNativeBadge, ipNativeStatus, is
 import { IconAlert, IconContainer, IconGpu, IconHardDrive, IconRoute, IconServer, IconShield, IconSparkles } from "@/components/Glyphs"
 import { Meter, slaBarTone } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
+import { poolState, upsTone } from "@/lib/hardware"
 import { liveMetrics, bytes, pair, percent, powerHoursText, uptime } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
@@ -27,11 +28,19 @@ const SectionFrame = ({ icon, title, meta, children: body }: { icon: ComponentCh
   </Stack>
 )
 
-function smartTone(raw: string) {
-  const key = (raw || "ok").toLowerCase()
-  if (["crit", "critical", "failed"].includes(key)) return { text: "CRIT 严重", cls: "bg-danger/15 text-danger ring-danger/30" }
-  if (["warn", "warning"].includes(key)) return { text: "WARN 预警", cls: "bg-warn/16 text-warn ring-warn/35" }
-  return { text: "OK 健康", cls: "bg-online/12 text-online ring-online/25" }
+const hardwareClass = {
+  ok: "bg-online/12 text-online ring-online/25",
+  info: "bg-muted text-muted-foreground ring-border/60",
+  warn: "bg-warn/16 text-warn ring-warn/35",
+  danger: "bg-danger/15 text-danger ring-danger/30",
+}
+
+export function smartTone(raw: string, wear = 0) {
+  const key = (raw || "").trim().toLowerCase()
+  if (wear >= 100 || ["crit", "critical", "bad", "failed"].includes(key)) return { text: "CRIT 严重", cls: hardwareClass.danger }
+  if (wear >= 90 || ["warn", "warning"].includes(key)) return { text: "WARN 预警", cls: hardwareClass.warn }
+  if (["ok", "healthy", "passed"].includes(key)) return { text: "OK 健康", cls: hardwareClass.ok }
+  return { text: "状态未知", cls: hardwareClass.info }
 }
 
 export function DetailedUptimeStrip({ bars, sla, online }: { bars?: number[] | null; sla?: number | null; online: boolean }) {
@@ -83,23 +92,23 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
             </Stack>
           )}
           {m.ups && (() => {
-            const st = m.ups.status.toUpperCase()
-            const upsCls = st.includes("LB") ? "bg-danger/15 text-danger ring-danger/30" : st.includes("OB") ? "bg-warn/16 text-warn ring-warn/32" : "bg-online/12 text-online ring-online/25"
+            const tone = upsTone(m.ups.status)
             const foot = [m.ups.runtime_secs != null && `续航 ${uptime(m.ups.runtime_secs)}`, m.ups.load_pct != null && `负载 ${Math.round(m.ups.load_pct)}%`, m.ups.power_w != null && `${Math.round(m.ups.power_w)}W`].filter(Boolean).join(" · ")
             return stack({ space: 2.5, className: "rounded-xl border border-border/70 bg-muted/25 p-3 text-xs" },
               <Flow split>
                 <span className="font-semibold text-foreground">UPS 不间断电源</span>
-                <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", upsCls)}>{st.includes("OB") ? t("upsOnBattery") : `⚡ ${m.ups.status}`}</span>
+                <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", hardwareClass[tone])}>{tone === "warn" ? t("upsOnBattery") : m.ups.status || "状态未知"}</span>
               </Flow>,
-              <Meter label="电池电量" pct={m.ups.charge_pct ?? 100} foot={foot || "市电稳压保护中"} />,
+              m.ups.charge_pct == null
+                ? <span className="text-muted-foreground">电池电量未上报{foot && ` · ${foot}`}</span>
+                : <Meter label="电池电量" pct={m.ups.charge_pct} foot={foot} />,
             )
           })()}
         </Columns>
         {m.zfs && m.zfs.length > 0 && (
           <Columns gap={2.5}>
             {m.zfs.map((pool) => {
-              const state = (pool.health || "ONLINE").toUpperCase()
-              const cls = state === "ONLINE" ? "bg-online/12 text-online ring-online/25" : state === "DEGRADED" ? "bg-warn/16 text-warn ring-warn/32" : "bg-danger/15 text-danger ring-danger/30"
+              const state = poolState(pool)
               return stack({
                 key: pool.name,
                 space: 2,
@@ -107,7 +116,7 @@ export function HomelabAndSecurityGrid({ node }: { node: Node }) {
               },
                 <Flow split>
                   <span className="font-mono font-semibold text-foreground">zpool · {pool.name}</span>
-                  <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", cls)}>{state}</span>
+                  <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset", hardwareClass[state.tone])}>{state.label}</span>
                 </Flow>,
                 <Meter label="阵列已分配容量" pct={percent(pool.alloc, pool.size)} foot={pair(pool.alloc, pool.size)} />,
               )
@@ -297,7 +306,7 @@ export function ServiceAndHardwarePanels({ node }: { node: Node }) {
             <SectionFrame icon={<IconHardDrive className="size-4 text-online" />} title={`物理硬盘 S.M.A.R.T. 健康寿命 (${smart.length} 盘)`}>
               <Columns gap={3}>
                 {smart.map((disk) => {
-                  const badge = smartTone(disk.health), wear = disk.wear_pct ?? 0
+                  const badge = smartTone(disk.health, disk.wear_pct), wear = disk.wear_pct ?? 0
                   return stack({ key: disk.device, space: 2.5, className: "rounded-xl border border-border/70 bg-muted/25 p-3" },
                     <Flow split align="start">
                       <FlexItem>

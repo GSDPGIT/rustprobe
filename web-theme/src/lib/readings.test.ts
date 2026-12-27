@@ -5,6 +5,7 @@ import { classifyMatrixTask, computeDegradationHighlights, computeNodeHealth, co
 import { readStatusSlug } from "../PublicDashboard"
 import { carrierName, collectEdgePills, hasDnsCrossRegionUnlock, ipNativeStatus, isCrossRegionUnlock, routePillClass, unlockShortLabel } from "../components/NodeSignals"
 import { selectTopStripChecks } from "../components/LinkHealthStrip"
+import { smartTone } from "../components/detail/TelemetryPanels"
 import { hasHomelabTelemetry, hasNetSecurityTelemetry } from "../components/NodeWorkspace"
 import { formatIncidentTimestamp, incidentSeverityMeta, incidentStatusMeta } from "../components/StatusPage"
 import themeManifest from "../../theme.json"
@@ -136,6 +137,37 @@ function sampleHost(changes: Partial<Metrics>, fields: Partial<Node>) {
   }
   return { id: 1, online: true, cpu_cores: 2, mem_total: metrics.mem_total, ...fields, metrics } as Node
 }
+
+describe("hardware state across the live dashboard", () => {
+  it("shows drive warnings, high wear and unknown status separately from healthy drives", () => {
+    expect(smartTone("unknown").text).not.toContain("健康")
+    expect(smartTone("ok", 90).text).toContain("WARN")
+    expect(smartTone("warn", 100).text).toContain("CRIT")
+    expect(smartTone("bad").text).toContain("CRIT")
+    expect(smartTone("passed").text).toContain("OK")
+  })
+
+  it("distinguishes APC, NUT and missing power input without substring matches", () => {
+    for (const [status, expected] of [
+      ["ONBATT", "warn"], ["ol chrg", "ok"], ["ONLINE", "ok"], ["OB LB", "danger"],
+      ["ONLINE LOWBATT", "danger"], ["COMMLOST", "info"], ["OL NOCOMM", "info"], ["NOBATT", "info"],
+    ]) {
+      const node = sampleHost({ ups: { status, charge_pct: 61 } }, {})
+      const ups = collectEdgePills(node)[0]
+      expect(ups.tone, status).toBe(expected)
+      if (expected === "info") expect(ups.label).toContain(status)
+    }
+  })
+
+  it("does not mark a pool with errors or missing health as online", () => {
+    for (const [health, errors, tone] of [["ONLINE", 7, "danger"], ["", 0, "info"], ["DEGRADED", 0, "warn"]] as const) {
+      const pool = { name: "tank", health, errors, alloc: 15, size: 42 }
+      const pill = collectEdgePills(sampleHost({ zfs: [pool] }, {}))[0]
+      expect(pill.tone).toBe(tone)
+      if (errors) expect(pill.title).toContain("7")
+    }
+  })
+})
 
 describe("api safety, fleet status and theme config validation", () => {
   const host = { group: "亚太", last_seen: 10, last_seen_ago: 90 }
