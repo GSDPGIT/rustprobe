@@ -68,7 +68,12 @@ impl Zone {
         }
         is_valid_iana_name(raw).then_some(())?;
         // File I/O and tz parsing should never block unrelated cache hits.
-        let data = tz::TimeZone::from_tz_data(&read_zone_file(raw)?).ok()?;
+        // An explicit UTC setting must never follow the host's local
+        // midnight, even on Windows or minimal images without tzdata.
+        let data = match raw {
+            "UTC" | "Etc/UTC" => tz::TimeZone::utc(),
+            _ => tz::TimeZone::from_tz_data(&read_zone_file(raw)?).ok()?,
+        };
         let key = Arc::<str>::from(raw);
         let mut cache = crate::db::lock(&ZONE_CACHE);
         let rules = cache.entry(key.clone()).or_insert_with(|| Arc::new(Rules { key, data }));
@@ -142,9 +147,8 @@ impl Zone {
             list.extend(names.filter(|key| is_valid_iana_name(key)).map(String::from));
         }
         let mut list = crate::sorted_selection(list);
-        if root.join("UTC").is_file() {
-            list.insert(0, "UTC".to_owned());
-        }
+        list.retain(|name| name != "UTC");
+        list.insert(0, "UTC".to_owned());
         list
     }
 
@@ -184,6 +188,20 @@ scenarios! {
     }
 
     @check {
+        explicit_utc_does_not_depend_on_host_zoneinfo {
+            let now = parse_wall("2026-12-12 00:02:00").and_utc();
+            for name in ["UTC", "Etc/UTC"] {
+                let zone = Zone::hub(Some(name));
+                assert_eq!(zone.name(), Some(name));
+                assert_eq!(zone.offset(now).local_minus_utc(), 0);
+                assert_eq!(zone.instant(now.naive_utc()), now);
+                assert_eq!(Zone::billing(name, &Zone::default()), zone);
+            }
+            let catalog = Zone::names();
+            assert_eq!(catalog.first().map(String::as_str), Some("UTC"));
+            assert_eq!(catalog.iter().filter(|name| *name == "UTC").count(), 1);
+        }
+
         parse_validation_and_zone_catalog {
             assert_eq!(Zone::parse(""), Some(Zone::default()));
             let cn = Zone::parse("Asia/Shanghai").unwrap();
