@@ -3,16 +3,17 @@ import type { Node } from "@/lib/fleetClient"
 import type { RefObject } from "preact"
 import type { ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
-import { IconSearch, IconSort, IconX } from "@/components/Glyphs"
+import { IconArrowDown, IconArrowUp, IconSearch, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { countryDisplayName } from "@/lib/readings"
+import { countryDisplayName, type FleetOrder } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 export type StatusFilter = "all" | "online" | "offline" | "expiring"
 const sortLabels = {
   default: "sortDefault", speed: "sortSpeed", cpu: "sortCpu", mem: "sortMem",
   traffic: "sortTraffic", expiry: "sortExpiry", value: "sortValue",
-} as const
+  name: "sortName", uptime: "sortUptime", load: "loadLabel", disk: "storage", sla: "sortSla",
+} as const satisfies Record<FleetOrder, string>
 export type SortOption = keyof typeof sortLabels
 const sortKeys = Object.keys(sortLabels) as SortOption[]
 
@@ -37,6 +38,7 @@ export function FleetToolbar({
   sortBy: SortOption; onSortByChange: (s: SortOption) => void; sortAsc: boolean; onToggleSortAsc: () => void; showBilling: boolean
 }) {
   const { lang, t } = useI18n()
+  const DirectionIcon = sortAsc ? IconArrowUp : IconArrowDown
   const statusTabs: readonly [StatusFilter, string][] = [["all", t("all")], ["online", t("online")], ["offline", t("offline")], ["expiring", t("expiring")]]
   const groupChips: [string | null, string, number][] = [[null, t("all"), totalCount]]
   for (const [name, members] of groups) {
@@ -92,7 +94,7 @@ export function FleetToolbar({
         </select>,
         sortBy !== "default" && (
           <Action layout="icon" onClick={onToggleSortAsc} aria-label="Toggle Sort Direction" data-asc={sortAsc ? "1" : "0"}
-            className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><IconSort className="size-3.5 text-brand" /></Action>
+            className="rounded-lg border bg-card text-muted-foreground hover:text-foreground"><DirectionIcon className="size-3.5 text-brand" /></Action>
         ),
       )}
     </Flow>,

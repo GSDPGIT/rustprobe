@@ -34,6 +34,13 @@ export function monthUsage({ month_used, month_rx, month_tx, traffic_mode }: Cou
 
 export type FleetOrder = "expiry" | "default" | "name" | "uptime" | "load" | "speed" | "cpu" | "mem" | "disk" | "traffic" | "sla" | "value"
 
+export type FleetSort = { sortBy: FleetOrder; asc: boolean }
+
+export function nextFleetSort(current: FleetSort, sortBy: FleetOrder): FleetSort {
+  const asc = current.sortBy === sortBy ? !current.asc : sortBy === "name" || sortBy === "expiry"
+  return { sortBy, asc }
+}
+
 function sortScore(node: Node, field: FleetOrder, currency: TargetCurrency): number {
   const m = liveMetrics(node)
   switch (field) {

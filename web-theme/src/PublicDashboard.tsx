@@ -9,7 +9,7 @@ import { LinkHealthStrip } from "@/components/LinkHealthStrip"
 import { densityOf, TelemetryCard, useCardWindow, type Density } from "@/components/TelemetryCard"
 import { FleetOverview } from "@/components/FleetOverview"
 import { cn } from "@/lib/classNames"
-import { sortFleet, countryDisplayName, expiresIn, fetchLiveRates, normalizeRegionCode, useLiveRates } from "@/lib/readings"
+import { nextFleetSort, sortFleet, countryDisplayName, expiresIn, fetchLiveRates, normalizeRegionCode, useLiveRates, type FleetSort } from "@/lib/readings"
 import { isDemoShowcaseHost, localizeDemoNodes } from "@/lib/demoPreviewNodes"
 import { t as translate, useI18n } from "@/lib/i18n"
 import { usePreference, useDismissed, useAppearanceState, useThemePreference } from "@/components/shell/appearance"
@@ -197,8 +197,8 @@ export const App = () => {
   const [grp, setGrp] = useState<string | null>(null)
   const [reg, setReg] = useState<string | null>(null)
   const [stFilter, setStFilter] = useState<StatusFilter>("all")
-  const [sortBy, setSortBy] = useState("default" as SortOption)
-  const [asc, setAsc] = useState(false)
+  const [{ sortBy, asc }, setSort] = useState<FleetSort>({ sortBy: "default", asc: false })
+  const chooseSort = (field: SortOption) => setSort(current => nextFleetSort(current, field))
   const searchEl = useQuickSearch(!slug && nodeId === null && shareNode === undefined)
   const [mutedNotice, setMutedNotice] = useDismissed("dismissed_notice")
   const [mutedInc, setMutedInc] = useDismissed("dismissed_incidents")
@@ -236,8 +236,7 @@ export const App = () => {
       if (stFilter === "expiring") { const d = expiresIn(n); if (d === null || d > 7) return false }
       return !needle || nodeSearchText(n, lang).includes(needle)
     })
-    const direction = (sortBy === "expiry") === asc ? -1 : 1
-    return sortFleet(hits, sortBy, direction, currency)
+    return sortFleet(hits, sortBy, asc ? 1 : -1, currency)
   }, [scopedNodes, needle, stFilter, sortBy, asc, currency, fxMeta.updatedAt, lang])
 
   const hover = useHoverController({
@@ -333,12 +332,12 @@ export const App = () => {
             <>
               <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
-              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={setSortBy} sortAsc={asc} onToggleSortAsc={() => setAsc((v) => !v)} showBilling={cfg.show_billing} />
+              <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={chooseSort} sortAsc={asc} onToggleSortAsc={() => chooseSort(sortBy)} showBilling={cfg.show_billing} />
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()
                 : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
-                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
+                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} sortBy={sortBy} sortAsc={asc} onSortByChange={chooseSort} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
             </>
           )}</main>
         <SiteFooter />

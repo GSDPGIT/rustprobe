@@ -1,74 +1,68 @@
 import { Inline, Action, Flow, MatrixTable, Columns, surfaceBox, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
-import { useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { useCallback, useEffect, useRef, useState } from "@/lib/lifetime"
 import { slotObserver, watchFullDocument } from "../../../web-shared/viewport"
 import type { Node } from "@/lib/fleetClient"
 import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { BillingBadges, nodeHeading, compactSignals, RemarkPills, RouteUnlockPills } from "@/components/NodeSignals"
-import { IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "@/components/Glyphs"
+import { IconArrowDown, IconArrowUp, IconChevronDown, IconChevronRight, IconShare, IconSort, OsIcon } from "@/components/Glyphs"
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
 import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, useLiveRates, sortFleet, type FleetOrder } from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, type FleetOrder } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
-type SortField = Exclude<FleetOrder, "expiry">
+type SortField = Exclude<FleetOrder, "expiry" | "default">
 
 const TABLE_WINDOW_THRESHOLD = 80
 const TABLE_EAGER_ROWS = 28
 const TABLE_PLACEHOLDER_STYLE = { height: "44px", contain: "layout style" } as const
 const observeTableRow = slotObserver(84)
 
-export function FleetTable({ nodes, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
+export function FleetTable({ nodes, sortBy, sortAsc, onSortByChange, showBilling, targetCurrency, onOpen, onShare, onWarmDetail }: {
   nodes: Node[]; showBilling: boolean; targetCurrency: TargetCurrency
+  sortBy: FleetOrder; sortAsc: boolean; onSortByChange: (column: SortField) => void
   onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
 }) {
   const { lang, t } = useI18n()
-  const fx = useLiveRates()
-  const [sortCol, setSortCol] = useState<SortField>("default")
-  const [descending, setDescending] = useState(true)
   const [fullDoc, setFullDoc] = useState(false)
   const isEn = lang.startsWith("en"), isJa = lang.startsWith("ja")
 
-  const toggleSort = (col: SortField) => {
-    if (sortCol === col) setDescending((v) => !v)
-    else { setSortCol(col); setDescending(col !== "name") }
-  }
-
-  const ordered = useMemo(
-    () => sortFleet(nodes, sortCol, descending ? -1 : 1, targetCurrency),
-    [nodes, sortCol, descending, targetCurrency, fx.updatedAt],
-  )
-  const large = ordered.length > TABLE_WINDOW_THRESHOLD && typeof IntersectionObserver !== "undefined"
+  // The dashboard already applied the active toolbar or column sort.
+  const large = nodes.length > TABLE_WINDOW_THRESHOLD && typeof IntersectionObserver !== "undefined"
   useEffect(function syncFullTable() {
     if (large) return watchFullDocument(setFullDoc)
     setFullDoc(false)
   }, [large])
   const observer = large && !fullDoc ? observeTableRow : null
+  const DirectionIcon = sortAsc ? IconArrowUp : IconArrowDown
 
   const columns: [SortField | null, string, string?][] = [
     ["name", isEn ? "Node" : isJa ? "ノード" : "节点", "pl-3.5"],
     [null, "OS", "max-lg:hidden"],
-    ["uptime", t("online"), "max-md:hidden"],
+    ["uptime", t("sortUptime"), "max-md:hidden"],
     ["load", t("loadLabel"), "max-xl:hidden"],
     ["speed", `${t("sortSpeed")} ↓|↑`],
     ["cpu", "CPU", "w-24"],
     ["mem", t("mem"), "w-24"],
     ["disk", t("storage"), "w-24 max-sm:hidden"],
     ["traffic", t("monthTraffic"), "w-32"],
-    ["sla", "30d SLA", "max-lg:hidden"],
+    ["sla", t("sortSla"), "max-lg:hidden"],
   ]
   if (showBilling) columns.push(["value", t("sortValue"), "pr-3.5 text-right"])
   const headers = columns.map(([col, label, cls]) => col === null
     ? <th key="os" className={cn("px-2 py-2.5 text-left text-[11px] font-semibold text-muted-foreground", cls)}>{label}</th>
-    : <th key={col} scope="col" onClick={() => toggleSort(col)}
-        className={cn("cursor-pointer px-2.5 py-2.5 text-left text-[11px] font-semibold tracking-wide text-muted-foreground select-none hover:text-foreground", cls)}>
-        <Inline>{label}<IconSort className={cn("size-3 opacity-45", sortCol === col && "text-brand opacity-100")} /></Inline>
+    : <th key={col} scope="col" aria-sort={sortBy === col ? (sortAsc ? "ascending" : "descending") : undefined}
+        className={cn("px-2.5 text-left text-[11px] font-semibold tracking-wide text-muted-foreground", cls)}>
+        <Action onClick={() => onSortByChange(col)}
+          className={cn("block w-full cursor-pointer py-2.5 select-none hover:text-foreground", col === "value" ? "text-right" : "text-left")}>
+          <Inline>{label}{sortBy === col ? <DirectionIcon className="size-3 text-brand" /> : <IconSort className="size-3 opacity-45" />}</Inline>
+        </Action>
       </th>)
 
   return surfaceBox({ className: "overflow-x-auto" },
     <MatrixTable wide columns={headers}>
-      {ordered.map((node, index) => (
+      {nodes.map((node, index) => (
         <FleetTableRow key={node.id} node={node} eager={index < TABLE_EAGER_ROWS} observer={observer} spanCount={columns.length} showBilling={showBilling} targetCurrency={targetCurrency}
           isEn={isEn} isJa={isJa} onOpen={onOpen} onShare={onShare} onWarmDetail={onWarmDetail} />
       ))}
