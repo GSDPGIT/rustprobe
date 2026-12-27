@@ -15,7 +15,7 @@ use chrono::TimeZone as _;
 
 use super::{
     channels::{has_any_channel, AlertPolicy, FLAP_GRACE_SECS},
-    dispatch::{emit, format_clock, send, Note},
+    dispatch::{format_clock, Note},
 };
 use crate::{agent_ws::{ContainerInfo, Report, SmartInfo}, db::Node, failure_log::Recurring, calendar_zone::Zone, App, Shared};
 
@@ -364,7 +364,7 @@ fn format_note<'a>(
             write!(note.message, "\n{name} · {detail}").ok()?;
         }
     }
-    let items = event == "cert" || hosts.is_some_and(|set| set.len() < total);
+    let items = matches!(event, "cert" | "push") || hosts.is_some_and(|set| set.len() < total);
     if total > MAX_LISTED_ITEMS {
         let unit = if items { "项" } else { "台" };
         write!(note.message, "\n……另外 {} {unit}", total - MAX_LISTED_ITEMS).ok()?;
@@ -542,47 +542,68 @@ pub fn fleet_digest(hub: &App, timestamp: DateTime<impl chrono::TimeZone>) -> An
     schedule.map_or(anyhow::Ok(Option::None), |digest| digest.collect(hub, timestamp.with_timezone(&Utc)))
 }
 
-fn check_push_watchdogs(app: &App, now: i64) {
-    let expired = app.db.expire_checks(now).unwrap_or_default();
-    if !expired.is_empty() && app.db.read_settings(AlertPolicy::notify_push) {
-        for alert in expired.iter().filter(|item| item.notify) {
-            let baseline = if alert.last_push_at > 0 { alert.last_push_at } else { alert.created_at };
-            let name = &alert.name;
-            let elapsed = now.saturating_sub(baseline);
-            let body = format!(
-                "监控项「{name}」已超过 {elapsed} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
-                alert.interval_secs, alert.grace_secs
-            );
-            emit(app, "push", name, &alert.group_name, format!("🔴 被动心跳超时：{name}"), body);
+fn check_push_watchdogs(app: &App, now: i64) -> AnyResult<Option<Note>> {
+    let expired = app.db.expire_checks(now)?;
+    if expired.is_empty() || !app.db.read_settings(AlertPolicy::notify_push) {
+        return Ok(None);
+    }
+    // A single scan can expire more checks than the entire delivery queue.
+    // Keep rows until channel grouping, just like node outage batches.
+    let rows = expired.iter().filter(|item| item.notify).map(|alert| {
+        let baseline = if alert.last_push_at > 0 { alert.last_push_at } else { alert.created_at };
+        let elapsed = now.saturating_sub(baseline);
+        let body = format!(
+            "监控项「{}」已超过 {elapsed} 秒未上报心跳（期望周期 {}s + 宽限 {}s）",
+            alert.name, alert.interval_secs, alert.grace_secs
+        );
+        (alert.name.as_str(), alert.group_name.trim(), body)
+    });
+    Ok(pack_note("push", "🔴", "被动心跳超时", rows))
+}
+
+// The sweep owns this bounded batch and holds no database/agent locks.
+// Its transitions have already committed, so wait for inbox capacity.
+async fn queue_sweep(app: &App, now: i64, events: Vec<Note>) -> bool {
+    for event in events {
+        if app.notes.send(event.at(now)).await.is_err() {
+            return false;
         }
     }
+    true
 }
 
 pub(crate) async fn watch(app: Shared) {
     let mut state = WatchState::default();
     let errors = Recurring::new("the notification sweep");
+    let push_errors = Recurring::new("the push timeout sweep");
     // A slow database must not cause catch-up polls or advance debounce
     // timers by more than one observation. The first poll is immediate.
     let mut clock = SweepClock::default();
-    'watch: loop {
+    loop {
         let steady = clock.tick().await;
-        let batch = tokio::task::block_in_place(|| {
-            let timestamp = crate::unix_now();
-            check_push_watchdogs(&app, timestamp);
-            run_sweep(&app, &mut state, timestamp, steady)
-        });
-        match batch {
-            Ok(events) => {
-                errors.succeeded();
-                for event in events {
-                    send(&app, event);
+        let timestamp = crate::unix_now();
+        let events = tokio::task::block_in_place(|| {
+            let mut events = Vec::new();
+            match check_push_watchdogs(&app, timestamp) {
+                Ok(watchdogs) => {
+                    push_errors.succeeded();
+                    events.extend(watchdogs);
                 }
+                Err(err) => { push_errors.failed(crate::db::error_code(&err), &err); }
             }
-            Err(err) => {
-                errors.failed(crate::db::error_code(&err), &err);
+            match run_sweep(&app, &mut state, timestamp, steady) {
+                Ok(batch) => {
+                    errors.succeeded();
+                    events.extend(batch);
+                }
+                Err(err) => { errors.failed(crate::db::error_code(&err), &err); }
             }
+            events
+        });
+        if !queue_sweep(&app, timestamp, events).await {
+            tracing::warn!("notification inbox closed; stopping periodic alert sweeps");
+            break;
         }
-        if false { break 'watch; }
     }
 }
 
@@ -2113,6 +2134,57 @@ scenarios! {
     }
 
     @paused {
+        full_inbox_waits_for_capacity_without_losing_committed_alerts {
+            let mut app = App::isolated();
+            let (tx, mut inbox) = tokio::sync::mpsc::channel(1);
+            app.notes = tx;
+            app.notes.try_send(Note::compose("test", "queued", String::new()))?;
+            let events = ["offline", "cpu", "service"].map(|event| Note::compose(event, event, String::new()));
+            let producer = queue_sweep(&app, START, events.into());
+            let consumer = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert_eq!(inbox.recv().await.unwrap().title, "queued");
+                for event in ["offline", "cpu", "service"] {
+                    let received = tokio::time::timeout(Duration::from_secs(1), inbox.recv()).await;
+                    let note = received.expect("lost event behind full inbox").unwrap();
+                    assert_eq!((note.event, note.time), (event, START));
+                }
+                assert!(inbox.try_recv().is_err());
+            };
+            let (ok, ()) = tokio::join!(producer, consumer);
+            assert!(ok);
+            drop(inbox);
+            assert!(!queue_sweep(&app, START, vec![Note::default()]).await);
+        }
+
+        simultaneous_push_expiry_survives_queue_pressure_and_group_filtering {
+            let mut app = App::isolated();
+            arm(&app);
+            let (tx, mut inbox) = tokio::sync::mpsc::channel(crate::notify::QUEUE);
+            app.notes = tx;
+            for i in 0..crate::db::Db::MAX_PUSH_CHECKS {
+                let check = crate::db::PushCheckInput {
+                    name: format!("job-{i:03}"), group_name: if i < 126 { "west" } else { "east" }.into(),
+                    interval_secs: 60, grace_secs: 15, notify: i != 125, ..Default::default()
+                };
+                app.db.create_push_check(&check)?;
+            }
+            app.db.execute_for_test("UPDATE push_check SET created_at = 1000");
+            let batch = check_push_watchdogs(&app, 1100)?;
+            assert!(queue_sweep(&app, 1100, batch.into_iter().collect()).await);
+            let mut notes = Vec::new();
+            while let Ok(n) = inbox.try_recv() { notes.push(n); }
+            let all = notes.iter().flat_map(|n| n.node.split(", ")).collect::<Vec<_>>();
+            assert_eq!(all.len(), 127, "expired checks vanished after committing the timeout");
+            assert!(!all.contains(&"job-125"));
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].title, "🔴 127 项被动心跳超时");
+            let east = notes[0].batch.as_ref().unwrap().scoped("push", &["east".into()]).unwrap();
+            assert_eq!(east.node, "job-126, job-127");
+            assert!(east.message.contains("100 秒") && !east.message.contains("job-000"));
+            assert!(app.db.expire_checks(1130)?.is_empty());
+        }
+
         sweep_clock_counts_stalls_as_single_tick {
             let mut clk = SweepClock::default();
             assert_eq!(clk.tick().await, 0);
