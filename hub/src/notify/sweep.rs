@@ -205,6 +205,7 @@ struct WatchState {
     nodes: HashMap<i64, NodeWatch>,
     cert_days_sent: HashMap<i64, CertNotice>,
     cooldowns: HashMap<(i64, String), i64>,
+    reachability_err: Recurring,
     traffic_err: Recurring,
 }
 
@@ -214,6 +215,7 @@ impl Default for WatchState {
             nodes: HashMap::new(),
             cert_days_sent: HashMap::new(),
             cooldowns: HashMap::new(),
+            reachability_err: Recurring::new("recording node reachability"),
             traffic_err: Recurring::new("recording the traffic steps announced"),
         }
     }
@@ -653,6 +655,8 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
     };
 
     let mut changes = Changes::default();
+    let mut failure = None;
+    let mut busy = false;
     for sample in &samples {
         let node = sample.host;
         let watch = st.nodes.entry(node.id).or_default();
@@ -661,7 +665,20 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
             Reachability::Recovered => (0, false),
             Reachability::Down(seen) => (seen.min(now), true),
         };
-        app.db.set_down_since(node.id, since)?;
+        // Earlier transitions have already committed. Never discard their
+        // notifications or acknowledge a transition that did not commit.
+        if busy { continue; }
+        match app.db.set_down_since_if(node, since) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+                // Avoid one busy timeout per node on a locked database.
+                busy = matches!(crate::db::error_code(&err), Some(DatabaseBusy | DatabaseLocked));
+                failure.get_or_insert_with(|| err.context(format!("updating node {}", node.id)));
+                continue;
+            }
+        }
         if sample.visible() && node.notify {
             let detail = match down {
                 true => format!("最后上报 {}", format_clock(since, app.db.hub_zone())),
@@ -669,6 +686,11 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
             };
             changes.record(node, down, detail);
         }
+    }
+    if let Some(err) = failure {
+        st.reachability_err.failed(crate::db::error_code(&err), &err);
+    } else {
+        st.reachability_err.succeeded();
     }
     // Use the persistent watch index as this sweep's membership set.
     st.nodes.retain(|_, watch| std::mem::take(&mut watch.present));
@@ -1658,6 +1680,69 @@ scenarios! {
             assert!(Arc::ptr_eq(&full, by_name["Webhook"]));
             assert_eq!(full.title, "🔴 28 台节点离线");
             assert!(full.message.ends_with("另外 8 台"));
+        }
+
+        one_rejected_reachability_write_does_not_lose_other_transitions {
+            arm(&app);
+            let [a, b, c] = ["first", "blocked", "last"].map(|name| mk_node(&app, name, true, START));
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            for (dt, event) in [(180, "offline"), (300, "online")] {
+                if event == "online" {
+                    for id in [a, b, c] { online(&app, id); }
+                }
+                app.db.execute_for_test("CREATE TEMP TRIGGER stop_one BEFORE UPDATE OF down_since ON node
+                    WHEN OLD.name = 'blocked' BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+                let batch = sweep(dt)?;
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].event, event);
+                assert!(batch[0].node.contains("first") && batch[0].node.contains("last"));
+                assert!(!batch[0].node.contains("blocked"));
+                assert!(sweep(dt + 30)?.is_empty());
+                app.db.execute_for_test("DROP TRIGGER stop_one");
+                let retry = sweep(dt + 60)?;
+                assert_eq!(retry.len(), 1);
+                assert_eq!((retry[0].event, retry[0].node.as_str()), (event, "blocked"));
+                assert!(sweep(dt + 90)?.is_empty());
+            }
+        }
+
+        zero_row_reachability_write_is_not_a_notification {
+            arm(&app);
+            mk_node(&app, "skipped", true, START);
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            app.db.execute_for_test("CREATE TEMP TRIGGER skip_one BEFORE UPDATE OF down_since ON node
+                BEGIN SELECT RAISE(IGNORE); END;");
+            assert!(sweep(180)?.is_empty());
+            app.db.execute_for_test("DROP TRIGGER skip_one");
+            assert_eq!(sweep(210)?[0].event, "offline");
+            assert!(sweep(240)?.is_empty());
+        }
+
+        offline_decisions_are_rechecked_if_operators_or_agents_change_the_node {
+            arm(&app);
+            for name in ["first", "disabled", "muted", "moved", "newer"] {
+                mk_node(&app, name, true, START);
+            }
+            app.db.execute_for_test("UPDATE node SET sort = id");
+            assert_eq!(app.db.watch_nodes()?[0].name, "first");
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            app.db.execute_for_test("CREATE TEMP TRIGGER moved_after_snapshot AFTER UPDATE OF down_since ON node
+                WHEN OLD.name = 'first' BEGIN
+                    UPDATE node SET notify = 0 WHERE name = 'disabled';
+                    UPDATE node SET mute_until = 2000000000 WHERE name = 'muted';
+                    UPDATE node SET group_name = 'elsewhere' WHERE name = 'moved';
+                    UPDATE node SET last_seen = last_seen + 120 WHERE name = 'newer';
+                END;");
+            let batch = sweep(180)?;
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].node, "first");
+            assert_eq!(app.db.watch_nodes()?.iter().filter(|n| n.down_since > 0).count(), 1);
         }
 
         disabling_node_alerts_while_down_suppresses_only_its_recovery {

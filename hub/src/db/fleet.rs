@@ -232,11 +232,21 @@ impl super::Db {
         set_node_rbl(rbl_hits: &str, checked_at: i64) => "rbl_hits = ?2, rbl_checked_at = ?3";
         force_set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2, country_ip = ?3";
         set_expiry_if(date: &str, expected_expiry: &str, expected_cycle: &str) => "expires_at = ?2" if "expires_at = ?3 AND billing_cycle = ?4";
-        set_down_since(ts: i64) => "down_since = ?2";
         set_ip_other(ip: &str) => "ip_other = ?2" if "ip_other <> ?2";
         set_country(cc: &str, source: &str) => "country = ?2" if "country_ip = ?3";
         set_ip_rir_country(cc: &str, source: &str) => "ip_rir_country = ?2" if "(country_ip = ?3 OR country_ip = '')";
         clear_ip_rir_country() => "ip_rir_country = ''";
+    }
+
+    // Recheck the routing decision and the incident under the writer lock.
+    // A new heartbeat invalidates a pending outage, never a recovery.
+    pub(crate) fn set_down_since_if(&self, node: &Node, since: i64) -> Result<bool> {
+        self.change_one(
+            "UPDATE node SET down_since = ?2 WHERE id = ?1 AND down_since = ?3
+             AND notify = ?4 AND mute_until = ?5 AND group_name = ?6 AND name = ?7
+             AND (?2 = 0 OR last_seen = ?8)",
+            (node.id, since, node.down_since, node.notify, node.mute_until, &node.group, &node.name, node.last_seen),
+        )
     }
 
     #[cfg(test)]
