@@ -149,7 +149,7 @@ struct Health {
     gauges: [Latch; GAUGES.len()],
     last_gauge_stamp: Option<(u64, u64)>,
     containers: Failures,
-    disks: Failures,
+    disks: HashMap<String, DiskLevel>,
     services: Failures,
     homelab: Failures,
     oom: Option<(String, u64)>,
@@ -298,12 +298,18 @@ fn format_note<'a>(
         return Some(note);
     }
     let mut seen = HashSet::from([group]);
+    // A host can contribute multiple service, drive or homelab incidents.
+    // Keep each detail while listing a host only once in the template field.
+    let multi = matches!(event, "service" | "smart" | "container" | "homelab" | "homelab_ok");
+    let mut hosts = multi.then(|| HashSet::from([(name, group)]));
     note.message.insert_str(0, &format!("{name} · "));
     let mut total = 1usize;
     for (name, group, detail) in rows {
         total += 1;
-        note.node.push_str(", ");
-        note.node.push_str(name);
+        if hosts.as_mut().is_none_or(|set| set.insert((name, group))) {
+            note.node.push_str(", ");
+            note.node.push_str(name);
+        }
         if !group.is_empty() && seen.insert(group) {
             note.groups.push(group.to_owned());
         }
@@ -311,10 +317,13 @@ fn format_note<'a>(
             write!(note.message, "\n{name} · {detail}").ok()?;
         }
     }
+    let items = event == "cert" || hosts.is_some_and(|set| set.len() < total);
     if total > MAX_LISTED_ITEMS {
-        write!(note.message, "\n……另外 {} 台", total - MAX_LISTED_ITEMS).ok()?;
+        let unit = if items { "项" } else { "台" };
+        write!(note.message, "\n……另外 {} {unit}", total - MAX_LISTED_ITEMS).ok()?;
     }
-    note.title = format!("{icon} {total} 台节点{suffix}");
+    let unit = if items { "项" } else { "台节点" };
+    note.title = format!("{icon} {total} {unit}{suffix}");
     Some(note)
 }
 
@@ -553,17 +562,50 @@ fn container_unhealthy(c: &ContainerInfo) -> bool {
         || (state.eq_ignore_ascii_case("exited") && !c.status.starts_with("Exited (0)") && !c.status.contains("(0)"))
 }
 
-fn disk_alarm(failures: &mut Failures, disk: &SmartInfo) -> Option<String> {
-    let critical = ["crit", "bad", "failed"].iter().any(|v| disk.health.trim().eq_ignore_ascii_case(v));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DiskLevel { Warning, Critical }
+
+fn disk_alarm(failures: &mut HashMap<String, DiskLevel>, disk: &SmartInfo) -> Option<String> {
+    let is = |states: &[&str]| states.iter().any(|v| disk.health.trim().eq_ignore_ascii_case(v));
     let wear = disk.wear_pct.filter(|&w| w >= 90);
-    ((critical || wear.is_some()) && failures.mark(&disk.device)).then_some(())?;
+    let level = if is(&["crit", "critical", "bad", "failed"]) || wear == Some(100) {
+        DiskLevel::Critical
+    } else if is(&["warn", "warning"]) || wear.is_some() {
+        DiskLevel::Warning
+    } else {
+        // Unknown status isn't a clean bill of health.
+        if is(&["ok", "healthy", "passed"]) {
+            failures.remove(&disk.device);
+        }
+        return None;
+    };
+    if failures.get(&disk.device).is_some_and(|prior| *prior >= level) {
+        return None;
+    }
+    failures.insert(disk.device.clone(), level);
     let tag = match disk.model.as_str() {
         "" => disk.device.clone(),
         model => format!("{} ({model})", disk.device),
     };
-    match wear {
-        Some(w) if !critical => Some(format!("硬盘 {tag} 寿命已磨损 {w}%")),
+    match (level, wear) {
+        (DiskLevel::Warning, Some(w)) => Some(format!("硬盘 {tag} 寿命已磨损 {w}%")),
+        (DiskLevel::Warning, None) => Some(format!("硬盘 {tag} 健康状态预警（{}）", disk.health)),
+        (DiskLevel::Critical, Some(100)) => Some(format!("硬盘 {tag} 健康状态危急（已磨损 100%）")),
         _ => Some(format!("硬盘 {tag} 健康状态危急（{}）", disk.health)),
+    }
+}
+
+// The agent relays NUT and apcupsd status tokens verbatim. Only a positive
+// report of line power can close an incident, even after a reporting gap.
+fn ups_alarm(status: &str) -> Option<bool> {
+    let has = |states: &[&str]| status.split_whitespace()
+        .any(|s| states.iter().any(|v| v.eq_ignore_ascii_case(s)));
+    if has(&["OB", "LB", "ONBATT", "LOWBATT"]) {
+        Some(true)
+    } else if has(&["OL", "ONLINE"]) && !has(&["COMMLOST", "NOCOMM", "UNKNOWN", "OFF", "SHUTTING"]) {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -822,13 +864,15 @@ impl NodeWatch {
         }
         for (enabled, tracked) in [
             (policy.notify_container, &mut state.containers),
-            (policy.notify_smart, &mut state.disks),
             (policy.notify_service, &mut state.services),
             (policy.notify_homelab, &mut state.homelab),
         ] {
             if !enabled {
                 tracked.0.clear();
             }
+        }
+        if !policy.notify_smart {
+            state.disks.clear();
         }
         if !policy.notify_oom {
             state.oom = Option::None;
@@ -911,11 +955,11 @@ impl Cycle<'_> {
                 });
             }
             if let Some(list) = rep.smart().filter(|_| policy.notify_smart) {
-                health.disks.inventory(list, |seen, disk| {
-                    if !disk.device.is_empty() {
-                        smart.extend(disk_alarm(seen, disk).map(|msg| (name, group, msg)));
-                    }
-                });
+                // Only a complete inventory can retire a missing device.
+                health.disks.retain(|key, _| list.iter().any(|disk| disk.device == *key));
+                for disk in list.iter().filter(|disk| !disk.device.is_empty()) {
+                    smart.extend(disk_alarm(&mut health.disks, disk).map(|msg| (name, group, msg)));
+                }
             }
 
             if let Some(list) = rep.services().filter(|_| policy.notify_service) {
@@ -948,12 +992,11 @@ impl Cycle<'_> {
 
             if policy.notify_homelab {
                 let seen = &mut health.homelab;
-                if let Some(ups) = rep.ups() {
-                    let on_batt = ups.status.split_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("OB") || t.eq_ignore_ascii_case("LB"));
+                if let Some((ups, on_batt)) = rep.ups().and_then(|ups| Some((ups, ups_alarm(&ups.status)?))) {
                     items.home(seen, &mut homelab, "ups", on_batt, |failed| {
                         let action = if failed { "切换电池供电/低电量" } else { "市电已恢复" };
-                        format!("UPS {action}（状态 {} · 电量 {:.0}%）", ups.status, ups.charge_pct)
+                        let charge = ups.charge_pct.map(|v| format!(" · 电量 {v:.0}%")).unwrap_or_default();
+                        format!("UPS {action}（状态 {}{charge}）", ups.status)
                     });
                 }
                 for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
@@ -1096,6 +1139,97 @@ scenarios! {
             assert_eq!(note.groups, ["APAC"]);
             assert_eq!(note.event, "renew");
             assert!(inbox.try_recv().is_err());
+        }
+
+        smart_warning_and_critical_are_distinct_incidents_until_healthy {
+            let (app, id) = fixture("rack", &[]);
+            app.db.set("notify_smart", "on")?;
+            app.db.update_node(id, &NodePatch { group: Some("east".into()), ..Default::default() })?;
+            let mut read = samples(&app, id, START);
+            let mut smart = |dt, health: &str, wear: u8| read(dt, json!({
+                "smart": [{"device": "sda", "model": "drive", "health": health, "wear_pct": wear}]
+            }));
+            // A bad-sector warning need not have high wear.
+            let warnings = smart(0, "warn", 5)?;
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].groups, ["east"]);
+            assert!(warnings[0].message.contains("预警"));
+            assert!(smart(30, "WARN", 5)?.is_empty());
+            let critical = smart(60, "crit", 5)?;
+            assert_eq!(critical.len(), 1);
+            assert!(critical[0].message.contains("危急"));
+            assert!(smart(90, "unknown", 5)?.is_empty());
+            assert!(smart(120, "crit", 5)?.is_empty());
+            assert!(smart(150, "ok", 5)?.is_empty());
+            assert_eq!(smart(180, "warn", 5)?.len(), 1);
+        }
+
+        smart_wear_does_not_suppress_a_new_drive_failure {
+            let (app, id) = fixture("wear", &[]);
+            let mut read = samples(&app, id, START);
+            let worn = json!({"smart":[{"device":"nvme0","health":"warn","wear_pct":93}]});
+            let failed = json!({"smart":[{"device":"nvme0","health":"failed","wear_pct":93}]});
+            assert!(read(0, worn.clone())?[0].message.contains("93%"));
+            assert!(read(30, worn.clone())?.is_empty());
+            let critical = read(60, failed.clone())?;
+            assert_eq!(critical.len(), 1);
+            assert!(critical[0].message.contains("危急"));
+            assert!(read(90, worn)?.is_empty());
+            assert!(read(120, failed.clone())?.is_empty());
+            assert!(read(150, json!({"smart": []}))?.is_empty());
+            assert_eq!(read(180, failed)?.len(), 1);
+        }
+
+        missing_ups_readings_do_not_turn_into_zero_or_full_charge {
+            let (app, id) = fixture("ups", &[]);
+            let mut read = samples(&app, id, START);
+            let sample = json!({"ups":{"status":"OB","load_pct":null}});
+            let alert = read(0, sample.clone())?;
+            assert!(!alert[0].message.contains("· 电量"));
+            let report: Report = serde_json::from_value(sample)?;
+            let data = serde_json::to_value(report.ups().unwrap())?;
+            assert!(data.get("charge_pct").is_none());
+            assert!(data.get("load_pct").is_none());
+            let restored = read(30, json!({"ups":{"status":"OL","charge_pct":0}}))?;
+            assert!(restored[0].message.contains("电量 0%"));
+        }
+
+        ups_unknown_status_is_not_evidence_of_restored_power {
+            for (down, restored) in [("OB DISCHRG", "OL CHRG"), ("ONBATT", "ONLINE"), ("LOWBATT", "online")] {
+                let (app, id) = fixture("ups", &[]);
+                app.db.update_node(id, &NodePatch { group: Some("lab".into()), ..Default::default() })?;
+                let mut read = samples(&app, id, START);
+                let mut observe = |dt, status: &str| read(dt, json!({"ups":{"status":status,"charge_pct":58}}));
+                let alerts = observe(0, down)?;
+                assert_eq!(alerts.len(), 1, "status={down}");
+                assert_eq!(alerts[0].event, "homelab");
+                for (dt, status) in [(30, "COMMLOST"), (60, ""), (90, "UNKNOWN"), (120, "OB LB")] {
+                    assert!(observe(dt, status)?.is_empty(), "false transition on {status}");
+                }
+                let recovery = observe(150, restored)?;
+                assert_eq!(recovery.len(), 1);
+                assert_eq!(recovery[0].event, "homelab_ok");
+                assert_eq!(recovery[0].groups, alerts[0].groups);
+                assert_eq!(recovery[0].groups, ["lab"]);
+                assert!(observe(180, restored)?.is_empty());
+            }
+        }
+
+        multiple_services_on_one_host_count_items_and_keep_recovery_scope {
+            let (app, id) = fixture("rack", &[]);
+            app.db.update_node(id, &NodePatch { group: Some("east".into()), ..Default::default() })?;
+            let mut read = samples(&app, id, START);
+            for (dt, ok) in [(0, false), (30, true)] {
+                let services = (0..22).map(|i| json!({"name":format!("worker-{i}"),"ok":ok})).collect::<Vec<_>>();
+                let notes = read(dt, json!({"services":services}))?;
+                assert_eq!(notes.len(), 1);
+                let note = &notes[0];
+                assert_eq!(note.groups, ["east"]);
+                assert_eq!(note.node, "rack");
+                assert!(note.title.contains("22 项"));
+                assert!(note.message.ends_with("另外 2 项"));
+                assert_eq!(note.title.contains("已恢复"), ok);
+            }
         }
 
         service_cooldown_ignores_wall_clock_adjustments {

@@ -104,8 +104,10 @@ extensions! {
     }
 
     UpsInfo {
-        charge_pct => f64 = "de_nonneg_f64",
-        load_pct => f64 = "de_nonneg_f64",
+        #[serde(skip_serializing_if = "Option::is_none")]
+        charge_pct => Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        load_pct => Option<f64>,
         #[serde(rename = "power_w", skip_serializing_if = "Option::is_none")]
         power_w => Option<f64>,
         #[serde(alias = "runtime_s", skip_serializing_if = "Option::is_none")]
@@ -236,8 +238,9 @@ report_lists! {
 fn de_ups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UpsInfo>, D::Error> {
     Option::<UpsInfo>::deserialize(d).map(|sample| sample.map(|mut ups| {
         ups.status = crate::db::reported_text(&ups.status, 32);
-        ups.charge_pct = ups.charge_pct.clamp(0.0, 100.0);
-        ups.load_pct = ups.load_pct.clamp(0.0, 200.0);
+        let valid = |v: &f64| v.is_finite() && *v >= 0.0;
+        ups.charge_pct = ups.charge_pct.filter(valid).map(|v| v.min(100.0));
+        ups.load_pct = ups.load_pct.filter(valid).map(|v| v.min(200.0));
         ups.power_w = ups.power_w.filter(|w| w.is_finite() && *w >= 0.0);
         ups
     }))
