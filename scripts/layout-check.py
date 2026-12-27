@@ -132,6 +132,55 @@ def check_window(page, count):
             })""")
 
 
+def check_lists(browser, errors):
+    page = fixture(browser, 500, errors)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(ORIGIN + "/?lang=zh-CN")
+    for label in ["紧凑", "表格"]:
+        page.locator(f'header [title="{label}"]').click()
+        table = label == "表格"
+        item = 'tr' if table else 'div[role="button"]'
+        page.wait_for_function("tag => document.querySelectorAll(tag + '[data-node-slot]').length === 500", arg=item)
+        if table:
+            header = page.get_by_role("columnheader", name="CPU")
+            header.get_by_role("button").press("Enter")
+            page.wait_for_function("document.querySelector('th[aria-sort=descending]')?.textContent.includes('CPU')")
+            header.get_by_role("button").press("Space")
+            page.wait_for_function("document.querySelector('th[aria-sort=ascending]')?.textContent.includes('CPU')")
+            page.get_by_role("columnheader", name="节点").get_by_role("button").press("Enter")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), label
+        search = page.locator('main input[type="text"]').first
+        search.fill("rustprobe-no-such-node-in-preview")
+        page.get_by_text("没有匹配当前筛选条件的节点。", exact=False).wait_for()
+        assert page.locator("[data-node-slot]").count() == 0
+        page.get_by_role("button", name="重置筛选").press("Enter")
+        page.wait_for_function("document.querySelectorAll('[data-node-slot]').length === 500")
+        assert search.input_value() == ""
+        print(label, "filter, reset, narrow layout OK", flush=True)
+        row = page.locator('[data-node-slot="219"]')
+        row.focus()
+        page.wait_for_function("document.activeElement.matches('[data-node-slot=\"219\"]') && document.activeElement.innerText.length > 0")
+        page.evaluate("window.scrollTo(0, 0)")
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+        assert row.evaluate("e => e === document.activeElement && e.innerText.length > 0"), label
+        page.keyboard.press("Space")
+        if table:
+            page.get_by_role("button", name="进入完整详情", exact=False).press("Enter")
+        page.wait_for_function("location.pathname === '/node/219'")
+        page.go_back()
+        page.wait_for_function("location.pathname === '/' && document.activeElement.matches('[data-node-slot=\"219\"]')")
+        print(label, "offscreen keyboard and history focus OK", flush=True)
+    page.context.close()
+    page = fixture(browser, 0, errors)
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.goto(ORIGIN + "/?lang=zh-CN")
+    page.get_by_text("暂无监控节点，请前往管理后台添加服务器。", exact=False).wait_for()
+    assert page.locator("[data-node-slot]").count() == 0
+    assert page.get_by_role("button", name="重置筛选").count() == 0
+    print("empty fleet OK", flush=True)
+    page.context.close()
+
+
 def main():
     errors = []
     assert "/index.html" in ASSETS and len(set(LAYOUTS)) == len(LAYOUTS) >= 19
@@ -145,6 +194,7 @@ def main():
         page.goto(ORIGIN + "/")
         page.wait_for_function("document.querySelectorAll('[data-skin-fx]').length === 40")
         page.context.close()
+        check_lists(browser, errors)
         check_sizes(fixture(browser, 5, errors))
         browser.close()
     assert not errors, errors[:5]
