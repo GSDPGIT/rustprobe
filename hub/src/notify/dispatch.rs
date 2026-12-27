@@ -308,6 +308,38 @@ impl Delivery {
 }
 
 scenarios!(@group check {
+    ambiguous_bot_receipts_never_report_delivery_or_trigger_an_automatic_retry {
+        let routes = [
+            Delivery::Wecom { url: String::new() },
+            Delivery::Dingtalk { url: String::new(), secret: String::new() },
+            Delivery::Feishu { url: String::new(), secret: String::new() },
+        ];
+        for route in routes {
+            for raw in [
+                r#"{}"#,
+                r#"[0]"#,
+                r#"{"message":"private text"}"#,
+                r#"{"errcode":null}"#,
+                r#"{"code":false}"#,
+                r#"{"code":0,"errcode":501}"#,
+                r#"{"code":0,"StatusCode":123}"#,
+                r#"{"code":0,"errcode":"private text"}"#,
+                r#"{"errcode":501,"errcode":0}"#,
+                r#"{"errcode":"501","errmsg":"private text"}"#,
+            ] {
+                let Err(failure) = route.receipt(StatusCode::OK, raw.as_bytes()) else {
+                    panic!("accepted ambiguous {} receipt {raw}", route.kind());
+                };
+                assert!(!failure.retryable);
+                assert_eq!(failure.http_code, 200);
+                assert!(!failure.detail.contains("private text") && !failure.shown.contains("private text"));
+            }
+            for raw in [r#"{"code":0}"#, r#"{"errcode":"0"}"#, r#"{"code":0,"StatusCode":0}"#] {
+                assert_eq!(route.receipt(StatusCode::OK, raw.as_bytes()).ok(), Some(200));
+            }
+        }
+    }
+
     notification_receipts_keep_retry_and_provider_semantics {
         let route = Delivery::Wecom { url: String::new() };
         let receipt = |status| route.receipt(status, br#"{"errcode":42,"errmsg":"secret-token-leak"}"#).err().unwrap();
@@ -338,13 +370,35 @@ scenarios!(@group check {
 });
 
 fn check_receipt(body: &[u8], code: u16) -> Result<(), SendErr> {
-    let data: Value = serde_json::from_slice(body)
-        .map_err(|_| receipt_anomaly(code, "invalid json payload"))?;
-    let Some(obj) = data.as_object() else {
+    // Deserialize known fields directly so duplicate codes cannot silently
+    // overwrite a rejection. Missing and explicitly null are different.
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        #[serde(default, deserialize_with = "read_code")]
+        code: Option<i64>,
+        #[serde(default, deserialize_with = "read_code")]
+        errcode: Option<i64>,
+        #[serde(default, deserialize_with = "read_code", rename = "StatusCode")]
+        status: Option<i64>,
+    }
+    fn read_code<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
+        let value = <Value as serde::Deserialize>::deserialize(de)?;
+        let number = value.as_i64().or_else(|| {
+            let s = value.as_str()?;
+            s.parse::<i64>().ok().filter(|n| n.to_string() == s)
+        });
+        number.map(Some).ok_or_else(|| serde::de::Error::custom("invalid receipt code"))
+    }
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
         return Err(receipt_anomaly(code, "non-object json payload"));
-    };
-    let result = ["code", "errcode"].into_iter().find_map(|key| obj.get(key).and_then(Value::as_i64));
-    let Some(error) = result.filter(|&v| v != 0) else { return Ok(()) };
+    }
+    let receipt: Receipt = serde_json::from_slice(body)
+        .map_err(|_| receipt_anomaly(code, "invalid json receipt"))?;
+    let mut results = [receipt.code, receipt.errcode, receipt.status].into_iter().flatten().peekable();
+    if results.peek().is_none() {
+        return Err(receipt_anomaly(code, "missing receipt code"));
+    }
+    let Some(error) = results.find(|&n| n != 0) else { return Ok(()) };
     Err(SendErr {
         retryable: false,
         http_code: i64::from(code),
