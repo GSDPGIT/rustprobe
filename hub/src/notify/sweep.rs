@@ -555,7 +555,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
             Reachability::Down(seen) => (seen.min(now), true),
         };
         app.db.set_down_since(node.id, since)?;
-        if sample.visible() {
+        if sample.visible() && node.notify {
             let detail = match down {
                 true => format!("最后上报 {}", format_clock(since, app.db.hub_zone())),
                 false => format!("离线 {}", format_span(now - node.down_since)),
@@ -1131,6 +1131,26 @@ scenarios! {
     }
 
     @check(app = App::isolated()) {
+        disabling_node_alerts_while_down_suppresses_only_its_recovery {
+            arm(&app);
+            let [quiet, alerting] = ["quiet", "alerting"].map(|name| mk_node(&app, name, true, START));
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            assert_eq!(sweep(180)?[0].event, "offline");
+
+            app.db.update_node(quiet, &NodePatch { notify: Some(false), ..Default::default() })?;
+            online(&app, quiet);
+            online(&app, alerting);
+            let back = sweep(210)?;
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].event, "online");
+            assert_eq!(back[0].node, "alerting");
+            assert!(app.db.watch_nodes()?.iter().all(|node| node.down_since == 0));
+            app.db.update_node(quiet, &NodePatch { notify: Some(true), ..Default::default() })?;
+            assert!(sweep(240)?.is_empty());
+        }
+
         offline_flap_traffic_and_expiry_lifecycle {
             const EPOCH: i64 = 1_000_000;
             let [a, _] = ["a", "b"].map(|name| mk_node(&app, name, true, EPOCH - 600));
