@@ -354,19 +354,35 @@ export function useNodes(enabled = true) {
       commitSnapshot(snapshot)
     }
 
+    // Polls can overlap. Advance each channel only when it replies, so a
+    // slow connection can still make progress across multiple timer ticks.
+    let pollSeq = 0, nodesSeq = 0, incidentsSeq = 0
     const pollSnapshot = () => {
+      const seq = ++pollSeq
       const { epoch, streamSeq } = state
       const current = () => epoch === state.epoch && streamSeq === state.streamSeq && !state.liveStream
-      void api<{ incidents: Incident[] }>("/incidents").then(({ incidents }) => {
-        if (current() && Array.isArray(incidents)) update(prev => ({ ...prev, incidents }))
-      }).catch(() => {})
+      const publishIncidents = (incidents: Incident[]) => {
+        if (!current() || seq < incidentsSeq || !Array.isArray(incidents)) return
+        incidentsSeq = seq
+        update(prev => ({ ...prev, incidents }))
+      }
+      void api<{ incidents: Incident[] }>("/incidents").then(({ incidents }) => publishIncidents(incidents)).catch(() => {})
 
       return api<ReturnType<typeof frames.applyWsFrame>>("/nodes").then(frame => {
         if (!current()) return
+        // Apply embedded incidents here so a delayed worker seed cannot
+        // overwrite a newer incident response on its way back.
+        if (Array.isArray(frame?.incidents)) {
+          publishIncidents(frame.incidents)
+          frame = { ...frame, incidents: undefined }
+        }
+        if (seq < nodesSeq) return
+        nodesSeq = seq
         if (state.worker) sendWorker({ cmd: "seed", frame })
         else commitSnapshot(frames.applyWsFrame(state.latest, frame))
       }).catch((error: Error) => {
-        if (!current() || (error instanceof ApiError && error.status === 0 && state.ws?.online())) return
+        if (!current() || seq < nodesSeq || (error instanceof ApiError && error.status === 0 && state.ws?.online())) return
+        nodesSeq = seq
         markDegraded(error)
       })
     }
