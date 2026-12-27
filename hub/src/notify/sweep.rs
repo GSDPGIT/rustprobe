@@ -227,7 +227,8 @@ pub(crate) fn group_allowed(app: &App, group: &str) -> bool {
 fn required_sweeps(mins: i64) -> u8 {
     let step = SWEEP_PERIOD.as_secs().max(1) as i64;
     let sweeps = mins.saturating_mul(60) / step;
-    sweeps.clamp(i64::from(BASE_HYSTERESIS), 60) as u8
+    // The first reading starts the interval. Thirty minutes span 61 observations.
+    sweeps.saturating_add(1).clamp(i64::from(BASE_HYSTERESIS), 61) as u8
 }
 
 type Rows<'a> = Vec<(&'a str, &'a str, String)>;
@@ -1013,6 +1014,21 @@ scenarios! {
     }
 
     @check {
+        explicit_debounce_waits_for_the_full_interval {
+            for (mins, due) in [(0, 60), (1, 60), (2, 120), (5, 300), (30, 1800)] {
+                let required = required_sweeps(mins);
+                // Loss is checked every sweep. Metrics may arrive less frequently.
+                for (metric, step) in [(false, 30), (true, 30), (true, 60)] {
+                    let mut latch = Latch::default();
+                    for elapsed in (0..=due + 60).step_by(step) {
+                        let fired = latch.feed(90.0, 80, required, metric.then_some(elapsed));
+                        assert_eq!(fired, (elapsed == due).then_some(true),
+                            "mins={mins} metric={metric} step={step} elapsed={elapsed}");
+                    }
+                }
+            }
+        }
+
         muted_samples_interrupt_streaks_but_group_removal_forgets_active_alerts {
             let (app, id) = fixture("east", &["notify_cpu"]);
             let mut observe = samples(&app, id, START);
