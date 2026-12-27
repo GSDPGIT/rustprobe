@@ -87,17 +87,14 @@ pub fn take_snapshot(shared: &SharedHomelab) -> HomelabReport {
     shared.lock().map(|state| state.report.clone()).unwrap_or_default()
 }
 
-/// Spawns or replaces the 60s background tasks for `enable_ssh_audit` and `enable_homelab`.
-pub fn respawn_homelab(
-    handles: &mut tokio::task::JoinSet<()>,
-    enable_ssh_audit: bool,
-    enable_homelab: bool,
-    shared: &SharedHomelab,
-) {
-    *handles = tokio::task::JoinSet::new();
-
+fn prepare_report(shared: &SharedHomelab, enable_ssh_audit: bool, enable_homelab: bool, new_session: bool) {
     if let Ok(mut state) = shared.lock() {
         let report = &mut state.report;
+        // The queue survives a reconnect. Unstamped sensor readings from
+        // the previous session must wait for a new sample.
+        if new_session {
+            *report = HomelabReport::default();
+        }
         if !enable_ssh_audit {
             report.ssh_failed = None;
             report.ssh_status = None;
@@ -110,6 +107,18 @@ pub fn respawn_homelab(
             report.zfs = None;
         }
     }
+}
+
+/// Spawns or replaces the 60s background tasks for `enable_ssh_audit` and `enable_homelab`.
+pub fn respawn_homelab(
+    handles: &mut tokio::task::JoinSet<()>,
+    enable_ssh_audit: bool,
+    enable_homelab: bool,
+    shared: &SharedHomelab,
+    new_session: bool,
+) {
+    *handles = tokio::task::JoinSet::new();
+    prepare_report(shared, enable_ssh_audit, enable_homelab, new_session);
 
     #[cfg(target_family = "unix")]
     if enable_ssh_audit {
@@ -721,6 +730,26 @@ scenarios! {
     }
 
     @check {
+        reconnect_does_not_republish_device_readings_from_the_previous_session {
+            let shared = new_shared_homelab(None);
+            {
+                let mut state = shared.lock().unwrap();
+                state.report.ups = Some(UpsInfo {
+                    status: "OB".into(), charge_pct: Some(9), load_pct: None, power_w: None, runtime_secs: None,
+                });
+                state.report.zfs = crate::collect::shared(vec![ZfsPool {
+                    alloc: 1, size: 2, name: "tank".into(), health: "FAULTED".into(),
+                }]);
+                state.ssh_alert_queue.push_back(SshEvent { id: "pending".into(), ip: "192.0.2.5".into() });
+            }
+            prepare_report(&shared, false, true, false);
+            assert_eq!(take_snapshot(&shared).ups.unwrap().status, "OB");
+            prepare_report(&shared, false, true, true);
+            let waiting = take_snapshot(&shared);
+            assert!(waiting.ups.is_none() && waiting.zfs.is_none());
+            assert_eq!(pending_ssh_event(&shared).unwrap().id, "pending");
+        }
+
         ssh_audit_counts_btmp_and_auth_log_while_ignoring_startup_historical_root_logins {
             assert_eq!(btmp_failed_count(0), 0);
             assert_eq!(btmp_failed_count(383), 0);

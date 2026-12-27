@@ -77,11 +77,12 @@ impl Survey {
         if self.config.as_ref() != Some(&next) {
             let switches = |cfg: &NodeConfig| (cfg.enable_ssh_audit, cfg.enable_homelab);
             let (audit, devices) = switches(&next);
+            let new_session = self.config.is_none();
             let changed = self.config.as_ref().map(switches) != Some((audit, devices));
             self.config = Some(next);
             self.schedule(tls, false);
             if changed {
-                respawn_homelab(&mut self.devices, audit, devices, state);
+                respawn_homelab(&mut self.devices, audit, devices, state, new_session);
             }
         }
         revision
