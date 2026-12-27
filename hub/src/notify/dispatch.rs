@@ -71,6 +71,7 @@ catalog! {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Note {
+    pub(super) epoch: u64,
     pub(super) event: &'static str,
     pub(super) node: String,
     pub(super) groups: Vec<String>,
@@ -123,6 +124,15 @@ impl Note {
     pub(super) fn at(mut self, timestamp: i64) -> Self {
         self.time = timestamp;
         self
+    }
+
+    pub(super) fn in_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    pub(super) fn current(&self, app: &App) -> bool {
+        self.epoch == app.db.restore_epoch()
     }
 
     pub(super) fn test(message: String) -> Self {
@@ -425,13 +435,13 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
         http_code,
         error_msg,
     };
-    if let Err(err) = db_blocking(|| app.db.insert_alert_log(&row)) {
+    if let Err(err) = db_blocking(|| app.db.record_delivery(&row, note.epoch)) {
         warn!("recording alert_log failed: {err:#}");
     }
 }
 
 pub fn send(app: &App, note: Note) -> bool {
-    match app.notes.try_send(note.at(crate::unix_now())) {
+    match app.notes.try_send(note.at(crate::unix_now()).in_epoch(app.db.restore_epoch())) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(dropped)) => {
             crate::api::integrations::record_notify_dropped("queue_full");
@@ -493,7 +503,10 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
     static HTTP_SLOTS: Semaphore = Semaphore::const_new(16);
     for attempt in 1..=MAX_ATTEMPTS {
         let Ok(slot) = HTTP_SLOTS.acquire().await else { return };
-        let result = if db_blocking(|| super::channels::still_selected(hub, target, note)) {
+        if !note.current(hub) { return; }
+        let selected = db_blocking(|| super::channels::still_selected(hub, target, note));
+        if !note.current(hub) { return; }
+        let result = if selected {
             send().await
         } else {
             Err(SendErr {
@@ -504,6 +517,7 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
             })
         };
         drop(slot);
+        if !note.current(hub) { return; }
         if let Err(error) = &result {
             if error.retryable && attempt < MAX_ATTEMPTS {
                 debug!("{} alert {:?}, attempt {attempt}: {}", target.label, note.title, error.detail);
@@ -518,6 +532,51 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    queued_alert_cannot_be_routed_to_channels_of_a_restored_database {
+        let mut app = App::isolated();
+        let (tx, mut inbox) = mpsc::channel(2);
+        app.notes = tx;
+        assert!(send(&app, Note::test("before restore".into())));
+        app.db.bump_restore_epoch();
+        app.db.set("notify_webhook_url", "https://example.invalid/new")?;
+        assert!(send(&app, Note::test("after restore".into())));
+        for expected in [0, 1] {
+            let note = Arc::new(inbox.try_recv()?);
+            assert_eq!(super::channels::deliveries(&app, &note).len(), expected);
+        }
+    }
+
+    late_receipt_cannot_create_history_in_a_replacement_database {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/one")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        let old = Note::test("old".into());
+        let epoch = app.db.bump_restore_epoch();
+        log_attempt(&app, &target, &old, &Ok(200));
+        assert!(app.db.alert_logs(1)?.is_empty());
+        log_attempt(&app, &target, &Note::test("new".into()).in_epoch(epoch), &Ok(200));
+        assert_eq!(app.db.alert_logs(1)?[0].id, 1);
+    }
+
+    automatic_retry_and_delayed_receipts_do_not_cross_restore {
+        for retry in [true, false] {
+            let app = App::isolated();
+            app.db.set("notify_webhook_url", "https://example.invalid/old")?;
+            let target = legacy_targets(&app).pop().unwrap();
+            let note = Note::test("old".into());
+            let mut calls = 0;
+            deliver_attempts(&app, &target, &note, || {
+                calls += 1;
+                app.db.bump_restore_epoch();
+                std::future::ready(if retry {
+                    Err(SendErr { retryable: true, http_code: 503, detail: "busy".into(), shown: "busy".into() })
+                } else { Ok(200) })
+            }).await;
+            assert_eq!(calls, 1);
+            assert!(app.db.alert_logs(500)?.is_empty(), "stored old receipt, retry={retry}");
+        }
+    }
+
     clear_is_bounded_to_visible_records_of_an_oversized_restored_log {
         let app = App::isolated();
         app.db.execute_for_test("WITH RECURSIVE seed(n) AS
@@ -720,11 +779,13 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     let push_hub = app.clone();
     tokio::spawn(async move {
         while let Some((title, event)) = queue.recv().await {
+            if !event.current(&push_hub) { continue; }
             let _ = crate::webpush::broadcast_scope(&push_hub, "admin", &title, &event.message, "/admin").await;
         }
     });
 
     while let Some(note) = inbox.recv().await.map(Arc::new) {
+        if !note.current(&app) { continue; }
         let push_heading = format!("[{}] {}", site_title(&app), note.title);
         if push_tx.try_send((push_heading, Arc::clone(&note))).is_err() {
             crate::api::integrations::record_notify_dropped("webpush_full");
@@ -812,8 +873,14 @@ async fn send_direct_batch(
     }
     let mut errs = Vec::new();
     for t in targets {
+        if !note.current(app) {
+            return answer(StatusCode::CONFLICT, "数据库已恢复，请重新核对投递结果");
+        }
         let res = send_to_target(app, t, note).await;
         log_attempt(app, t, note, &res);
+        if !note.current(app) {
+            return answer(StatusCode::CONFLICT, "投递期间数据库已恢复，请核对接收方，避免重复发送");
+        }
         if let Err(e) = res {
             warn!("{} direct alert failed: {}", t.label, e.detail);
             errs.push(format!("{}：{}", t.label, e.shown));
@@ -828,7 +895,7 @@ async fn send_direct_batch(
 const NO_TARGETS: &str = "还没有配置通知渠道";
 
 pub async fn test(Admin(app): Admin) -> Response {
-    let note = Note::test("收到这条说明通知渠道可用".into());
+    let note = Note::test("收到这条说明通知渠道可用".into()).in_epoch(app.db.restore_epoch());
     let targets = resolve_targets(&app, &note);
     send_direct_batch(&app, &targets, &note, NO_TARGETS, || {
         Json(json!({ "sent": targets.iter().map(|target| &target.label).collect::<Vec<_>>() })).into_response()
@@ -836,17 +903,19 @@ pub async fn test(Admin(app): Admin) -> Response {
 }
 
 pub async fn test_channel((Admin(app), Path(id)): AdminPath) -> ApiResult {
+    let epoch = app.db.restore_epoch();
     let row = reply::required(app.db.notify_channel(id), StatusCode::NOT_FOUND, "通知通道不存在")?;
     let target = build_target(&app, &row)
         .ok_or_else(|| answer(StatusCode::BAD_REQUEST, "该通知通道配置不完整"))?;
-    let note = Note::test(format!("通道「{}」连接正常", row.name));
+    let note = Note::test(format!("通道「{}」连接正常", row.name)).in_epoch(epoch);
     Ok(send_direct_batch(&app, &[target], &note, NO_TARGETS, || {
         Json(json!({ "ok": true, "sent": [row.name] })).into_response()
     }).await)
 }
 
 pub async fn digest_test(Admin(app): Admin) -> ApiResult {
-    let mut note = db_blocking(|| build_fleet_digest(&app, Utc::now())).map_err(fail)?;
+    let epoch = app.db.restore_epoch();
+    let mut note = db_blocking(|| build_fleet_digest(&app, Utc::now())).map_err(fail)?.in_epoch(epoch);
     let mut targets = resolve_targets(&app, &note);
     if targets.is_empty() {
         let event = std::mem::replace(&mut note.event, "test");
@@ -924,12 +993,13 @@ fn prepare_retry(app: &App, id: i64) -> ApiResult<(RetryLease<'_>, Target, Note)
         return Err(answer(StatusCode::CONFLICT, "此条告警正在重试，请等待投递结果"));
     }
     let lease = RetryLease(app, id);
+    let epoch = app.db.restore_epoch();
     let logged = db_blocking(|| app.db.alert_log(id));
     let row = reply::required(logged, StatusCode::NOT_FOUND, "告警记录不存在")?;
     if row.route_tag.is_empty() {
         return Err(answer(StatusCode::CONFLICT, "旧日志缺少原投递配置记录，无法核实接收方，已停止重试"));
     }
-    let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now());
+    let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now()).in_epoch(epoch);
     note.node = row.node_name;
     let target = retry_target(app, row.channel_id, &row.channel_kind, &note)?;
     if target.route_tag(app) != row.route_tag {

@@ -568,10 +568,11 @@ fn check_push_watchdogs(app: &App, now: i64) -> AnyResult<Option<Note>> {
 // The sweep owns this bounded batch and holds no database/agent locks.
 // Its transitions have already committed, so wait for inbox capacity.
 async fn queue_sweep(app: &App, now: i64, events: Vec<Note>) -> bool {
+    let epoch = app.db.restore_epoch();
     for event in events {
-        if app.notes.send(event.at(now)).await.is_err() {
-            return false;
-        }
+        let Ok(slot) = app.notes.reserve().await else { return false };
+        if app.db.restore_epoch() != epoch { break; }
+        slot.send(event.at(now).in_epoch(epoch));
     }
     true
 }
@@ -585,6 +586,7 @@ pub(crate) async fn watch(app: Shared) {
     let mut clock = SweepClock::default();
     loop {
         let steady = clock.tick().await;
+        let epoch = app.db.restore_epoch();
         let timestamp = crate::unix_now();
         let events = tokio::task::block_in_place(|| {
             let mut events = Vec::new();
@@ -604,6 +606,7 @@ pub(crate) async fn watch(app: Shared) {
             }
             events
         });
+        if epoch != app.db.restore_epoch() { continue; }
         if !queue_sweep(&app, timestamp, events).await {
             tracing::warn!("notification inbox closed; stopping periodic alert sweeps");
             break;
@@ -2193,6 +2196,22 @@ scenarios! {
     }
 
     @paused {
+        sweep_waiting_for_capacity_discards_its_old_batch_on_restore {
+            let mut app = App::isolated();
+            let (tx, mut inbox) = tokio::sync::mpsc::channel(1);
+            app.notes = tx;
+            app.notes.try_send(Note::default())?;
+            let producer = queue_sweep(&app, START, vec![Note::test("old".into())]);
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                app.db.bump_restore_epoch();
+                inbox.try_recv().unwrap();
+            };
+            let (ok, ()) = tokio::join!(producer, release);
+            assert!(ok);
+            assert!(inbox.try_recv().is_err());
+        }
+
         full_inbox_waits_for_capacity_without_losing_committed_alerts {
             let mut app = App::isolated();
             let (tx, mut inbox) = tokio::sync::mpsc::channel(1);

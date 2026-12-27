@@ -47,7 +47,12 @@ impl Db {
         hex::encode(tag.sign().as_ref())
     }
 
+    #[cfg(test)]
     pub fn insert_alert_log(&self, entry: &AlertLogInput<'_>) -> Result<i64> {
+        self.record_delivery(entry, self.restore_epoch())?.ok_or_else(|| anyhow::anyhow!("database changed"))
+    }
+
+    pub(crate) fn record_delivery(&self, entry: &AlertLogInput<'_>, epoch: u64) -> Result<Option<i64>> {
         let insert = "INSERT INTO alert_log
                       (id, created_at, event, node_name, channel_id, channel_name, channel_kind,
                        title, message, status, http_code, error_msg, route_tag)
@@ -58,6 +63,11 @@ impl Db {
                         SELECT id FROM alert_log ORDER BY id DESC LIMIT 1 OFFSET ?1
                     )";
         self.immediate(|tx| {
+            // Restore uses this same writer. Never publish an old receipt or
+            // advance the new database's watermark after a restore.
+            if self.restore_epoch() != epoch {
+                return Ok(None);
+            }
             // An old open tab can still request a retry after clear or restore.
             let id = super::schema::next_id(tx, "alert_log")?;
             apply_sql(tx, insert, params![
@@ -66,7 +76,7 @@ impl Db {
                 entry.title, entry.message, entry.status, entry.http_code, entry.error_msg, entry.route_tag,
             ])?;
             apply_sql(tx, trim, [Self::MAX_ALERT_LOGS - 1])?;
-            Ok(id)
+            Ok(Some(id))
         })
     }
 

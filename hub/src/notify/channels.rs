@@ -434,6 +434,7 @@ pub(super) fn still_selected(app: &App, target: &Target, note: &Note) -> bool {
 }
 
 pub(super) fn deliveries(app: &App, note: &Arc<Note>) -> Vec<(Target, Arc<Note>)> {
+    if !note.current(app) { return Vec::new(); }
     // Only the immutable alert body is shared. Credentials, templates,
     // delivery attempts and logs are still specific to each target.
     let mut scoped = std::collections::HashMap::new();
@@ -442,7 +443,7 @@ pub(super) fn deliveries(app: &App, note: &Arc<Note>) -> Vec<(Target, Arc<Note>)
             let groups = group_scope(&target.scope);
             if !groups.is_empty() {
                 let body = scoped.entry(groups).or_insert_with_key(|groups| {
-                    batch.scoped(note.event, groups).map(|n| Arc::new(n.at(note.time)))
+                    batch.scoped(note.event, groups).map(|n| Arc::new(n.at(note.time).in_epoch(note.epoch)))
                 });
                 return Some((target, Arc::clone(body.as_ref()?)));
             }
