@@ -108,6 +108,9 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
   const merged: Metrics = {
     ...seed,
     ...patch.fast,
+    // Hub projects the whole fast group, including temp only while the
+    // sensor is reporting. Slow fields (load, disks, etc.) remain cached.
+    temp: patch.fast.temp,
     load,
     mem_total: seed.mem_total || prev.mem_total,
     swap_total: seed.swap_total ?? prev.swap_total,

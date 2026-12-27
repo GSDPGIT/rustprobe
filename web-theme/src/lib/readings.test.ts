@@ -297,6 +297,27 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
       },
     }) as Node
 
+  it("retires a lost temperature sensor on the next fast sample and accepts its return", () => {
+    const node = makeRichNode(1, "rack")
+    const accounting = { ...traffic(5100, 6100, 1100, 2100), day_rx: 180, day_tx: 280 }
+    const latest = {
+      ...usage(26, 7, 112), uptime: 3602, cpu: 32, mem_used: 4096, net_rx: 800, net_tx: 720,
+      swap_used: 0, disk_used: 1024,
+    }
+    const update = (previous: Node[], ts: number, fast?: FastSample["fast"]) =>
+      applyWsFrame(previous, fastFrame(ts, { ...accounting, fast })).nodes
+    const hot = update([node], 1764615002, { ...latest, temp: 93 })
+    const idle = update(hot, 1764615004)
+    expect(idle[0].metrics?.temp).toBe(93)
+    const lost = update(idle, 1764615006, latest)
+    expect(lost[0].metrics?.temp).toBeUndefined()
+    expect(hot[0].metrics?.temp).toBe(93)
+    expect(lost[0].metrics?.load).toEqual(node.metrics?.load)
+    expect(lost[0].metrics?.cpu_iowait).toBe(0.4)
+    expect(lost[0].metrics?.gpus?.[0].temp).toBe(62)
+    expect(update(lost, 1764615008, { ...latest, temp: 47 })[0].metrics?.temp).toBe(47)
+  })
+
   it("applies snapshot, merges fast-only deltas losslessly, replaces full nodes, and prunes removed IDs", () => {
     const n1 = makeRichNode(1, "LA · CN2 GIA")
     const n2 = makeRichNode(2, "Tokyo · SoftBank")
