@@ -74,6 +74,7 @@ pub(crate) struct Note {
     pub(super) event: &'static str,
     pub(super) node: String,
     pub(super) groups: Vec<String>,
+    pub(super) batch: Option<Arc<super::sweep::MixedBatch>>,
     pub(super) title: String,
     pub(super) message: String,
     pub(super) time: i64,
@@ -449,8 +450,8 @@ async fn deliver_one(hub: Shared, target: Target, note: Arc<Note>, _work: tokio:
 pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     static WORK_SLOTS: Semaphore = Semaphore::const_new(64);
 
-    // Keep the site name at enqueue time and share the message with every
-    // destination. Even a full Web Push queue needs no second message copy.
+    // Web Push is the unrestricted admin view. Group-scoped channels get
+    // their own summaries, including for dropped-delivery log entries.
     let (push_tx, mut queue) = mpsc::channel::<(String, Arc<Note>)>(QUEUE);
     let push_hub = app.clone();
     tokio::spawn(async move {
@@ -465,7 +466,7 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
             crate::api::integrations::record_notify_dropped("webpush_full");
             warn!("Web Push queue is full; dropped an administrator notification");
         }
-        for target in resolve_targets(&app, &note) {
+        for (target, note) in super::channels::deliveries(&app, &note) {
             let Ok(permit) = WORK_SLOTS.try_acquire() else {
                 crate::api::integrations::record_notify_dropped("concurrency_limit");
                 warn!("{} alert {:?} dropped: delivery concurrency limit reached", target.label, note.title);
@@ -478,7 +479,7 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
                 log_attempt(&app, &target, &note, &err);
                 continue;
             };
-            tokio::spawn(deliver_one(app.clone(), target, Arc::clone(&note), permit));
+            tokio::spawn(deliver_one(app.clone(), target, note, permit));
         }
     }
 }

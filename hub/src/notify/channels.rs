@@ -5,6 +5,7 @@ use crate::api::endpoint::*;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
 use reqwest::header::{HeaderName, HeaderValue};
+use std::sync::Arc;
 
 use super::dispatch::{format_clock, Note};
 use crate::api::{reply, answer, Admin};
@@ -380,12 +381,32 @@ pub(super) fn has_any_channel(app: &App) -> bool {
         })
 }
 
-pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
-    let mut list = legacy_targets(app);
+fn matched_targets(app: &App, note: &Note) -> Vec<(Target, String)> {
+    let mut list: Vec<_> = legacy_targets(app).into_iter().map(|t| (t, String::new())).collect();
     if let Ok(rows) = app.db.notify_channels() {
-        list.extend(rows.iter().filter(|row| channel_matches(row, note)).filter_map(|row| build_target(app, row)));
+        list.extend(rows.into_iter().filter(|row| channel_matches(row, note)).filter_map(|row| {
+            Some((build_target(app, &row)?, row.groups))
+        }));
     }
     list
+}
+
+// Manual tests and individual delivery-log retries have no batch to split.
+pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
+    matched_targets(app, note).into_iter().map(|(target, _)| target).collect()
+}
+
+pub(super) fn deliveries(app: &App, note: &Arc<Note>) -> Vec<(Target, Arc<Note>)> {
+    matched_targets(app, note).into_iter().filter_map(|(target, filter)| {
+        if let Some(batch) = &note.batch {
+            let groups = crate::csv_items(&filter).collect::<Vec<_>>();
+            if !groups.is_empty() {
+                let scoped = batch.scoped(note.event, &groups)?.at(note.time);
+                return Some((target, Arc::new(scoped)));
+            }
+        }
+        Some((target, Arc::clone(note)))
+    }).collect()
 }
 
 pub(super) fn sign_feishu(ts: i64, secret: &str) -> String {

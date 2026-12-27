@@ -241,16 +241,50 @@ fn required_sweeps(mins: i64) -> u8 {
 
 type Rows<'a> = Vec<(&'a str, &'a str, String)>;
 
+// Names and details may contain commas or line breaks. Preserve row boundaries
+// until routing, including rows beyond the first page of the admin summary.
+#[derive(Debug)]
+pub(super) struct MixedBatch {
+    icon: &'static str,
+    suffix: &'static str,
+    rows: Vec<(String, String, String)>,
+}
+
+impl MixedBatch {
+    pub(super) fn scoped(&self, event: &'static str, groups: &[&str]) -> Option<Note> {
+        let entries = self.rows.iter().filter(|(_, group, _)| {
+            groups.iter().any(|allowed| allowed.eq_ignore_ascii_case(group))
+        }).map(|(name, group, detail)| (name.as_str(), group.as_str(), detail.as_str()));
+        format_note(event, self.icon, self.suffix, entries)
+    }
+}
+
 fn pack_note<'a>(
+    event: &'static str,
+    icon: &'static str,
+    suffix: &'static str,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, String)>,
+) -> Option<Note> {
+    let rows: Rows<'_> = entries.into_iter().collect();
+    let first = rows.first()?.1;
+    let mut note = format_note(event, icon, suffix, rows.iter().map(|(n, g, d)| (*n, *g, d.as_str())))?;
+    if rows.iter().any(|(_, g, _)| !g.eq_ignore_ascii_case(first)) {
+        let rows = rows.into_iter().map(|(n, g, d)| (n.to_owned(), g.to_owned(), d)).collect();
+        note.batch = Some(Arc::new(MixedBatch { icon, suffix, rows }));
+    }
+    Some(note)
+}
+
+fn format_note<'a>(
     event: &'static str,
     icon: &str,
     suffix: &str,
-    entries: impl IntoIterator<Item = (&'a str, &'a str, String)>,
+    entries: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> Option<Note> {
     use std::fmt::Write;
     let mut rows = entries.into_iter().peekable();
     let (name, group, message) = rows.next()?;
-    let mut note = Note::compose(event, String::new(), message).for_node(name, group);
+    let mut note = Note::compose(event, String::new(), message.to_owned()).for_node(name, group);
     if rows.peek().is_none() {
         note.title = format!("{icon} {name} {suffix}");
         return Some(note);
@@ -278,8 +312,8 @@ fn pack_note<'a>(
 
 fn pack_simple(
     event: &'static str,
-    icon: &str,
-    suffix: &str,
+    icon: &'static str,
+    suffix: &'static str,
     entries: Vec<(&str, String)>,
 ) -> Option<Note> {
     pack_note(event, icon, suffix, entries.into_iter().map(|(n, d)| (n, "", d)))
@@ -661,8 +695,8 @@ impl<'a> Changes<'a> {
     fn append_to(
         self,
         out_notes: &mut Vec<Note>,
-        (event, icon, title): (&'static str, &str, &str),
-        (recovery, restored): (&'static str, &str),
+        (event, icon, title): (&'static str, &'static str, &'static str),
+        (recovery, restored): (&'static str, &'static str),
     ) {
         out_notes.extend(pack_note(event, icon, title, self.alerts));
         out_notes.extend(pack_note(recovery, "🟢", restored, self.recoveries));
@@ -1253,6 +1287,46 @@ scenarios! {
     }
 
     @check(app = App::isolated()) {
+        each_channel_receives_its_own_node_rows_before_summary_truncation {
+            arm(&app);
+            for (name, groups, events) in [
+                ("asia", " APAC ", "offline"),
+                ("two", "apac, eu", "offline"),
+                ("unrestricted", "", "offline"),
+                ("unrelated", "east", "offline"),
+                ("other-events", "apac", "expiry"),
+            ] {
+                app.db.create_notify_channel(&NotifyChannelInput {
+                    name: name.into(), kind: "webhook".into(), target: "http://127.0.0.1:9/".into(),
+                    secret: String::new(), clear_secret: false, groups: groups.into(),
+                    events: events.into(), enabled: true,
+                })?;
+            }
+            let names = (0..25).map(|n| format!("hidden-{n}")).collect::<Vec<_>>();
+            let mut rows: Rows<'_> = names.iter().map(|n| (n.as_str(), "west", "foreign detail".into())).collect();
+            rows.push(("untagged", "", "unassigned".into()));
+            rows.push(("sg,1", "apac", "last seen 1\nextra line".into()));
+            rows.push(("eu-2", "EU", "last seen 2".into()));
+            let full = Arc::new(pack_note("offline", "🔴", "离线", rows).unwrap().at(START));
+            let plan = crate::notify::channels::deliveries(&app, &full);
+            let by_name: HashMap<_, _> = plan.iter().map(|(t, n)| (t.label.as_str(), n)).collect();
+            assert_eq!(by_name.len(), 4);
+            let one = by_name["asia"];
+            assert_eq!(one.node, "sg,1");
+            assert_eq!(one.title, "🔴 sg,1 离线");
+            assert_eq!(one.message, "last seen 1\nextra line");
+            assert_eq!(one.groups, ["apac"]);
+            assert_eq!((one.time, one.event), (START, "offline"));
+            let two = by_name["two"];
+            assert_eq!(two.node, "sg,1, eu-2");
+            assert_eq!(two.title, "🔴 2 台节点离线");
+            assert_eq!(two.message, "sg,1 · last seen 1\nextra line\neu-2 · last seen 2");
+            assert!(Arc::ptr_eq(&full, by_name["unrestricted"]));
+            assert!(Arc::ptr_eq(&full, by_name["Webhook"]));
+            assert_eq!(full.title, "🔴 28 台节点离线");
+            assert!(full.message.ends_with("另外 8 台"));
+        }
+
         disabling_node_alerts_while_down_suppresses_only_its_recovery {
             arm(&app);
             let [quiet, alerting] = ["quiet", "alerting"].map(|name| mk_node(&app, name, true, START));
