@@ -1240,6 +1240,37 @@ scenarios! {
             assert!(read(480, pool("tank", "ONLINE", 0))?.is_empty());
         }
 
+        missing_service_samples_preserve_incidents_but_an_empty_watch_list_retires_them {
+            let (app, id) = fixture("worker", &[]);
+            let mut read = samples(&app, id, START);
+            let report = |ok: bool| json!({"services":[{"target":"proc:db","name":"db","ok":ok}]});
+            assert_eq!(read(0, report(false))?[0].event, "service");
+            assert!(read(30, json!({}))?.is_empty());
+            assert!(read(60, report(true))?[0].title.contains("已恢复"));
+            assert_eq!(read(420, report(false))?[0].event, "service");
+            assert!(read(450, json!({"services":[]}))?.is_empty());
+            assert!(read(480, report(true))?.is_empty(), "re-added service inherited a retired failure");
+        }
+
+        zfs_empty_inventory_retires_only_pools_and_null_is_inconclusive {
+            let (app, id) = fixture("nas", &[]);
+            let mut read = samples(&app, id, START);
+            let pool = |health: &str| json!({"zfs":[{"name":"tank","health":health}]});
+            assert_eq!(read(0, pool("FAULTED"))?[0].event, "homelab");
+            assert!(read(30, json!({"zfs":null}))?.is_empty());
+            assert_eq!(read(60, pool("ONLINE"))?[0].event, "homelab_ok");
+            let mut down = pool("FAULTED");
+            down["ups"] = json!({"status":"OB"});
+            assert_eq!(read(420, down)?[0].event, "homelab");
+            assert!(read(450, json!({"zfs":[]}))?.is_empty());
+            let mut online = pool("ONLINE");
+            online["ups"] = json!({"status":"OL"});
+            let notes = read(480, online)?;
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].message.contains("UPS"));
+            assert!(!notes[0].message.contains("tank"), "retired pool reported a recovery");
+        }
+
         multiple_services_on_one_host_count_items_and_keep_recovery_scope {
             let (app, id) = fixture("rack", &[]);
             app.db.update_node(id, &NodePatch { group: Some("east".into()), ..Default::default() })?;

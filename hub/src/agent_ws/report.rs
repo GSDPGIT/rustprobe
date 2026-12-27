@@ -190,7 +190,8 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Limited<T,
 }
 
 // Centralize list limits, text widths and empty/null handling. Guests
-// always yield a Vec; ZFS alone also accepts an explicit JSON null.
+// always yield a Vec. An empty monitored inventory retires previous items,
+// whereas an omitted field (or JSON null for ZFS) means no observation.
 macro_rules! report_lists {
     ($($decode:ident: $kind:ident, $cap:ident, $mode:ident,
         { $($field:ident: $width:literal),+ } $(, |$row:ident| $adjust:expr)? ;)+) => {
@@ -216,7 +217,7 @@ macro_rules! report_lists {
     (@read $mode:ident $d:ident $kind:ident $cap:ident) => { Limited::<$kind, $cap>::deserialize($d)? };
     (@finish required $rows:ident) => { $rows };
     (@finish explicit $rows:ident) => { Some($rows) };
-    (@finish nullable $rows:ident) => { report_lists!(@finish optional $rows) };
+    (@finish nullable $rows:ident) => { Some($rows) };
     (@finish optional $rows:ident) => { (!$rows.is_empty()).then_some($rows) };
 }
 
@@ -228,7 +229,7 @@ report_lists! {
         { name: 128 }, |gpu| gpu.util = gpu.util.clamp(0.0, 100.0);
     de_smart: SmartInfo, MAX_SMART, explicit, { device: 64, model: 128, health: 16 };
     de_routes: RouteInfo, MAX_ROUTES, optional, { carrier: 16, detail: 128, line: 64 };
-    de_services: ServiceStatus, MAX_SERVICES, optional, { detail: 128, kind: 16, name: 64, target: 128 };
+    de_services: ServiceStatus, MAX_SERVICES, explicit, { detail: 128, kind: 16, name: 64, target: 128 };
     de_unlocks: UnlockInfo, MAX_UNLOCKS, optional, { region: 16, service: 32, status: 16 };
     de_guests: PveGuest, MAX_PVE_GUESTS, required, { kind: 16, name: 64, status: 24 };
     de_zfs: ZfsPool, MAX_ZFS_POOLS, nullable,
