@@ -151,6 +151,16 @@ impl crate::agent_ws::ingest::Agent {
         self.history.as_ref().map(|span| span.latest.at.timestamp()).filter(|ts| *ts > 0)
     }
 
+    pub(crate) fn report_arrival(&self) -> Option<Instant> {
+        self.history.as_ref().map(|span| span.latest.mono)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_at(&mut self, node: i64, mono: Instant, sample: Report) {
+        let _ = self.observe(node, Arrival { mono, at: Utc::now() }, &sample, None);
+        self.publish_report(sample);
+    }
+
     pub(crate) fn interval(&self) -> Option<u64> {
         let clock = self.history.as_ref()?;
         (clock.gaps > 0).then(|| {

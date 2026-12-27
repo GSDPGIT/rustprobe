@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result as AnyResult;
@@ -34,8 +34,25 @@ enum Gauge { Cpu, Mem, Disk, Loss }
 
 const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
 
+#[derive(Debug, Clone, Copy)]
+struct MetricTime {
+    sweep: i64,
+    arrival: Option<Instant>,
+}
+
+impl MetricTime {
+    fn covers(self, start: Self, span: Duration) -> bool {
+        // Sweeps don't catch up after a stalled database. Reports can also
+        // arrive on opposite sides of a sweep, much closer than 30s apart.
+        self.sweep.saturating_sub(start.sweep) >= span.as_secs() as i64
+            && self.arrival.zip(start.arrival).is_none_or(|(end, begin)| {
+                end.saturating_duration_since(begin) >= span
+            })
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
-struct Latch { streak: u8, since: Option<i64>, pending_limit: i64, active: bool }
+struct Latch { streak: u8, since: Option<MetricTime>, pending_limit: i64, active: bool }
 
 impl Latch {
     // Unknown is neither another high sample nor evidence of recovery.
@@ -44,7 +61,7 @@ impl Latch {
         self.since = None;
     }
 
-    fn feed(&mut self, value: f64, limit: i64, required: u8, steady: Option<i64>) -> Option<bool> {
+    fn feed(&mut self, value: f64, limit: i64, required: u8, metric: Option<MetricTime>) -> Option<bool> {
         let was_active = self.active;
         let floor = if limit > DEADBAND_PCT { limit - DEADBAND_PCT } else { limit };
         match was_active {
@@ -57,12 +74,14 @@ impl Latch {
                 self.pending_limit = limit;
                 self.streak = self.streak.saturating_add(1);
                 let needed = required.max(1);
-                let sustained = steady.is_some_and(|now| {
-                    let start = *self.since.get_or_insert(now);
-                    let min_span = i64::from(needed.saturating_sub(1)) * SWEEP_PERIOD.as_secs() as i64;
-                    self.streak >= 2 && now.saturating_sub(start) >= min_span
-                });
-                self.active = self.streak >= needed || sustained;
+                self.active = match metric {
+                    Some(now) => {
+                        let start = *self.since.get_or_insert(now);
+                        let span = SWEEP_PERIOD * u32::from(needed - 1);
+                        self.streak >= 2 && now.covers(start, span)
+                    }
+                    None => self.streak >= needed, // rolling loss windows
+                };
             }
             false => self.interrupt(),
             true => {}
@@ -211,6 +230,7 @@ struct Sample<'a> {
     connected: bool,
     report: Option<Arc<Report>>,
     report_stamp: Option<(u64, u64)>,
+    arrival: Option<Instant>,
 }
 
 impl Sample<'_> {
@@ -626,7 +646,8 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
             let eligible = agent.filter(|_| cycle.is_armed && scope == Scope::Visible && host.notify);
             let report = eligible.and_then(|live| live.metrics.clone());
             let report_stamp = report.as_ref().and_then(|_| eligible.map(|live| (live.session, live.report_seq)));
-            collected.push(Sample { host, scope, connected: agent.is_some(), report, report_stamp });
+            let arrival = eligible.and_then(|live| live.report_arrival());
+            collected.push(Sample { host, scope, connected: agent.is_some(), report, report_stamp, arrival });
         }
         collected
     };
@@ -754,7 +775,7 @@ struct Threshold<'a> {
 }
 
 impl<'a> Threshold<'a> {
-    fn read(&mut self, health: &mut Health, node: &'a Node, rep: &Report, steady: i64) {
+    fn read(&mut self, health: &mut Health, node: &'a Node, rep: &Report, time: MetricTime) {
         let reading = match self.gauge {
             Gauge::Cpu => rep.figure("cpu").and_then(serde_json::Number::as_f64).map(|pct| (pct, None)),
             Gauge::Mem => used_pct(rep, "mem_used", "mem_total", node.mem_total).map(|pct| (pct, None)),
@@ -762,15 +783,15 @@ impl<'a> Threshold<'a> {
             Gauge::Loss => return, // queried once per fleet below
         };
         if let Some((pct, source)) = reading {
-            self.sample(health, node, pct, source, Some(steady));
+            self.sample(health, node, pct, source, Some(time));
         } else {
             health.gauges[self.gauge as usize].interrupt();
         }
     }
 
-    fn sample(&mut self, health: &mut Health, host: &'a Node, pct: f64, source: Option<&str>, steady: Option<i64>) {
+    fn sample(&mut self, health: &mut Health, host: &'a Node, pct: f64, source: Option<&str>, time: Option<MetricTime>) {
         let latch = &mut health.gauges[self.gauge as usize];
-        if let Some(high) = latch.feed(pct, self.limit, self.required, steady) {
+        if let Some(high) = latch.feed(pct, self.limit, self.required, time) {
             let mut detail = match (self.gauge, source, high) {
                 (Gauge::Disk, Some(mount), true) => format!("分区 {mount} 已用 {pct:.1}%"),
                 (Gauge::Loss, Some(probe), _) => format!("{probe} 丢包 {pct:.1}%"),
@@ -938,7 +959,7 @@ impl Cycle<'_> {
                     if changed && !matches!(threshold.gauge, Gauge::Loss) {
                         health.gauges[threshold.gauge as usize].interrupt();
                     }
-                    threshold.read(health, node, rep, steady);
+                    threshold.read(health, node, rep, MetricTime { sweep: steady, arrival: sample.arrival });
                 }
             }
 
@@ -1390,6 +1411,42 @@ scenarios! {
             assert_eq!(observe(150, json!({"cpu": 10}))?[0].event, "cpu_ok");
         }
 
+        staggered_metric_reports_must_cover_the_interval_themselves {
+            let (app, id) = fixture("staggered", &["notify_cpu", "notify_mem", "notify_disk"]);
+            let base = std::time::Instant::now();
+            let mut state = WatchState::default();
+            let mut tick = |sweep: i64, arrival: u64, value: u8| -> AnyResult<Vec<Note>> {
+                let report = serde_json::from_value(json!({
+                    "cpu": value, "mem_total": 100, "mem_used": value,
+                    "disk_total": 100, "disk_used": value
+                }))?;
+                let stamp = base + Duration::from_secs(arrival);
+                app.agents_mut().get_mut(&id).unwrap().publish_at(id, stamp, report);
+                run_sweep(&app, &mut state, START + sweep, sweep)
+            };
+            assert!(tick(30, 29, 95)?.is_empty());
+            assert!(tick(60, 51, 95)?.is_empty());
+            assert!(tick(90, 62, 95)?.is_empty(), "three sweeps covered only 33s of readings");
+            let events = |notes: Vec<Note>| notes.iter().map(|n| n.event).collect::<Vec<_>>();
+            assert_eq!(events(tick(120, 92, 95)?), ["cpu", "mem", "disk"]);
+            assert_eq!(events(tick(150, 149, 10)?), ["cpu_ok", "mem_ok", "disk_ok"]);
+        }
+
+        cached_sweeps_do_not_round_up_a_sparse_report_span {
+            let (app, id) = fixture("sparse", &["notify_cpu"]);
+            app.db.set("notify_metric_mins", "2")?;
+            let base = std::time::Instant::now();
+            let mut state = WatchState::default();
+            for (sweep, ms) in [(30, 29_000), (60, 0), (90, 0), (120, 0), (150, 148_999), (180, 152_000)] {
+                if ms != 0 {
+                    let report = serde_json::from_value(json!({"cpu": 95}))?;
+                    app.agents_mut().get_mut(&id).unwrap().publish_at(id, base + Duration::from_millis(ms), report);
+                }
+                let notes = run_sweep(&app, &mut state, START - sweep, sweep)?;
+                assert_eq!(notes.iter().any(|n| n.event == "cpu"), sweep == 180, "t={sweep}");
+            }
+        }
+
         explicit_debounce_waits_for_the_full_interval {
             for (mins, due) in [(0, 60), (1, 60), (2, 120), (5, 300), (30, 1800)] {
                 let required = required_sweeps(mins);
@@ -1397,7 +1454,7 @@ scenarios! {
                 for (metric, step) in [(false, 30), (true, 30), (true, 60)] {
                     let mut latch = Latch::default();
                     for elapsed in (0..=due + 60).step_by(step) {
-                        let fired = latch.feed(90.0, 80, required, metric.then_some(elapsed));
+                        let fired = latch.feed(90.0, 80, required, metric.then_some(MetricTime { sweep: elapsed, arrival: None }));
                         assert_eq!(fired, (elapsed == due).then_some(true),
                             "mins={mins} metric={metric} step={step} elapsed={elapsed}");
                     }
