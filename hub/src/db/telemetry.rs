@@ -404,19 +404,21 @@ impl Db {
         self.publish(tx, [(ROLLED.to_owned(), value)], ())
     }
 
-    fn rollup_limit(&self, now: i64) -> Result<Option<i64>> {
+    fn rollup_limit(&self, open_hour: i64) -> Result<Option<i64>> {
         let mut writer = self.conn();
         if rolled_watermark(&writer)?.is_none() {
             if let Some(first) = scalar::<Option<i64>>(&writer, FIRST_DETAIL, [i64::MIN])? {
-                self.commit_watermark(writer.transaction()?, hour_start(first))?;
+                self.commit_watermark(writer.transaction()?, hour_start(first).min(open_hour))?;
             }
         }
         Ok(scalar::<Option<i64>>(&writer, LAST_DETAIL, [i64::MIN])?
-            .map(|last| hour_start(last).min(now - LATE - 3_600)))
+            .map(|last| hour_start(last).min(open_hour - 3_600)))
     }
 
     pub(crate) fn roll_up(&self, now: i64, keep_days: i64) -> Result<usize> {
-        let Some(limit) = self.rollup_limit(now)? else { return Ok(0) };
+        // Even an empty hour can receive late samples from another node.
+        let open_hour = hour_start(now - LATE);
+        let Some(limit) = self.rollup_limit(open_hour)? else { return Ok(0) };
         let floor = hour_start(now - keep_days * 86_400);
         Self::drain(|| {
             let mut writer = self.conn();
@@ -429,7 +431,7 @@ impl Db {
                 0 => scalar::<Option<i64>>(&batch, FIRST_DETAIL, [end])?.map_or(end, |ts| end.max(hour_start(ts))),
                 _ => end,
             };
-            self.commit_watermark(batch, next)?;
+            self.commit_watermark(batch, next.min(open_hour))?;
             Ok(Some(1))
         })
     }
@@ -715,6 +717,30 @@ scenarios! {
     }
 
     @check {
+        fresh_history_and_empty_hours_keep_the_late_arrival_window_open {
+            let hour = 490_000 * 3600;
+            let now = hour + 30;
+            let span = Span::chart(now, 8 * 24, None);
+            for gap in [false, true] {
+                let db = Db::memory();
+                let early = db.seed_node("early", false, "early");
+                let late = db.seed_node("late", false, "late");
+                if gap {
+                    db.insert_metric(early, &MetricSample { ts: hour - 4 * 3600, ..Default::default() })?;
+                }
+                db.insert_metric(early, &MetricSample { ts: hour, ..Default::default() })?;
+                db.roll_up(now, 30)?;
+
+                // Another node's preceding minute arrives after maintenance.
+                db.insert_metric(late, &MetricSample { ts: hour - 60, cpu: 42.0, ..Default::default() })?;
+                let live = db.metrics(late, span)?;
+                assert_eq!(live.len(), 1, "gap={gap}");
+                assert_eq!(live[0]["cpu"], 42.0);
+                db.roll_up(hour + LATE, 30)?;
+                assert_eq!(db.metrics(late, span)?, live);
+            }
+        }
+
         history_storage_depends_on_range_not_rendered_step {
             let detail_hours = DETAIL_DAYS * 24;
             let detail = Span::chart(0, detail_hours, Some(60));
