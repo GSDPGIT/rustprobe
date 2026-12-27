@@ -441,7 +441,12 @@ fn log_attempt(app: &App, target: &Target, note: &Note, outcome: &Result<u16, Se
 }
 
 pub fn send(app: &App, note: Note) -> bool {
-    match app.notes.try_send(note.at(crate::unix_now()).in_epoch(app.db.restore_epoch())) {
+    send_bound(app, note.in_epoch(app.db.restore_epoch()))
+}
+
+pub(super) fn send_bound(app: &App, note: Note) -> bool {
+    if !note.current(app) { return false; }
+    match app.notes.try_send(note.at(crate::unix_now())) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(dropped)) => {
             crate::api::integrations::record_notify_dropped("queue_full");

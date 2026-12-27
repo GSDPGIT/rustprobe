@@ -240,8 +240,10 @@ impl super::Db {
 
     // Recheck the routing decision and the incident under the writer lock.
     // A new heartbeat invalidates a pending outage, never a recovery.
-    pub(crate) fn set_down_since_if(&self, node: &Node, since: i64) -> Result<bool> {
-        self.change_one(
+    pub(crate) fn set_down_since_if(&self, node: &Node, since: i64, epoch: u64) -> Result<bool> {
+        let conn = self.conn();
+        if self.restore_epoch() != epoch { return Ok(false); }
+        apply_changed(&conn,
             "UPDATE node SET down_since = ?2 WHERE id = ?1 AND down_since = ?3
              AND notify = ?4 AND mute_until = ?5 AND group_name = ?6 AND name = ?7
              AND (?2 = 0 OR last_seen = ?8)",

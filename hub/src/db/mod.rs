@@ -806,7 +806,18 @@ impl crate::db::Db {
     }
 
     pub(crate) fn apply_settings(&self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>) -> anyhow::Result<()> {
+        self.apply_settings_guarded(edits, password, None)
+    }
+
+    pub(crate) fn set_alert_checkpoint(&self, key: &str, value: &str, epoch: u64) -> Result<()> {
+        self.apply_settings_guarded(&[(key, value)], None, Some(epoch))
+    }
+
+    fn apply_settings_guarded(
+        &self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>, epoch: Option<u64>,
+    ) -> Result<()> {
         self.publish_settings(|tx, updates| {
+            if epoch.is_some_and(|expected| expected != self.restore_epoch()) { return Ok(()); }
             updates.reserve(edits.len() + 2);
             for &(key, value) in edits {
                 let provider = match key {

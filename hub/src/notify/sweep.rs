@@ -226,6 +226,7 @@ enum ItemKind { Service, Container, Homelab }
 type Cooldowns = HashMap<(i64, ItemKind, String), i64>;
 
 struct WatchState {
+    epoch: u64,
     nodes: HashMap<i64, NodeWatch>,
     cert_days_sent: HashMap<i64, CertNotice>,
     cooldowns: Cooldowns,
@@ -236,6 +237,7 @@ struct WatchState {
 impl Default for WatchState {
     fn default() -> Self {
         WatchState {
+            epoch: 0,
             nodes: HashMap::new(),
             cert_days_sent: HashMap::new(),
             cooldowns: HashMap::new(),
@@ -400,7 +402,9 @@ enum Digest {
 }
 
 impl Digest {
-    fn collect_with(self, hub: &App, utc: DateTime<Utc>, enqueue: Option<fn(&App, Note) -> bool>) -> AnyResult<Option<Note>> {
+    fn collect_with(
+        self, hub: &App, epoch: u64, utc: DateTime<Utc>, enqueue: Option<fn(&App, Note) -> bool>,
+    ) -> AnyResult<Option<Note>> {
         let (key, hour, weekly) = match self {
             Self::Expiry(0) => return anyhow::Ok(Option::None),
             Self::Expiry(_) => ("notify_expiry_sent", 9, false),
@@ -417,16 +421,17 @@ impl Digest {
             Self::Expiry(days) => upcoming_note(hub, utc, &zone, days)?,
             Self::Fleet { .. } => Some(build_fleet_digest(hub, utc)?),
         };
+        if hub.db.restore_epoch() != epoch { return Ok(None); }
         match (summary, enqueue) {
             (Some(note), Some(deliver)) => {
-                if deliver(hub, note) {
-                    hub.db.set(key, &day)?;
+                if deliver(hub, note.in_epoch(epoch)) {
+                    hub.db.set_alert_checkpoint(key, &day, epoch)?;
                 }
                 anyhow::Ok(Option::None)
             }
             (other, _) => {
                 // Empty reminder lists count as completed runs, failed reads do not.
-                hub.db.set(key, &day)?;
+                hub.db.set_alert_checkpoint(key, &day, epoch)?;
                 Ok(other)
             }
         }
@@ -434,16 +439,18 @@ impl Digest {
 
     #[cfg(test)]
     fn collect(self, hub: &App, utc: DateTime<Utc>) -> AnyResult<Option<Note>> {
-        self.collect_with(hub, utc, None)
+        self.collect_with(hub, hub.db.restore_epoch(), utc, None)
     }
 }
 
 pub(crate) fn dispatch_expiry_digest(hub: &App, timestamp: DateTime<Utc>) -> AnyResult<()> {
+    let epoch = hub.db.restore_epoch();
     let days = hub.db.read_settings(AlertPolicy::notify_expiry);
-    Digest::Expiry(days).collect_with(hub, timestamp, Some(super::send)).map(|_| ())
+    Digest::Expiry(days).collect_with(hub, epoch, timestamp, Some(super::dispatch::send_bound)).map(|_| ())
 }
 
 pub(crate) fn dispatch_fleet_digest(hub: &App, timestamp: DateTime<Utc>) -> AnyResult<()> {
+    let epoch = hub.db.restore_epoch();
     let schedule = hub.db.read_settings(|settings| {
         let weekly = match settings.get("digest_schedule")?.as_str() {
             "weekly" => true,
@@ -452,7 +459,7 @@ pub(crate) fn dispatch_fleet_digest(hub: &App, timestamp: DateTime<Utc>) -> AnyR
         };
         Some(Digest::Fleet { weekly, hour: AlertPolicy::digest_hour(settings) as u32 })
     });
-    schedule.map_or(anyhow::Ok(()), |digest| digest.collect_with(hub, timestamp, Some(super::send)).map(|_| ()))
+    schedule.map_or(anyhow::Ok(()), |digest| digest.collect_with(hub, epoch, timestamp, Some(super::dispatch::send_bound)).map(|_| ()))
 }
 
 #[cfg(test)]
@@ -567,8 +574,7 @@ fn check_push_watchdogs(app: &App, now: i64) -> AnyResult<Option<Note>> {
 
 // The sweep owns this bounded batch and holds no database/agent locks.
 // Its transitions have already committed, so wait for inbox capacity.
-async fn queue_sweep(app: &App, now: i64, events: Vec<Note>) -> bool {
-    let epoch = app.db.restore_epoch();
+async fn queue_sweep(app: &App, epoch: u64, now: i64, events: Vec<Note>) -> bool {
     for event in events {
         let Ok(slot) = app.notes.reserve().await else { return false };
         if app.db.restore_epoch() != epoch { break; }
@@ -607,7 +613,7 @@ pub(crate) async fn watch(app: Shared) {
             events
         });
         if epoch != app.db.restore_epoch() { continue; }
-        if !queue_sweep(&app, timestamp, events).await {
+        if !queue_sweep(&app, epoch, timestamp, events).await {
             tracing::warn!("notification inbox closed; stopping periodic alert sweeps");
             break;
         }
@@ -685,6 +691,10 @@ fn ups_alarm(status: &str) -> Option<bool> {
 }
 
 fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult<Vec<Note>> {
+    let epoch = app.db.restore_epoch();
+    if st.epoch != epoch {
+        *st = WatchState { epoch, ..Default::default() };
+    }
     let nodes = app.db.watch_nodes()?;
     let (policy, allowed) = app.db.read_settings(|values| (AlertPolicy::from(values), groups_from(values)));
     let cycle = Cycle { app, clock: now, steady, policy, is_armed: has_any_channel(app) };
@@ -721,7 +731,7 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
         // Earlier transitions have already committed. Never discard their
         // notifications or acknowledge a transition that did not commit.
         if busy { continue; }
-        match app.db.set_down_since_if(node, since) {
+        match app.db.set_down_since_if(node, since, epoch) {
             Ok(true) => {}
             Ok(false) => continue,
             Err(err) => {
@@ -811,7 +821,7 @@ impl Cycle<'_> {
 
         let serialized = serde_json::to_string(&tracker)?;
         let changed = raw_state.as_ref() != Some(&serialized);
-        let published = changed.then(|| app.db.set(TRAFFIC_ALERT_KEY, &serialized)).transpose();
+        let published = changed.then(|| app.db.set_alert_checkpoint(TRAFFIC_ALERT_KEY, &serialized, st.epoch)).transpose();
         Ok(match published {
             Ok(_saved) => {
                 st.traffic_err.succeeded();
@@ -1221,6 +1231,49 @@ scenarios! {
     }
 
     @check {
+        restore_resets_debounce_for_a_node_with_the_same_id_and_observation {
+            let app = App::isolated();
+            arm(&app);
+            let id = mk_node(&app, "edge", true, START);
+            let mut watch = WatchState::default();
+            assert!(run_sweep(&app, &mut watch, START, 0)?.is_empty());
+            app.db.bump_restore_epoch();
+            assert!(run_sweep(&app, &mut watch, START + 180, 180)?.is_empty());
+            assert_eq!(app.db.node(id)?.unwrap().down_since, 0);
+            let alerts = run_sweep(&app, &mut watch, START + 360, 360)?;
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].event, "offline");
+        }
+
+        stale_sweep_can_neither_mark_a_new_outage_nor_publish_usage {
+            let app = App::isolated();
+            let node = app.db.node(mk_node(&app, "edge", true, START))?.unwrap();
+            let epoch = app.db.restore_epoch();
+            app.db.bump_restore_epoch();
+            assert!(!app.db.set_down_since_if(&node, START, epoch)?);
+            assert_eq!(app.db.node(node.id)?.unwrap().down_since, 0);
+            app.db.set_alert_checkpoint(TRAFFIC_ALERT_KEY, "{}", epoch)?;
+            assert!(app.db.get(TRAFFIC_ALERT_KEY).is_none());
+            let current = app.db.restore_epoch();
+            assert!(app.db.set_down_since_if(&node, START, current)?);
+            app.db.set_alert_checkpoint(TRAFFIC_ALERT_KEY, "{}", current)?;
+            assert_eq!(app.db.get(TRAFFIC_ALERT_KEY).as_deref(), Some("{}"));
+        }
+
+        restore_during_digest_enqueue_does_not_mark_new_history_sent {
+            fn switch_db(hub: &App, _: Note) -> bool {
+                hub.db.bump_restore_epoch();
+                true
+            }
+            let app = App::isolated();
+            arm(&app);
+            mk_node(&app, "edge", true, START);
+            let when = chrono::Utc::now();
+            Digest::Fleet { hour: 0, weekly: false }.collect_with(&app, app.db.restore_epoch(), when, Some(switch_db))?;
+            assert!(app.db.get(DIGEST_SENT).is_none());
+            assert!(Digest::Fleet { hour: 0, weekly: false }.collect(&app, when)?.is_some());
+        }
+
         rolling_expiry_keeps_group_scope_without_filtering_billing_updates {
             let mut app = App::isolated();
             let (tx, mut inbox) = tokio::sync::mpsc::channel(4);
@@ -2187,7 +2240,7 @@ scenarios! {
                 ENQUEUE_TRIED.store(true, std::sync::atomic::Ordering::SeqCst);
                 false
             }
-            assert!(Digest::Fleet { hour: 8, weekly: false }.collect_with(&app, digest_at, Some(reject_enqueue))?.is_none());
+            assert!(Digest::Fleet { hour: 8, weekly: false }.collect_with(&app, app.db.restore_epoch(), digest_at, Some(reject_enqueue))?.is_none());
             assert!(ENQUEUE_TRIED.load(std::sync::atomic::Ordering::SeqCst), "digest enqueue callback must run");
             assert!(app.db.get(DIGEST_SENT).is_none(), "failed enqueue must not mark digest sent");
             let d = fleet_digest(&app, chrono::Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap())?.expect("scheduled digest");
@@ -2201,7 +2254,7 @@ scenarios! {
             let (tx, mut inbox) = tokio::sync::mpsc::channel(1);
             app.notes = tx;
             app.notes.try_send(Note::default())?;
-            let producer = queue_sweep(&app, START, vec![Note::test("old".into())]);
+            let producer = queue_sweep(&app, app.db.restore_epoch(), START, vec![Note::test("old".into())]);
             let release = async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 app.db.bump_restore_epoch();
@@ -2218,7 +2271,7 @@ scenarios! {
             app.notes = tx;
             app.notes.try_send(Note::compose("test", "queued", String::new()))?;
             let events = ["offline", "cpu", "service"].map(|event| Note::compose(event, event, String::new()));
-            let producer = queue_sweep(&app, START, events.into());
+            let producer = queue_sweep(&app, app.db.restore_epoch(), START, events.into());
             let consumer = async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 assert_eq!(inbox.recv().await.unwrap().title, "queued");
@@ -2232,7 +2285,7 @@ scenarios! {
             let (ok, ()) = tokio::join!(producer, consumer);
             assert!(ok);
             drop(inbox);
-            assert!(!queue_sweep(&app, START, vec![Note::default()]).await);
+            assert!(!queue_sweep(&app, app.db.restore_epoch(), START, vec![Note::default()]).await);
         }
 
         simultaneous_push_expiry_survives_queue_pressure_and_group_filtering {
@@ -2249,7 +2302,7 @@ scenarios! {
             }
             app.db.execute_for_test("UPDATE push_check SET created_at = 1000");
             let batch = check_push_watchdogs(&app, 1100)?;
-            assert!(queue_sweep(&app, 1100, batch.into_iter().collect()).await);
+            assert!(queue_sweep(&app, app.db.restore_epoch(), 1100, batch.into_iter().collect()).await);
             let mut notes = Vec::new();
             while let Ok(n) = inbox.try_recv() { notes.push(n); }
             let all = notes.iter().flat_map(|n| n.node.split(", ")).collect::<Vec<_>>();
