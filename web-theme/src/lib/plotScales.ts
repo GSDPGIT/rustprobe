@@ -211,23 +211,22 @@ export function inferIntervalSec(points: { ts: number }[]): number | null {
 
 export function computeSeriesStats(
   points: { ts: number; raw: number | null; loss?: number }[],
-  fallbackLoss?: number,
+  windowLoss?: number,
   metaInterval?: number,
 ) {
   const valid: number[] = []
   let sum = 0
   let variation = 0
   let lossSum = 0
-  let buckets = 0
   for (const { raw, loss } of points) {
     if (raw !== null && Number.isFinite(raw) && raw >= 0) {
       if (valid.length) variation += Math.abs(raw - valid[valid.length - 1])
       sum += raw
       valid.push(raw)
-    }
-    if (typeof loss === "number" && Number.isFinite(loss)) {
-      lossSum += loss
-      buckets++
+      // The hub omits the loss field for buckets without failures.
+      if (typeof loss === "number" && loss >= 0 && loss <= 100) lossSum += loss
+    } else {
+      lossSum += 100
     }
   }
 
@@ -236,9 +235,9 @@ export function computeSeriesStats(
   const latest = valid.at(-1) ?? null
   // This buffer is private. One sort supplies p99 and both extrema.
   const p99 = ranked(valid, 0.99)
-  const loss = count
-    ? Math.max((count - n) / count * 100, buckets ? lossSum / buckets : 0)
-    : fallbackLoss ?? 0
+  // Only the hub knows the sample counts behind each rounded bucket.
+  const weighted = typeof windowLoss === "number" && windowLoss >= 0 && windowLoss <= 100
+  const loss = !count ? null : weighted ? windowLoss : lossSum / count
   const summary = {
     latest,
     avg: n ? sum / n : null,
@@ -248,10 +247,18 @@ export function computeSeriesStats(
     max: n ? valid[n - 1] || valid[0] : null,
     jitter: n > 1 ? variation / (n - 1) : null,
     loss,
+    estimatedLoss: !weighted && loss !== null && loss > 0,
     count,
     interval: metaInterval && metaInterval > 0 ? metaInterval : inferIntervalSec(points),
   }
   return summary
+}
+
+export function seriesLossLabel({ loss, estimatedLoss }: ReturnType<typeof computeSeriesStats>) {
+  if (loss === null) return "—"
+  if (loss > 0 && loss < 0.1) return "<0.1%"
+  if (loss > 99.9 && loss < 100) return ">99.9%"
+  return `${estimatedLoss ? "≈" : ""}${loss.toFixed(1)}%`
 }
 
 export function clampZoomRange(a: number, b: number, minTs: number, maxTs: number): [number, number] | null {

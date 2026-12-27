@@ -3,7 +3,7 @@ import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { timeSlice, clipWindow, computeSeriesStats, despike, despikeWindow, withGaps } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, withGaps } from "@/lib/plotScales"
 import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -46,6 +46,12 @@ function useMillisPlot<T extends { ts: number }>(
 
 type ProbeSlice = { ts: number; maxLoss: number; values: Record<number, { ms: number | null; loss: number }> }
 
+function lossTone(loss: number | null) {
+  if (loss === null) return "bg-muted text-muted-foreground"
+  if (loss === 0) return "bg-online/12 text-online"
+  return loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
+}
+
 export interface LatencyChartProps {
   ping: PingPoint[]; probes: Record<string, string>; loss?: Record<string, number>
   probeMeta?: Record<string, ProbeMeta>; hours: number; compact?: boolean; embedded?: boolean
@@ -81,11 +87,10 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         smoothBand: smLo[i] !== null && smHi[i] !== null && smLat[i] !== null
           ? ([Math.min(smLo[i]!, smHi[i]!, smLat[i]!), Math.max(smLo[i]!, smHi[i]!, smLat[i]!)] as [number, number]) : null,
       }))
-      const windowLoss = loss?.[id] ?? 0
       const entry = {
         id, name: label, kind: meta?.kind ?? "", chain: meta?.chain ?? "", metaInterval: meta?.interval,
-        color: probeColor(label, index, nextColor), windowLoss, visiblePoints: points,
-        stats: computeSeriesStats(points, windowLoss, meta?.interval),
+        color: probeColor(label, index, nextColor), visiblePoints: points,
+        stats: computeSeriesStats(points, loss?.[id], meta?.interval),
       }
       return entry
     })
@@ -96,11 +101,12 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
     const slices = seriesAll.map(s => timeSlice(s.visiblePoints, zoomRange))
     const count = slices.reduce((n, pts, i) => hiddenSet.has(seriesAll[i].id) ? n : n + pts.length, 0)
     if (count < 2) return seriesAll
-    return seriesAll.map((s, i) => ({
-      ...s,
-      visiblePoints: slices[i],
-      stats: computeSeriesStats(slices[i], s.windowLoss, s.metaInterval),
-    }))
+    // The server's loss only applies when the slice still contains every bucket.
+    return seriesAll.map((s, i) => {
+      const visiblePoints = slices[i]
+      if (visiblePoints.length === s.visiblePoints.length) return s
+      return { ...s, visiblePoints, stats: computeSeriesStats(visiblePoints, undefined, s.metaInterval) }
+    })
   }, [seriesAll, zoomRange, hiddenSet])
 
   const visible = useMemo(() => seriesZoomed.filter((s) => !hiddenSet.has(s.id)), [seriesZoomed, hiddenSet])
@@ -227,7 +233,6 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         <Columns gap={2.5} className="grid-cols-1 xl:grid-cols-3">
           {seriesZoomed.map((s) => {
             const active = !hiddenSet.has(s.id), st = s.stats
-            const lossTone = st.loss <= 0 ? "bg-online/12 text-online" : st.loss < 5 ? "bg-warn/14 text-warn" : "bg-danger/14 text-danger"
             return actionButton({
               key: s.id,
               ...legend(s.id, active),
@@ -244,7 +249,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               </Flow>,
               <Flow wrap split gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
                 <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
-                <span className={cn("rounded px-1.5 py-px font-medium", lossTone)}>{s.kind === "http" ? "失败" : "丢包"} {st.loss.toFixed(1)}%</span>
+                <span className={cn("rounded px-1.5 py-px font-medium", lossTone(st.loss))}>{s.kind === "http" ? "失败" : "丢包"} {seriesLossLabel(st)}</span>
               </Flow>,
               <Tiles columns={3} gap={1} className="tnum border-t border-border/50 pt-1.5 text-[10px] text-muted-foreground">
                 <div>P99 <span className="font-medium text-foreground">{formatMs(st.p99)}</span></div>
@@ -316,7 +321,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
               <span className="size-2.5 rounded-full transition-transform" style={{ backgroundColor: s.color, opacity: active ? 1 : 0.35, transform: focusedId === s.id ? "scale(1.25)" : undefined }} />,
               <span className="font-medium">{s.name}</span>,
               s.stats.jitter !== null && <span className="tnum text-[10px] text-muted-foreground" title="窗口平均往返抖动 (Jitter)">±{Math.round(s.stats.jitter)}ms</span>,
-              s.stats.loss > 0 && <span className="tnum rounded bg-danger/12 px-1 py-px text-[10px] font-medium text-danger">丢 {s.stats.loss < 1 ? "<1" : s.stats.loss.toFixed(1)}%</span>,
+              s.stats.loss !== 0 && <span className={cn("tnum rounded px-1 py-px text-[10px] font-medium", lossTone(s.stats.loss))}>{s.kind === "http" ? "失败" : "丢"} {seriesLossLabel(s.stats)}</span>,
             )
           })}
         </Flow>

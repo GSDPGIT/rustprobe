@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { MetricPoint } from "./fleetClient"
-import { clipWindow, prepareResources, RATE_FLOOR, withGaps } from "./plotScales"
+import { clipWindow, computeSeriesStats, prepareResources, RATE_FLOOR, seriesLossLabel, timeSlice, withGaps } from "./plotScales"
 
 function sample(ts: number): MetricPoint {
   return { ts, cpu: 0, mem_used: 0, disk_used: 0, net_rx: 0, net_tx: 8192 }
@@ -29,4 +29,40 @@ it("places gaps between visible samples, never adding them to the hover rows", (
   expect(visible).toHaveLength(4)
   expect(hasDiskIo).toBe(false)
   expect(hasExtended).toBe(false)
+})
+
+it("uses the server's sample-weighted loss instead of averaging unequal buckets", () => {
+  const failed = { ts: 1000, raw: null, loss: 100 }
+  const ok = { ts: 2000, raw: 20, loss: 0 }
+  // One failure and 24 successes, or 24 failures and one success, in two buckets.
+  for (const loss of [4, 96, 50]) {
+    expect(computeSeriesStats([failed, ok], loss).loss).toBe(loss)
+  }
+  expect(computeSeriesStats([{ ...ok, loss: 1 }], 0).loss).toBe(0)
+  expect(computeSeriesStats([failed, ok], 0.033).loss).toBe(0.033)
+})
+
+it("estimates missing or invalid overall loss from visible buckets only", () => {
+  const points = [
+    { ts: 1000, raw: null, loss: 100 },
+    { ts: 2000, raw: 20 },
+    { ts: 3000, raw: 21, loss: 20 },
+  ]
+  for (const loss of [undefined, -1, 101, NaN, Infinity]) {
+    expect(computeSeriesStats(points, loss).loss).toBe(40)
+  }
+  expect(computeSeriesStats(timeSlice(points, [2000, 3000])).loss).toBe(10)
+  expect(computeSeriesStats(timeSlice(points, [2000, 2000])).loss).toBe(0)
+  expect(computeSeriesStats(timeSlice(points, [4000, 5000]), 40).loss).toBe(null)
+})
+
+it("distinguishes missing, estimated and very small loss percentages", () => {
+  const points = [{ ts: 1000, raw: 20, loss: 5 }]
+  expect(seriesLossLabel(computeSeriesStats([], 75))).toBe("—")
+  expect(seriesLossLabel(computeSeriesStats(points))).toBe("≈5.0%")
+  expect(seriesLossLabel(computeSeriesStats(points, 4))).toBe("4.0%")
+  expect(seriesLossLabel(computeSeriesStats(points, 0.033))).toBe("<0.1%")
+  expect(seriesLossLabel(computeSeriesStats(points, 99.98))).toBe(">99.9%")
+  expect(seriesLossLabel(computeSeriesStats(points, 0))).toBe("0.0%")
+  expect(seriesLossLabel(computeSeriesStats(points, 100))).toBe("100.0%")
 })
