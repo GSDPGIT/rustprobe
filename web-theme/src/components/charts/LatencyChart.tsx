@@ -110,11 +110,17 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }, [seriesAll, zoomRange, hiddenSet])
 
   const visible = useMemo(() => seriesZoomed.filter((s) => !hiddenSet.has(s.id)), [seriesZoomed, hiddenSet])
-  const { timeline, losses, bands, min, max } = useMemo(() => {
+  const { timeline, losses, bands, min, max, gapLimit } = useMemo(() => {
     const byTime = new Map<number, ProbeSlice>()
     const bands = new Map<number, [number, number]>()
     let min = Infinity, max = -Infinity
+    // Offset probes can interleave seconds apart even at a minute cadence.
+    // Allow the slowest known cadence among probes in this view.
+    let gapLimit = 0
     for (const series of visible) {
+      if (series.visiblePoints.length && Number.isFinite(series.gapLimit)) {
+        gapLimit = Math.max(gapLimit, series.gapLimit)
+      }
       let low = Infinity, high = -Infinity
       for (const point of series.visiblePoints) {
         const { ts, loss } = point
@@ -139,7 +145,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
       bands.set(series.id, [low, high])
     }
     const timeline = Array.from(byTime.values()).sort((a, b) => a.ts - b.ts)
-    return { timeline, losses: timeline.filter(row => row.maxLoss > 0), min, max, bands }
+    return { timeline, losses: timeline.filter(row => row.maxLoss > 0), min, max, bands, gapLimit: gapLimit || Infinity }
   }, [visible, smooth])
 
   // Pointer focus only changes the highlighted envelope, not the underlying sample set.
@@ -151,7 +157,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   const height = compact ? 206 : 278
   const {
     minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
-  } = useMillisPlot({ rows: timeline, ...view }, width, height, yScale, true)
+  } = useMillisPlot({ rows: timeline, gapLimit, ...view }, width, height, yScale, true)
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
 
   const geos = useMemo(() => visible.map(s => {
@@ -360,7 +366,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   const { yScale, failures } = useMemo(() => summarizeE2ERows(rows), [rows])
   const {
     minTs, maxTs, spanTs, plotW, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
-  } = useMillisPlot({ rows, ...view }, width, height, yScale)
+  } = useMillisPlot({ rows, gapLimit, ...view }, width, height, yScale)
   const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows, gapLimit), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, gapLimit, smooth, connectGaps, plotW, yScale, minTs, spanTs])
   const failedXs = useMemo(() => failures.map(xOf), [failures, minTs, spanTs, plotW])
 

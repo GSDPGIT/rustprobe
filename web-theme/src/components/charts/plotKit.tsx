@@ -2,7 +2,7 @@ import { observeSize, useEffect, useId, useMemo, useState } from "@/lib/lifetime
 import { cn } from "@/lib/classNames"
 import { Action, Box, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
-import { timeIndex, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
+import { findNearest, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12
@@ -66,17 +66,6 @@ export function useContainerWidth(fallback = 520) {
     }
   }, [setWidth])
   return [measure, width] as const
-}
-
-export function findNearest<T extends { ts: number }>(rows: T[], target: number): T | null {
-  if (!rows.length) return null
-  // Lower bound, preferring the newer point for exact midpoint ties.
-  const start = timeIndex(rows, target)
-  const before = rows[start - 1]
-  const after = rows[start]
-  const nearest = !after || (before && target - before.ts < after.ts - target) ? before : after
-  const range = rows[rows.length - 1].ts - rows[0].ts
-  return Math.abs(nearest.ts - target) <= Math.max(range, 60_000) * 0.08 ? nearest : null
 }
 
 type XY = { x: number; y: number }
@@ -350,11 +339,11 @@ export function useChartFrame(data: readonly unknown[], hours: number, fallback:
   return { uid, boxRef, width, view, connectGaps, setConnectGaps }
 }
 
-export type TimeWindow<T> = ReturnType<typeof useChartFrame>["view"] & { rows: T[] }
+export type TimeWindow<T> = ReturnType<typeof useChartFrame>["view"] & { rows: T[]; gapLimit: number }
 
 // Each panel owns its geometry and drag state; only time is synchronized.
 export function useTimePlot<T extends { ts: number }>(
-  { rows, hours, zoomRange, setZoomRange, syncTs, setSyncTs }: TimeWindow<T>,
+  { rows, gapLimit, hours, zoomRange, setZoomRange, syncTs, setSyncTs }: TimeWindow<T>,
   width: number, height: number, { minWidth = 120, ticks = width < 480 ? 4 : 7, capture = false } = {},
 ) {
   const minTs = rows[0]?.ts ?? 0, maxTs = rows.at(-1)?.ts ?? 1, spanTs = Math.max(maxTs - minTs, 1)
@@ -365,7 +354,7 @@ export function useTimePlot<T extends { ts: number }>(
   const effHours = zoomRange ? Math.max(0.25, (maxTs - minTs) / 3_600_000) : hours
   const xTicks = useMemo(() => timeTicks(minTs, maxTs, ticks), [minTs, maxTs, ticks])
   const fmtX = useMemo(() => tickClock(xTicks, effHours), [xTicks, effHours])
-  const activePoint = useMemo(() => syncTs === null ? null : findNearest(rows, syncTs), [rows, syncTs])
+  const activePoint = useMemo(() => syncTs === null ? null : findNearest(rows, syncTs, gapLimit), [rows, syncTs, gapLimit])
   const syncX = activePoint == null ? null : xOf(activePoint.ts)
   const flipLeft = tipOnLeft(syncX, width)
 
@@ -384,7 +373,7 @@ export function useTimePlot<T extends { ts: number }>(
       onPointerMove: (e: PointerEvent) => {
         const x = svgXOf(e, width)
         if (drag && drag.key === key) setDrag((prev) => prev ? { ...prev, b: x } : null)
-        setSyncTs(findNearest(rows, tsOfX(x))?.ts ?? null)
+        setSyncTs(findNearest(rows, tsOfX(x), gapLimit)?.ts ?? null)
         setActiveKey(key)
       },
       onPointerUp: (e: PointerEvent) => {

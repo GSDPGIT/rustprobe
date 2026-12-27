@@ -120,6 +120,20 @@ export function timeIndex(rows: Timed[], ts: number, after = false) {
   return left
 }
 
+export function findNearest<T extends Timed>(rows: T[], target: number, gapLimit: number): T | null {
+  if (!rows.length) return null
+  // Lower bound, preferring the newer point for exact midpoint ties.
+  const start = timeIndex(rows, target)
+  const before = rows[start - 1]
+  const after = rows[start]
+  const nearest = !after || (before && target - before.ts < after.ts - target) ? before : after
+  const range = rows[rows.length - 1].ts - rows[0].ts
+  // Adjacent samples cover an unbroken interval up to gapLimit. Beyond
+  // half that distance on either side, leave the cursor in the outage.
+  const radius = Math.min(Math.max(range, 60_000) * 0.08, gapLimit / 2)
+  return Math.abs(nearest.ts - target) <= radius ? nearest : null
+}
+
 export const timeSlice = <T extends Timed>(rows: T[], [from, to]: [number, number]) =>
   rows.slice(timeIndex(rows, from), timeIndex(rows, to, true))
 

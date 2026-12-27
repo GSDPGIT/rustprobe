@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { MetricPoint } from "./fleetClient"
-import { clipWindow, computeSeriesStats, prepareResources, RATE_FLOOR, seriesLossLabel, timeSlice, withGaps } from "./plotScales"
+import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, RATE_FLOOR, seriesLossLabel, timeSlice, withGaps } from "./plotScales"
 
 function sample(ts: number): MetricPoint {
   return { ts, cpu: 0, mem_used: 0, disk_used: 0, net_rx: 0, net_tx: 8192 }
@@ -43,6 +43,27 @@ it("ignores repeated timestamps when measuring the sampling cadence", () => {
   const rows = [0, 0, 60, 60, 120, 120].map(ts => ({ ts }))
   expect(withGaps(rows)).toEqual(rows)
   expect(withGaps(rows.slice(0, 2))).toEqual(rows.slice(0, 2))
+})
+
+it("does not snap a shared cursor to stale samples during or after an outage", () => {
+  const minute = 60_000
+  const points = Array.from({ length: 1441 }, (_, i) => ({ ts: i * minute }))
+    .filter(({ ts }) => ts <= 720 * minute || ts >= 780 * minute)
+  const gapLimit = gapThreshold(points)
+  expect(findNearest(points, 750 * minute, gapLimit)).toBe(null)
+  expect(findNearest(points, 1470 * minute, gapLimit)).toBe(null)
+  expect(findNearest(points, 720 * minute, gapLimit)).toBe(points[720])
+  expect(findNearest(points, 780 * minute, gapLimit)).toBe(points[721])
+})
+
+it("keeps ordinary hover targets on offset probes but excludes their shared outage", () => {
+  const a = [0, 60, 120, 540, 600, 660, 3600].map(ts => ({ ts: ts * 1000 }))
+  const b = a.map(({ ts }) => ({ ts: ts + 1000 }))
+  const timeline = [...a, ...b].sort((p, q) => p.ts - q.ts)
+  const gapLimit = Math.max(gapThreshold(a), gapThreshold(b))
+  expect(findNearest(timeline, 30500, gapLimit)).toBe(a[1])
+  expect(findNearest(timeline, 121000, gapLimit)).toBe(b[2])
+  expect(findNearest(timeline, 330000, gapLimit)).toBe(null)
 })
 
 it("uses the server's sample-weighted loss instead of averaging unequal buckets", () => {

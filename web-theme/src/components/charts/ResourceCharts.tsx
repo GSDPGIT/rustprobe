@@ -81,7 +81,7 @@ export function ResourceCharts(props: ResourceChartsProps) {
   const diskMode = hasDiskIo ? diskView : "usage"
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const gapped = useMemo(() => connectGaps ? rows : withGaps(rows, gapLimit), [rows, gapLimit, connectGaps])
-  const shared = { ...view, rows, gapped, connectGaps }
+  const shared = { ...view, rows, gapLimit, gapped, connectGaps }
   const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
     useTimePlot(shared, panelW, compact ? 128 : 172, { minWidth: 90, ticks: panelW < 420 ? 4 : 6 })
   const activeTime = activeRow && TIME_SHORT.format(activeRow.ts)
