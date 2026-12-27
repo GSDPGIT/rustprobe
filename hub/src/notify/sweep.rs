@@ -999,9 +999,19 @@ impl Cycle<'_> {
                         format!("UPS {action}（状态 {}{charge}）", ups.status)
                     });
                 }
-                for pool in rep.zfs().into_iter().flatten().filter(|p| !p.name.is_empty()) {
+                let Some(pools) = rep.zfs() else { continue };
+                // An omitted inventory is inconclusive. When a new inventory
+                // arrives retire absent pools without manufacturing recovery.
+                seen.0.retain(|key, _| key.strip_prefix("zfs:").is_none_or(|name| {
+                    pools.iter().any(|p| p.name == name)
+                }));
+                for pool in pools.iter().filter(|p| !p.name.is_empty()) {
+                    let status = pool.health.trim();
+                    if pool.errors == 0 && (status.is_empty() || status.eq_ignore_ascii_case("unknown")) {
+                        continue;
+                    }
                     let key = format!("zfs:{}", pool.name);
-                    let bad = !pool.health.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
+                    let bad = !status.eq_ignore_ascii_case("ONLINE") || pool.errors > 0;
                     items.home(seen, &mut homelab, &key, bad, |failed| match failed {
                         true => format!("ZFS 存储池 {} 异常（状态 {} · 错误 {}）", pool.name, pool.health, pool.errors),
                         false => format!("ZFS 存储池 {} 已恢复 ONLINE", pool.name),
@@ -1213,6 +1223,21 @@ scenarios! {
                 assert_eq!(recovery[0].groups, ["lab"]);
                 assert!(observe(180, restored)?.is_empty());
             }
+        }
+
+        zfs_unknown_is_not_a_failure_and_removed_pools_cannot_recover {
+            let (app, id) = fixture("lab", &[]);
+            let mut read = samples(&app, id, START);
+            let pool = |name: &str, health: &str, errors: i64| json!({"zfs":[{"name":name,"health":health,"errors":errors}]});
+            assert!(read(0, pool("tank", "", 0))?.is_empty());
+            assert!(read(30, pool("tank", "UNKNOWN", 0))?.is_empty());
+            assert_eq!(read(60, pool("tank", "ONLINE", 2))?[0].event, "homelab");
+            assert!(read(90, pool("tank", "UNKNOWN", 0))?.is_empty());
+            assert!(read(120, json!({}))?.is_empty());
+            assert_eq!(read(150, pool("tank", "ONLINE", 0))?[0].event, "homelab_ok");
+            assert_eq!(read(420, pool("tank", "FAULTED", 0))?[0].event, "homelab");
+            assert!(read(450, pool("other", "ONLINE", 0))?.is_empty());
+            assert!(read(480, pool("tank", "ONLINE", 0))?.is_empty());
         }
 
         multiple_services_on_one_host_count_items_and_keep_recovery_scope {
