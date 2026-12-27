@@ -46,6 +46,44 @@ async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promis
 
 const snapshot = (online: boolean) => ({ nodes: [{ id: 1, online }, { id: 2, online: true }] })
 
+it("lets the next tick retry both timed-out polls without starting extra request chains", () =>
+  withPolling(async (nodes, incidents) => {
+    nodes[0](snapshot(true))
+    await vi.advanceTimersByTimeAsync(1)
+    const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" })
+    nodes[1](timeout)
+    incidents[1](timeout)
+    await vi.advanceTimersByTimeAsync(1)
+    expect([nodes.length, incidents.length]).toEqual([2, 2])
+    expect(view.syncDegraded).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect([nodes.length, incidents.length]).toEqual([3, 3])
+    nodes[2](snapshot(false))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.nodes?.[0].online).toBe(false)
+    expect(view.syncDegraded).toBe(false)
+  }))
+
+it("does not advance the sync clock or reuse stale samples on an incomplete node response", () =>
+  withPolling(async (nodes, incidents) => {
+    nodes[0](snapshot(true))
+    incidents[0]({ incidents: [{ id: 7 }] })
+    await vi.advanceTimersByTimeAsync(1)
+    const synced = view.lastSyncedAt
+    nodes[1]({ incidents: [] })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.lastSyncedAt).toBe(synced)
+    expect(view.nodes?.[0].online).toBe(true)
+    expect(view.incidents).toEqual([{ id: 7 }])
+    expect(view.syncDegraded).toBe(true)
+    expect(speedHistory.get(null)).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(5000)
+    nodes[2]({ nodes: [] })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.nodes).toEqual([])
+    expect(view.syncDegraded).toBe(false)
+  }))
+
 it("keeps the recovered fleet and resolved incidents when an older poll arrives late", () =>
   withPolling(async (nodes, incidents) => {
     nodes[1](snapshot(true))

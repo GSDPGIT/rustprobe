@@ -371,13 +371,16 @@ export function useNodes(enabled = true) {
         incidentsSeq = seq
         update(prev => ({ ...prev, incidents }))
       }
-      void api<{ incidents: Incident[] }>("/incidents").then(({ incidents }) => publishIncidents(incidents)).catch(() => {})
+      // The five-second timer is already the retry policy. Per-request
+      // retries would keep multiplying even after a live stream took over.
+      void api<{ incidents: Incident[] }>("/incidents", 0).then(({ incidents }) => publishIncidents(incidents)).catch(() => {})
 
-      return api<ReturnType<typeof frames.applyWsFrame>>("/nodes").then(frame => {
+      return api<ReturnType<typeof frames.applyWsFrame>>("/nodes", 0).then(frame => {
         if (!current()) return
+        if (!frames.isStreamFrame(frame, false)) throw new ApiError(200, "节点数据不完整，等待下次刷新")
         // Apply embedded incidents here so a delayed worker seed cannot
         // overwrite a newer incident response on its way back.
-        if (Array.isArray(frame?.incidents)) {
+        if (Array.isArray(frame.incidents)) {
           publishIncidents(frame.incidents)
           frame = { ...frame, incidents: undefined }
         }

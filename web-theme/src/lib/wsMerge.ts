@@ -64,6 +64,7 @@ export function isStreamFrame(payload: unknown, seeded: boolean): payload is WsF
   const rec = payload as Record<string, unknown>
   if (rec.type === "delta") return seeded && Number.isFinite(rec.ts)
   return (rec.type === "snapshot" || rec.type === undefined) && Array.isArray(rec.nodes)
+    && rec.nodes.every(node => Number.isFinite(node?.id))
 }
 
 export function frameText(chunk: string | Blob | ArrayBuffer): Promise<string> {
