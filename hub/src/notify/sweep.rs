@@ -38,6 +38,12 @@ const GAUGES: [Gauge; 4] = [Gauge::Cpu, Gauge::Mem, Gauge::Disk, Gauge::Loss];
 struct Latch { streak: u8, since: Option<i64>, active: bool }
 
 impl Latch {
+    // Unknown is neither another high sample nor evidence of recovery.
+    fn interrupt(&mut self) {
+        self.streak = 0;
+        self.since = None;
+    }
+
     fn feed(&mut self, value: f64, limit: i64, required: u8, steady: Option<i64>) -> Option<bool> {
         let was_active = self.active;
         let floor = if limit > DEADBAND_PCT { limit - DEADBAND_PCT } else { limit };
@@ -53,10 +59,7 @@ impl Latch {
                 });
                 self.active = self.streak >= needed || sustained;
             }
-            false => {
-                self.streak = 0;
-                self.since = None;
-            }
+            false => self.interrupt(),
             true => {}
         }
         (self.active != was_active).then_some(self.active)
@@ -674,10 +677,12 @@ impl<'a> Threshold<'a> {
             Gauge::Cpu => rep.figure("cpu").and_then(serde_json::Number::as_f64).map(|pct| (pct, None)),
             Gauge::Mem => used_pct(rep, "mem_used", "mem_total", node.mem_total).map(|pct| (pct, None)),
             Gauge::Disk => disk_usage(rep, node.disk_total, self.limit),
-            Gauge::Loss => None, // queried once per fleet below
+            Gauge::Loss => return, // queried once per fleet below
         };
         if let Some((pct, source)) = reading {
             self.sample(health, node, pct, source, Some(steady));
+        } else {
+            health.gauges[self.gauge as usize].interrupt();
         }
     }
 
@@ -772,8 +777,7 @@ impl NodeWatch {
             if gauge.limit <= 0 {
                 *latch = Latch::default();
             } else if cycle.is_armed && !active {
-                latch.streak = 0;
-                latch.since = Option::None;
+                latch.interrupt();
             }
         }
         for (enabled, tracked) in [
@@ -833,14 +837,23 @@ impl Cycle<'_> {
             let Some(health) = watch.active_health(self, sample, &thresholds) else { continue };
             if let Some((probe, pct)) = losses.as_ref().and_then(|map| map.get(&node.id)) {
                 thresholds[Gauge::Loss as usize].sample(health, node, *pct, Some(probe), None);
+            } else {
+                health.gauges[Gauge::Loss as usize].interrupt();
             }
             let Some(rep) = sample.report.as_deref() else { continue };
             let name = node.name.as_str();
             let group = node.group.as_str();
 
             if sample.report_stamp != health.last_gauge_stamp {
+                // A replacement connection can take over between sweeps.
+                // Its first report cannot complete the old agent's streak.
+                let changed = health.last_gauge_stamp.zip(sample.report_stamp)
+                    .is_some_and(|((old, _), (new, _))| old != new);
                 health.last_gauge_stamp = sample.report_stamp;
                 for threshold in thresholds.iter_mut().filter(|t| t.limit > 0) {
+                    if changed && !matches!(threshold.gauge, Gauge::Loss) {
+                        health.gauges[threshold.gauge as usize].interrupt();
+                    }
                     threshold.read(health, node, rep, steady);
                 }
             }
@@ -1017,6 +1030,59 @@ scenarios! {
     }
 
     @check {
+        loss_debounce_requires_consecutive_checks_across_empty_windows {
+            let (app, id) = fixture("loss-gap", &["notify_loss"]);
+            let probe = PingTask::fixture(id, "sample", "https://example.com", "http", 30);
+            let task = app.db.save_ping_task(&probe)?;
+            let report = |dt, latency| -> AnyResult<()> {
+                app.db.insert_pings(id, &[(task, START + dt, latency)])?;
+                app.db.commit_batch()?;
+                Ok(())
+            };
+            let mut state = WatchState::default();
+            let mut check = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            report(-150, -1)?;
+            assert!(check(0)?.is_empty());
+            assert!(check(30)?.is_empty());
+            assert!(check(60)?.is_empty()); // No probes in the last 180 seconds.
+            report(90, -1)?;
+            assert!(check(90)?.is_empty(), "loss streak crossed an empty window");
+            assert!(check(120)?.is_empty());
+            assert_eq!(check(150)?[0].event, "loss");
+            assert!(check(300)?.is_empty()); // Missing samples cannot indicate recovery.
+            report(330, 7)?;
+            assert_eq!(check(330)?[0].event, "loss_ok");
+        }
+
+        missing_metric_interrupts_only_its_own_debounce {
+            let (app, id) = fixture("missing-cpu", &["notify_cpu", "notify_mem"]);
+            let mut observe = samples(&app, id, START);
+            let high = json!({"cpu": 95, "mem_used": 95, "mem_total": 100});
+            let only_mem = json!({"mem_used": 95, "mem_total": 100});
+            assert!(observe(0, high.clone())?.is_empty());
+            assert!(observe(30, only_mem.clone())?.is_empty());
+            let notes = observe(60, high.clone())?;
+            assert_eq!(notes.iter().map(|n| n.event).collect::<Vec<_>>(), ["mem"]);
+            assert!(observe(90, high.clone())?.is_empty());
+            assert_eq!(observe(120, high)?[0].event, "cpu");
+            assert!(observe(150, only_mem)?.is_empty());
+            assert_eq!(observe(180, json!({"cpu": 10}))?[0].event, "cpu_ok");
+        }
+
+        replaced_agent_cannot_inherit_a_pending_metric_streak {
+            let (app, id) = fixture("replacement", &["notify_cpu"]);
+            let mut observe = samples(&app, id, START);
+            let high = json!({"cpu": 95});
+            assert!(observe(0, high.clone())?.is_empty());
+            assert!(observe(30, high.clone())?.is_empty());
+            drop(Agent::attach(&app, id, 2, 1, None));
+            assert!(observe(60, high.clone())?.is_empty(), "spike carried into the new session");
+            assert!(observe(90, high.clone())?.is_empty());
+            assert_eq!(observe(120, high)?[0].event, "cpu");
+            drop(Agent::attach(&app, id, 3, 1, None));
+            assert_eq!(observe(150, json!({"cpu": 10}))?[0].event, "cpu_ok");
+        }
+
         explicit_debounce_waits_for_the_full_interval {
             for (mins, due) in [(0, 60), (1, 60), (2, 120), (5, 300), (30, 1800)] {
                 let required = required_sweeps(mins);
