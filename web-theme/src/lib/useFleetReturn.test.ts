@@ -24,7 +24,9 @@ function mount() {
     },
   })
   const navigate = (id: number | null) => { current = id }
-  const render = () => useFleetReturn(current, navigate)
+  const render = function FleetReturnHarness() {
+    return useFleetReturn(current, navigate)
+  }
   return { ids, focused, scrolled, render, navigate }
 }
 
