@@ -3,7 +3,7 @@ import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, withGaps } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps } from "@/lib/plotScales"
 import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -89,7 +89,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
       }))
       const entry = {
         id, name: label, kind: meta?.kind ?? "", chain: meta?.chain ?? "", metaInterval: meta?.interval,
-        color: probeColor(label, index, nextColor), visiblePoints: points,
+        color: probeColor(label, index, nextColor), visiblePoints: points, gapLimit: gapThreshold(points),
         stats: computeSeriesStats(points, loss?.[id], meta?.interval),
       }
       return entry
@@ -155,7 +155,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   const lossBarW = timeline.length <= 1 ? 4 : Math.min(7, Math.max(2, (plotW / timeline.length) * 0.85))
 
   const geos = useMemo(() => visible.map(s => {
-    const prepared = connectGaps ? s.visiblePoints : withGaps(s.visiblePoints)
+    const prepared = connectGaps ? s.visiblePoints : withGaps(s.visiblePoints, s.gapLimit)
     const geo = buildCurveAndArea(prepared, xOf, (r) => { if (!("raw" in r)) return null; const v = smooth ? r.smooth : r.raw; return v !== null ? yOf(v) : null }, baseY, smooth, connectGaps)
     const band = s.id === spotlight ? buildBand(prepared, xOf, (r) => { if (!("raw" in r)) return null; const b = smooth ? r.smoothBand : r.rawBand; return b ? [yOf(b[0]), yOf(b[1])] : null }, connectGaps) : ""
     return { ...s, geo, band, failedXs: s.visiblePoints.filter((p) => p.raw === null).map((p) => xOf(p.ts)) }
@@ -354,13 +354,14 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     samples.map((s) => ({ ...s, ts: s.ts > 0 && s.ts < 1e12 ? s.ts * 1000 : s.ts, val: s.ok && s.ping_ms !== null && Number.isFinite(s.ping_ms) ? s.ping_ms : null })).sort((a, b) => a.ts - b.ts),
     [samples],
   )
+  const gapLimit = useMemo(() => gapThreshold(allRows), [allRows])
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const height = 256
   const { yScale, failures } = useMemo(() => summarizeE2ERows(rows), [rows])
   const {
     minTs, maxTs, spanTs, plotW, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
   } = useMillisPlot({ rows, ...view }, width, height, yScale)
-  const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, smooth, connectGaps, plotW, yScale, minTs, spanTs])
+  const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows, gapLimit), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, gapLimit, smooth, connectGaps, plotW, yScale, minTs, spanTs])
   const failedXs = useMemo(() => failures.map(xOf), [failures, minTs, spanTs, plotW])
 
   if (!rows.length) {

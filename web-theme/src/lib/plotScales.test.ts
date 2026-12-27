@@ -31,6 +31,20 @@ it("places gaps between visible samples, never adding them to the hover rows", (
   expect(hasExtended).toBe(false)
 })
 
+it("keeps an outage visible when zooming to just the samples on either side", () => {
+  const { rows, gapLimit } = prepareResources([0, 60, 120, 540, 600].map(sample))
+  const visible = clipWindow(rows, [120000, 540000])
+  expect(withGaps(visible, gapLimit)).toEqual([rows[2], { ts: 330000, gap: true }, rows[3]])
+  expect(visible).toEqual([rows[2], rows[3]])
+  expect(withGaps(rows.slice(0, 2), gapLimit)).toEqual(rows.slice(0, 2))
+})
+
+it("ignores repeated timestamps when measuring the sampling cadence", () => {
+  const rows = [0, 0, 60, 60, 120, 120].map(ts => ({ ts }))
+  expect(withGaps(rows)).toEqual(rows)
+  expect(withGaps(rows.slice(0, 2))).toEqual(rows.slice(0, 2))
+})
+
 it("uses the server's sample-weighted loss instead of averaging unequal buckets", () => {
   const failed = { ts: 1000, raw: null, loss: 100 }
   const ok = { ts: 2000, raw: 20, loss: 0 }

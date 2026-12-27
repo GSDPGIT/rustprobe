@@ -103,7 +103,7 @@ export function prepareResources(points: MetricPoint[]) {
     }
     return row
   })
-  return { rows, hasDiskIo, hasExtended }
+  return { rows, hasDiskIo, hasExtended, gapLimit: gapThreshold(rows) }
 }
 
 type Timed = { ts: number }
@@ -129,12 +129,21 @@ export function clipWindow<T extends { ts: number }>(rows: T[], zoom: [number, n
   return inside.length >= 2 ? inside : rows
 }
 
-export function withGaps<T extends { ts: number }>(series: T[]): (T | { ts: number; gap: true })[] {
-  if (series.length < 2) return series
+// Derive cadence before zooming. The visible slice may contain only the
+// two endpoints of an outage, with no normal intervals to compare against.
+export function gapThreshold(series: readonly Timed[]): number {
   const deltas: number[] = []
-  for (let i = 1; i < series.length; i++) deltas.push(series[i].ts - series[i - 1].ts)
+  for (let i = 1; i < series.length; i++) {
+    const delta = series[i].ts - series[i - 1].ts
+    if (delta > 0) deltas.push(delta)
+  }
+  if (!deltas.length) return Infinity
   deltas.sort((a, b) => a - b)
-  const threshold = deltas[(deltas.length - 1) >> 1] * 2
+  return deltas[(deltas.length - 1) >> 1] * 2
+}
+
+export function withGaps<T extends Timed>(series: T[], threshold = gapThreshold(series)): (T | { ts: number; gap: true })[] {
+  if (series.length < 2) return series
   const result: (T | { ts: number; gap: true })[] = [series[0]]
   for (let i = 1; i < series.length; i++) {
     const prev = series[i - 1]

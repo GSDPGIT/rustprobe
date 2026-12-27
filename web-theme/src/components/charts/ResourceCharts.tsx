@@ -77,10 +77,10 @@ export function ResourceCharts(props: ResourceChartsProps) {
   const { zoomRange, setZoomRange } = view
   const [diskView, setDiskView] = useState<"io" | "usage">("io")
 
-  const { rows: allRows, hasDiskIo, hasExtended } = useMemo(() => prepareResources(points), [points])
+  const { rows: allRows, hasDiskIo, hasExtended, gapLimit } = useMemo(() => prepareResources(points), [points])
   const diskMode = hasDiskIo ? diskView : "usage"
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
-  const gapped = useMemo(() => connectGaps ? rows : withGaps(rows), [rows, connectGaps])
+  const gapped = useMemo(() => connectGaps ? rows : withGaps(rows, gapLimit), [rows, gapLimit, connectGaps])
   const shared = { ...view, rows, gapped, connectGaps }
   const { minTs, maxTs, spanTs, plotW, plotH, baseY, xOf, activePoint: activeRow, activeKey, syncX, panelProps } =
     useTimePlot(shared, panelW, compact ? 128 : 172, { minWidth: 90, ticks: panelW < 420 ? 4 : 6 })
