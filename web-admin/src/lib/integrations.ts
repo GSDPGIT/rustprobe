@@ -17,6 +17,22 @@ function unwrapList<T>(raw: unknown, ...keys: string[]): T[] {
 export const listReader = <T>(path: string, ...keys: string[]) =>
   async () => unwrapList<T>(await api<unknown>(path), ...keys)
 
+export type LogEntry = Contract.AlertLogItem & { revision: string }
+
+export async function readAlertLogs(): Promise<LogEntry[]> {
+  const { logs, revision } = await api<{ logs: Contract.AlertLogItem[]; revision: string }>("/notify-logs", { cache: "no-store" })
+  if (!Array.isArray(logs) || typeof revision !== "string" || !revision) throw Error("告警日志版本缺失，请确认 Hub 已更新")
+  return logs.map(row => ({ ...row, revision }))
+}
+
+export function retryAlertLog({ id, revision }: Pick<LogEntry, "id" | "revision">) {
+  return api(`/notify-logs/${id}/retry?revision=${encodeURIComponent(revision)}`, jsonInit("POST"))
+}
+
+export function clearAlertLogs({ id, oldest, revision }: { id: number; oldest: number; revision: string }) {
+  return api(`/notify-logs?oldest=${oldest}&through=${id}&revision=${encodeURIComponent(revision)}`, { method: "DELETE" })
+}
+
 const crudApi = <T, C, U = C>(base: string, ...listKeys: string[]) => ({
     list: listReader<T>(base, ...listKeys),
     create: (body: C) => api<T>(base, jsonInit("POST", body)),

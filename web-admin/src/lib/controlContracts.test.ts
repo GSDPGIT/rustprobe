@@ -190,6 +190,27 @@ for (const [held, hubIds, expected] of [
   [[], [2, 1], [2, 1]],
 ] as const) deq(client.keepOrder([...held], hubIds.map((id) => ({ id }))).map((r) => r.id), [...expected])
 
+// A pending confirmation must not move to the head of a newer list.
+await withFetch(async mock => {
+  const calls: string[] = []
+  let head = 13
+  mock(async (input, init) => {
+    calls.push(`${init?.method ?? "GET"} ${String(input)}`)
+    return jsonRes({ revision: "fixture+1", logs: [{ id: head }, { id: 9 }] })
+  })
+  const [selected, last] = await client.readAlertLogs()
+  head++
+  eq((await client.readAlertLogs())[0].id, 14)
+  await client.retryAlertLog(selected)
+  await client.clearAlertLogs({ ...selected, oldest: last.id })
+  deq(calls.slice(2), [
+    "POST /api/notify-logs/13/retry?revision=fixture%2B1",
+    "DELETE /api/notify-logs?oldest=9&through=13&revision=fixture%2B1",
+  ])
+  mock(async () => jsonRes({ logs: [] }))
+  await assert.rejects(client.readAlertLogs(), /版本/)
+})
+
 // Chunked upload abort boundaries
 await withFetch(async mock => {
   const seenSignals: (AbortSignal | null | undefined)[] = []

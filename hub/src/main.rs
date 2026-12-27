@@ -237,6 +237,7 @@ pub(crate) struct App {
     web: WebRoot,
     notes: mpsc::Sender<notify::Note>,
     active_alert_retries: Mutex<std::collections::HashSet<i64>>,
+    alert_log_instance: u64,
     github_callbacks: failure_log::Recurring,
     mcp: mcp::Config,
 }
@@ -278,6 +279,7 @@ impl crate::App {
             http: egress::relay_client(),
             notes: note_tx,
             active_alert_retries: Mutex::default(),
+            alert_log_instance: rand::random(),
             github_callbacks: failure_log::Recurring::new("checking a GitHub sign-in callback"),
             mcp: mcp::Config::from_env(),
         };

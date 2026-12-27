@@ -75,7 +75,14 @@ impl Db {
         read_rows(&self.reader(), AlertLogRow::RECENT, [cap], AlertLogRow::decode)
     }
 
-    pub fn clear_alert_logs(&self) -> Result<()> {
-        apply_sql(&self.conn(), "DELETE FROM alert_log", [])
+    pub(crate) fn clear_alert_logs_in(&self, oldest: i64, through: i64, epoch: u64) -> Result<bool> {
+        // Hold the writer across the restore check and delete. A page read
+        // from the previous database must never clear the replacement.
+        let conn = self.conn();
+        if oldest <= 0 || through < oldest || self.restore_epoch() != epoch {
+            return Ok(false);
+        }
+        apply_changed(&conn, "DELETE FROM alert_log WHERE id BETWEEN ?1 AND ?2
+            AND EXISTS (SELECT 1 FROM alert_log WHERE id = ?2)", [oldest, through])
     }
 }

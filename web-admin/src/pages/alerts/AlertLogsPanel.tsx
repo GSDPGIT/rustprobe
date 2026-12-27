@@ -3,7 +3,7 @@ import { Badge, Button, Flow, stack } from "@/components/ui"
 import { tableView } from "@/components/ui/DataGrid"
 import { RefreshCw, RotateCcw, Trash2 } from "lucide-react"
 import { ConfirmDialog, Segments } from "@/components/FieldKit"
-import { api, type AlertLogItem, listReader } from "@/lib/controlClient"
+import { readAlertLogs, retryAlertLog, clearAlertLogs, type LogEntry } from "@/lib/controlClient"
 import { StatusPill } from "@/pages/fleet/fleetUi"
 
 const audit = tableView({
@@ -16,18 +16,16 @@ const audit = tableView({
 
 const DELIVERED = new Set(["ok", "sent", "success"])
 
-const readLogs = listReader<AlertLogItem>("/notify-logs", "logs")
-
 export function AlertLogsPanel() {
-  const { rows, refresh, replace: setRows } = useCollection(readLogs)
+  const { rows, refresh, replace: setRows } = useCollection(readAlertLogs)
   const [scope, setScope] = useState<"all" | "failed" | "ok">("all")
   const [loading, reload] = useDialogSave()
   const [retryingId, retry] = usePendingAction<number | null>(null)
-  const [confirmPurge, setConfirmPurge] = useState(false)
+  const [confirmPurge, setConfirmPurge] = useState<{ id: number; oldest: number; revision: string; count: number } | null>(null)
   const [purging, purge] = useDialogSave()
 
   const all = rows ?? []
-  const visible: AlertLogItem[] = scope === "all" ? all : []
+  const visible: LogEntry[] = scope === "all" ? all : []
   let okCount = 0
   for (const row of all) {
     const ok = DELIVERED.has(row.status)
@@ -35,23 +33,23 @@ export function AlertLogsPanel() {
     if (scope !== "all" && ok === (scope === "ok")) visible.push(row)
   }
 
-  const retryEntry = (id: number) => retry(id, async () => {
-    await api(`/notify-logs/${id}/retry`, { method: "POST", body: "{}" })
-    savedNotice("已重新投递该告警通知", refresh)
-  })
+  const retryEntry = (entry: LogEntry) => retry(entry.id, async () => {
+    await retryAlertLog(entry)
+    savedNotice("已重新投递该告警通知")
+  }, { onSettled: refresh })
   const purgeLogs = () => purge(async () => {
-    await api("/notify-logs", { method: "DELETE" })
-    savedNotice("已清空告警投递日志")
-    setConfirmPurge(false)
-    setRows([])
-  })
+    if (!confirmPurge) return
+    await clearAlertLogs(confirmPurge)
+    setRows(rows => rows?.filter(entry => entry.revision !== confirmPurge.revision || entry.id > confirmPurge.id || entry.id < confirmPurge.oldest) ?? null)
+    savedNotice("已清理确认范围内的告警投递日志")
+  }, { onSettled: () => { setConfirmPurge(null); void refresh() } })
 
   return stack({},
     <Flow wrap split>
       <Segments label="按投递结果筛选" value={scope} onPick={setScope} options={[{ key: "all", label: `全部 (${all.length})` }, { key: "failed", label: `失败 (${all.length - okCount})` }, { key: "ok", label: `成功 (${okCount})` }]} />
       <Flow>
         <Button size="sm" variant="outline" disabled={loading} onClick={() => reload(refresh)}><RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> 刷新</Button>
-        <Button size="sm" variant="outline" disabled={!all.length} onClick={() => setConfirmPurge(true)}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
+        <Button size="sm" variant="outline" disabled={!all.length || loading || purging || retryingId !== null} onClick={() => setConfirmPurge({ id: all[0].id, oldest: all[all.length - 1].id, revision: all[0].revision, count: all.length })}><Trash2 className="size-3.5 text-destructive" /> 清空日志</Button>
       </Flow>
     </Flow>,
     <audit.Table actions empty={!visible.length && (all.length ? "当前筛选条件下没有日志" : "暂无告警投递记录")}>
@@ -69,9 +67,9 @@ export function AlertLogsPanel() {
           </>,
         }, entry.route_recorded !== true
           ? <span className="text-xs text-muted-foreground" title="无法核实原接收方，旧日志仅供查看">仅供查看</span>
-          : <Button size="xs" variant={ok ? "ghost" : "outline"} disabled={retryingId !== null} onClick={() => retryEntry(entry.id)}><RotateCcw className={`size-3 ${retryingId === entry.id ? "animate-spin" : ""}`} />{retryingId === entry.id ? "重试中" : "重试投递"}</Button>)
+          : <Button size="xs" variant={ok ? "ghost" : "outline"} disabled={retryingId !== null || !!confirmPurge} onClick={() => retryEntry(entry)}><RotateCcw className={`size-3 ${retryingId === entry.id ? "animate-spin" : ""}`} />{retryingId === entry.id ? "重试中" : "重试投递"}</Button>)
       })}
     </audit.Table>,
-    confirmPurge && <ConfirmDialog title="清空全部告警投递审计日志？" description="历史投递记录将被清空，不影响已配置的通知通道与告警规则。" confirmLabel="确认清空" busy={purging} onClose={() => setConfirmPurge(false)} onConfirm={purgeLogs} />,
+    confirmPurge && <ConfirmDialog title="清空已加载的告警投递日志？" description={`将删除全部筛选分类中已加载的 ${confirmPurge.count} 条历史记录。此后新增的投递记录会保留。`} confirmLabel="确认清空" busy={purging} onClose={() => setConfirmPurge(null)} onConfirm={purgeLogs} />,
   )
 }

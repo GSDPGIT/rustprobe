@@ -518,6 +518,56 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    clear_is_bounded_to_visible_records_of_an_oversized_restored_log {
+        let app = App::isolated();
+        app.db.execute_for_test("WITH RECURSIVE seed(n) AS
+            (VALUES(1) UNION ALL SELECT n+1 FROM seed WHERE n < 503)
+            INSERT INTO alert_log(id, created_at, event) SELECT n*3, n, 'old' FROM seed");
+        let shown = app.db.alert_logs(500)?;
+        assert_eq!(shown.len(), 500);
+        purge_history(&app, shown.last().unwrap().id, shown[0].id, &log_revision(&app)).unwrap();
+        let remaining = app.db.alert_logs(500)?;
+        assert_eq!(remaining.iter().map(|row| row.id).collect::<Vec<_>>(), [9, 6, 3]);
+    }
+
+    clearing_confirmed_history_keeps_deliveries_arriving_after_the_list {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        let record = |title: &str| log_attempt(&app, &target, &Note::test(title.into()), &Ok(200));
+        record("first");
+        record("second");
+        let through = app.db.alert_logs(500)?[0].id;
+        let rev = log_revision(&app);
+        record("late");
+        purge_history(&app, 1, through, &rev).unwrap();
+        let rows = app.db.alert_logs(500)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "late");
+        assert!(purge_history(&app, 1, through, &rev).is_err());
+        assert!(purge_history(&app, 1, i64::MAX, &rev).is_err());
+        assert!(purge_history(&app, 0, rows[0].id, &rev).is_err());
+        assert_eq!(app.db.alert_logs(1)?[0].message, "late");
+    }
+
+    restored_database_invalidates_log_actions_even_when_ids_overlap {
+        let app = App::isolated();
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        let target = legacy_targets(&app).pop().unwrap();
+        log_attempt(&app, &target, &Note::test("fixture".into()), &Ok(200));
+        let rev = log_revision(&app);
+        app.db.bump_restore_epoch();
+        let other_hub = log_revision(&App::isolated());
+        for old in ["", &rev, &other_hub] {
+            assert!(prepare_reviewed_retry(&app, 1, old).is_err());
+            assert!(purge_history(&app, 1, 1, old).is_err());
+        }
+        let current = log_revision(&app);
+        assert!(prepare_reviewed_retry(&app, 1, &current).is_ok());
+        purge_history(&app, 1, 1, &current).unwrap();
+        assert!(app.db.alert_logs(1)?.is_empty());
+    }
+
     concurrent_manual_retries_share_one_slot_per_hub_and_log_entry {
         let app = App::isolated();
         let other = App::isolated();
@@ -549,7 +599,7 @@ scenarios!(@group paused {
         let target = legacy_targets(&app).pop().unwrap();
         log_attempt(&app, &target, &Note::test("first".into()), &Ok(200));
         let original = app.db.alert_logs(1)?[0].id;
-        app.db.clear_alert_logs()?;
+        purge_history(&app, original, original, &log_revision(&app)).unwrap();
         log_attempt(&app, &target, &Note::test("second".into()), &Ok(200));
         assert!(prepare_retry(&app, original).is_err());
         assert!(app.db.alert_logs(1)?[0].id > original);
@@ -806,19 +856,57 @@ pub async fn digest_test(Admin(app): Admin) -> ApiResult {
     Ok(send_direct_batch(&app, &targets, &note, NO_TARGETS, reply::ok).await)
 }
 
-pub async fn list_logs(Admin(app): Admin) -> Response {
-    reply::field("logs", db_blocking(|| app.db.alert_logs(500)))
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct LogAction {
+    revision: String,
+    oldest: i64,
+    through: i64,
 }
 
-pub async fn clear_logs(Admin(app): Admin) -> Response {
-    reply::acknowledge(db_blocking(|| app.db.clear_alert_logs()))
+pub async fn list_logs(Admin(app): Admin) -> ApiResult {
+    let revision = log_revision(&app);
+    let logs = db_blocking(|| app.db.alert_logs(500)).map_err(fail)?;
+    if revision != log_revision(&app) {
+        return Err(stale_history());
+    }
+    Ok(Json(json!({ "logs": logs, "revision": revision })).into_response())
 }
 
-pub async fn retry_log((Admin(app), Path(id)): AdminPath) -> ApiResult {
+fn log_revision(app: &App) -> String {
+    format!("{:016x}-{}", app.alert_log_instance, app.db.restore_epoch())
+}
+
+fn stale_history() -> Response {
+    answer(StatusCode::CONFLICT, "告警日志已变化，请刷新后重新确认")
+}
+
+fn purge_history(app: &App, oldest: i64, through: i64, revision: &str) -> ApiResult<()> {
+    let epoch = app.db.restore_epoch();
+    if revision != log_revision(app)
+        || !db_blocking(|| app.db.clear_alert_logs_in(oldest, through, epoch)).map_err(fail)? {
+        return Err(stale_history());
+    }
+    Ok(())
+}
+
+fn prepare_reviewed_retry<'a>(app: &'a App, id: i64, revision: &str) -> ApiResult<(RetryLease<'a>, Target, Note)> {
+    if revision != log_revision(app) { return Err(stale_history()) }
+    let job = prepare_retry(app, id)?;
+    if revision != log_revision(app) { return Err(stale_history()) }
+    Ok(job)
+}
+
+pub async fn clear_logs(Admin(app): Admin, Query(action): Query<LogAction>) -> ApiResult {
+    purge_history(&app, action.oldest, action.through, &action.revision)?;
+    Ok(reply::ok())
+}
+
+pub async fn retry_log((Admin(app), Path(id)): AdminPath, Query(action): Query<LogAction>) -> ApiResult {
     // A disconnected HTTP client must not release the log entry while the
     // provider may still be accepting the request. Finish recording the result.
     tokio::spawn(async move {
-        let (_lease, target, note) = prepare_retry(&app, id)?;
+        let (_lease, target, note) = prepare_reviewed_retry(&app, id, &action.revision)?;
         Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
     }).await.map_err(fail)?
 }
