@@ -43,7 +43,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/layout"
           "$RUNNER_TEMP/layout/bin/pip" install --disable-pip-version-check playwright==1.55.0
-          export RP_CHROMIUM="$(command -v google-chrome)"
+          "$RUNNER_TEMP/layout/bin/python" -m playwright install --only-shell chromium
           "$RUNNER_TEMP/layout/bin/python" scripts/layout-check.py
 
       - name: Build & test admin panel (web-admin)

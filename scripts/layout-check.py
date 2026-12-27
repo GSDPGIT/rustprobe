@@ -1,6 +1,5 @@
 """Check built dashboard layouts with only the browser-local preview backend."""
 import json
-import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -185,7 +184,7 @@ def main():
     errors = []
     assert "/index.html" in ASSETS and len(set(LAYOUTS)) == len(LAYOUTS) >= 19
     with sync_playwright() as engine:
-        browser = engine.chromium.launch(executable_path=os.getenv("RP_CHROMIUM"), headless=True)
+        browser = engine.chromium.launch(headless=True)
         for count in (100, 500):
             page = fixture(browser, count, errors)
             check_window(page, count)
