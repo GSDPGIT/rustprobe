@@ -518,6 +518,31 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    concurrent_manual_retries_share_one_slot_per_hub_and_log_entry {
+        let app = App::isolated();
+        let other = App::isolated();
+        for hub in [&app, &other] {
+            hub.db.set("notify_webhook_url", "https://example.invalid/a")?;
+            let target = legacy_targets(hub).pop().unwrap();
+            for title in ["first", "second"] {
+                log_attempt(hub, &target, &Note::test(title.into()), &Ok(200));
+            }
+        }
+        let in_flight = prepare_retry(&app, 1).unwrap();
+        assert!(prepare_retry(&app, 2).is_ok());
+        assert!(prepare_retry(&other, 1).is_ok());
+        for _ in 0..32 {
+            let duplicate = prepare_retry(&app, 1);
+            assert_eq!(duplicate.err().map(|e| e.status()), Some(StatusCode::CONFLICT));
+        }
+        drop(in_flight);
+        assert!(prepare_retry(&app, 1).is_ok());
+        app.db.set("notify_webhook_url", "")?;
+        assert!(prepare_retry(&app, 1).is_err());
+        app.db.set("notify_webhook_url", "https://example.invalid/a")?;
+        assert!(prepare_retry(&app, 1).is_ok());
+    }
+
     stale_retry_after_clear_cannot_select_an_unrelated_new_log {
         let app = App::isolated();
         app.db.set("notify_webhook_url", "https://example.invalid/a")?;
@@ -790,11 +815,27 @@ pub async fn clear_logs(Admin(app): Admin) -> Response {
 }
 
 pub async fn retry_log((Admin(app), Path(id)): AdminPath) -> ApiResult {
-    let (target, note) = prepare_retry(&app, id)?;
-    Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
+    // A disconnected HTTP client must not release the log entry while the
+    // provider may still be accepting the request. Finish recording the result.
+    tokio::spawn(async move {
+        let (_lease, target, note) = prepare_retry(&app, id)?;
+        Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
+    }).await.map_err(fail)?
 }
 
-fn prepare_retry(app: &App, id: i64) -> ApiResult<(Target, Note)> {
+struct RetryLease<'a>(&'a App, i64);
+
+impl Drop for RetryLease<'_> {
+    fn drop(&mut self) {
+        crate::db::lock(&self.0.active_alert_retries).remove(&self.1);
+    }
+}
+
+fn prepare_retry(app: &App, id: i64) -> ApiResult<(RetryLease<'_>, Target, Note)> {
+    if !crate::db::lock(&app.active_alert_retries).insert(id) {
+        return Err(answer(StatusCode::CONFLICT, "此条告警正在重试，请等待投递结果"));
+    }
+    let lease = RetryLease(app, id);
     let logged = db_blocking(|| app.db.alert_log(id));
     let row = reply::required(logged, StatusCode::NOT_FOUND, "告警记录不存在")?;
     if row.route_tag.is_empty() {
@@ -806,7 +847,7 @@ fn prepare_retry(app: &App, id: i64) -> ApiResult<(Target, Note)> {
     if target.route_tag(app) != row.route_tag {
         return Err(answer(StatusCode::CONFLICT, "原通道的投递配置或分组已改变，已停止重试"));
     }
-    Ok((target, note))
+    Ok((lease, target, note))
 }
 
 // A retry reuses one already scoped log body. Never re-route it through
