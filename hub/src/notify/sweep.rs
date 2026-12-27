@@ -312,7 +312,11 @@ fn pack_note<'a>(
     suffix: &'static str,
     entries: impl IntoIterator<Item = (&'a str, &'a str, String)>,
 ) -> Option<Note> {
-    let rows: Rows<'_> = entries.into_iter().collect();
+    // Use the same group labels as the global filter and single-node emit.
+    // Normalize before building both the summary and the per-channel rows.
+    let rows: Rows<'_> = entries.into_iter()
+        .map(|(name, group, detail)| (name, group.trim(), detail))
+        .collect();
     let first = rows.first()?.1;
     let mut note = format_note(event, icon, suffix, rows.iter().map(|(n, g, d)| (*n, *g, d.as_str())))?;
     if rows.iter().any(|(_, g, _)| !g.eq_ignore_ascii_case(first)) {
@@ -1754,6 +1758,27 @@ scenarios! {
             assert!(select().is_err());
         }
 
+        stored_group_whitespace_does_not_drop_a_committed_outage_or_recovery {
+            let host = mk_node(&app, "edge", true, START);
+            app.db.execute_for_test("UPDATE node SET group_name = ' East ' WHERE name = 'edge'");
+            app.db.set("notify_groups", "east,west")?;
+            app.db.create_notify_channel(&NotifyChannelInput {
+                name: "east-only".into(), kind: "webhook".into(), target: "https://example.invalid".into(),
+                enabled: true, groups: "EAST".into(), ..Default::default()
+            })?;
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            for (dt, event) in [(180, "offline"), (300, "online")] {
+                if event == "online" { online(&app, host); }
+                let notes = sweep(dt)?;
+                assert_eq!(notes.len(), 1);
+                let plan = crate::notify::channels::deliveries(&app, &Arc::new(notes.into_iter().next().unwrap()));
+                assert_eq!(plan.len(), 1, "{event} passed the global filter but missed the matching channel");
+                assert_eq!((plan[0].1.node.as_str(), plan[0].1.event), ("edge", event));
+            }
+        }
+
         equivalent_channel_groups_share_only_the_current_delivery {
             for i in 0..32 {
                 let filter = if i % 2 == 0 { "east, west" } else { "WEST,East,east" };
@@ -1764,7 +1789,7 @@ scenarios! {
                 })?;
             }
             for msg in ["first", "next"] {
-                let rows = [("hidden", "south", "other".into()), ("n1", "west", msg.into()), ("n2", "east", msg.into())];
+                let rows = [("hidden", "south", "other".into()), ("n1", " west", msg.into()), ("n2", "east ", msg.into())];
                 let note = Arc::new(pack_note("offline", "🔴", "离线", rows).unwrap());
                 let plan = crate::notify::channels::deliveries(&app, &note);
                 assert_eq!(plan.len(), 32);
