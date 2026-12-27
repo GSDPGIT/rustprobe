@@ -43,6 +43,10 @@ export function selectTopStripChecks(checks: PublicPushCheck[]): PublicPushCheck
   })
 }
 
+export function checkDetailRoute(check: Pick<PublicPushCheck, "node_id" | "id">) {
+  return check.node_id !== null && check.node_id > 0 ? [check.node_id, "e2e", check.id] as const : null
+}
+
 /**
  * Global top key-link / proxy handshake status strip (Item 2).
  * Rendered in normal document flow right above `<Summary>` — NEVER fixed/floating.
@@ -52,7 +56,7 @@ export function LinkHealthStrip({
   onOpenNode,
 }: {
   checks: PublicPushCheck[]
-  onOpenNode: (nodeId: number, tab?: "e2e") => void
+  onOpenNode: (nodeId: number, tab: "e2e", checkId: number) => void
 }) {
   const hoverKey = useHoverKey()
   const hoveredId = hoverKey.key
@@ -72,11 +76,11 @@ export function LinkHealthStrip({
         {visible.map((m, idx) => {
           const st = checkStatus(m, isEn, isJa)
           const clockText = formatPushClock(m.last_push_at)
-          const clickable = m.node_id !== null && m.node_id > 0
+          const destination = checkDetailRoute(m)
 
           const pillClass = cn(
             "flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 text-[11px] leading-none",
-            clickable && "transition-all hover:ring-1 hover:ring-brand/40", st.badgeClass,
+            destination && "transition-all hover:ring-1 hover:ring-brand/40", st.badgeClass,
           )
           const pillContent = (
             <>
@@ -84,7 +88,7 @@ export function LinkHealthStrip({
               <span className="min-w-0 truncate font-medium text-foreground">{m.name}</span>
               <span className="tnum shrink-0 font-semibold">{st.text}</span>
               {clockText && <span className="tnum hidden shrink-0 text-[10px] text-muted-foreground sm:inline">{clockText}<span className="hidden xl:inline">{isEn ? "" : " 更新"}</span></span>}
-              {clickable && (
+              {destination && (
                 <IconChevronRight className="size-3 shrink-0 text-muted-foreground opacity-70" />
               )}
             </>
@@ -104,8 +108,8 @@ export function LinkHealthStrip({
               onPointerEnter={hoverKey.enter(m.id)}
               onPointerLeave={hoverKey.leaveIf(m.id)}
             >
-              {clickable
-                ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(m.node_id!, "e2e")} className={pillClass}>{pillContent}</Action>
+              {destination
+                ? <Action aria-label={`${m.name} ${st.text}`} onClick={() => onOpenNode(...destination)} className={pillClass}>{pillContent}</Action>
                 : <div className={pillClass}>{pillContent}</div>}
 
               {hoveredId === m.id && (

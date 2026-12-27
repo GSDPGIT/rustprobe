@@ -1,5 +1,5 @@
 import { useTimeRange } from "@/components/TimeRange"
-import { useSeries, useEffect, useMemo, useState } from "@/lib/lifetime"
+import { useSeries, useMemo, useState } from "@/lib/lifetime"
 import { Box, EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, flow, sectionStack, stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@/lib/fleetClient"
@@ -19,6 +19,12 @@ function tabs<K extends number | string>(choices: TabChoice<K>[], active: K, pic
 }
 
 export type DetailTab = "all" | "system" | "ping" | "e2e"
+export type DetailSelection = { tab: DetailTab; checkId: number | null }
+
+export function selectPushTarget<T extends { id: number }>(checks: readonly T[], selectedId: number | null): T | null {
+  return checks.find(check => check.id === selectedId) ?? checks[0] ?? null
+}
+
 const fmtMs = (v: number | null) => (v !== null && Number.isFinite(v) ? `${Math.round(v)} ms` : "—")
 
 const E2EKpiTile = ({ label, value, valueClass }: { label: string; value: string; valueClass?: string }) => (
@@ -28,9 +34,9 @@ const E2EKpiTile = ({ label, value, valueClass }: { label: string; value: string
   </Box>
 )
 
-function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; hours: number; refreshSeq: number }) {
-  const [selectedId, setSelectedId] = useState<number>(() => checks[0]?.id ?? 0)
-  const target = useMemo(() => checks.find((m) => m.id === selectedId) ?? checks[0] ?? null, [checks, selectedId])
+function E2EPanel({ checks, hours, refreshSeq, checkId, onCheckChange }: { checks: PublicPushCheck[]; hours: number; refreshSeq: number; checkId: number | null; onCheckChange: (id: number) => void }) {
+  const [defaultId] = useState(() => checks[0]?.id ?? null)
+  const target = useMemo(() => selectPushTarget(checks, checkId ?? defaultId), [checks, checkId, defaultId])
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
   const { data: rows, loading, err } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
   const summary = useMemo(() => summarizePushSamples(rows, target), [rows, target])
@@ -49,7 +55,7 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"><IconActivity className="size-4 text-brand" />端到端服务响应监控 (E2E)</span>
         {target.chain && <span className="inline-flex items-center rounded-md border border-brand/25 bg-brand/[0.06] px-2 py-0.5 text-[11px] font-medium text-brand">{target.chain}</span>}
       </Flow>
-      {checks.length > 1 && tabs(checks.map(c => ({ key: c.id, label: c.name })), target.id, setSelectedId, true)}
+      {checks.length > 1 && tabs(checks.map(c => ({ key: c.id, label: c.name })), target.id, onCheckChange, true)}
     </Flow>,
     <Tiles gap={2.5} className="tnum sm:grid-cols-4">
       <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
@@ -67,20 +73,15 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
   )
 }
 
-export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDays, memTotal, swapTotal, diskTotal, nodePushChecks, initialTab }: {
-  nodeId: number; historyDays: number; memTotal: number; swapTotal: number; diskTotal: number; nodePushChecks: PublicPushCheck[]; initialTab?: DetailTab
+export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDays, memTotal, swapTotal, diskTotal, nodePushChecks, selection, onSelectionChange }: {
+  nodeId: number; historyDays: number; memTotal: number; swapTotal: number; diskTotal: number; nodePushChecks: PublicPushCheck[]; selection: DetailSelection; onSelectionChange: (next: DetailSelection) => void
 }) {
   const ranges = useMemo(() => windows(Math.max(historyDays, 1)), [historyDays])
   const { hours, picker: timeChoices } = useTimeRange(ranges)
-  const [tab, setTab] = useState<DetailTab>(() => initialTab === "e2e" && nodePushChecks.length > 0 ? "e2e" : initialTab && initialTab !== "e2e" ? initialTab : "all")
+  const tab = selection.tab === "e2e" && !nodePushChecks.length ? "all" : selection.tab
+  const setTab = (next: DetailTab) => onSelectionChange({ ...selection, tab: next })
   const [reloadTick, setReloadTick] = useState(0), [showExtended, setShowExtended] = useState(true)
   const [syncTs, setSyncTs] = useState<number | null>(null), [zoomRange, setZoomRange] = useState<[number, number] | null>(null), [connectGaps, setConnectGaps] = useState(false)
-
-  useEffect(function syncInitialTab() {
-    if (initialTab === "e2e" && nodePushChecks.length > 0) setTab("e2e")
-    else if (initialTab && initialTab !== "e2e") setTab(initialTab)
-  }, [initialTab, nodeId, nodePushChecks.length])
-  useEffect(() => { if (tab === "e2e" && !nodePushChecks.length) setTab("all") }, [tab, nodePushChecks.length])
 
   const seriesKind = tab === "system" ? "metrics" : tab === "ping" ? "ping" : "all"
   const reqKey = `${nodeId}/${hours}/${seriesKind}/${reloadTick}`
@@ -94,7 +95,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
   ]
   const refresh = () => setReloadTick((n) => n + 1)
 
-  const e2e = nodePushChecks.length > 0 && <E2EPanel checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} />
+  const e2e = nodePushChecks.length > 0 && <E2EPanel key={nodeId} checks={nodePushChecks} hours={hours} refreshSeq={reloadTick} checkId={selection.checkId} onCheckChange={checkId => onSelectionChange({ ...selection, checkId })} />
   return sectionStack({ space: 3.5, className: "pt-1" },
     <Flow wrap split gap={2.5} className="surface px-4 py-2.5">
       {tabs(tabItems, tab, setTab)}

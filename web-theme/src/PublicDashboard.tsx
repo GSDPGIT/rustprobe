@@ -18,8 +18,8 @@ import { useFleetReturn } from "@/lib/useFleetReturn"
 import { SkinDrawerPanel } from "@/components/shell/SkinDrawer"
 import { AppHeader, DemoBannerPill, SiteFooter, SystemBanners } from "@/components/shell/HeaderAndBanners"
 import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/shell/FleetToolbar"
+import type { DetailSelection, DetailTab } from "@/components/detail/HistoryPane"
 
-type DetailTab = "all" | "system" | "ping" | "e2e"
 const useNodeDetail = lazyWidget(() => import("@/components/NodeWorkspace"))
 const useSecondary = lazyWidget(() => import("@/components/ViewOutlet"))
 const useMapView = lazyWidget(() => import("@/components/WorldMap"))
@@ -35,20 +35,38 @@ export function readStatusSlug(pathname = location.pathname, doc: Pick<Document,
 }
 
 function currentRoute() {
-  const id = location.pathname.match(/^\/node\/(\d+)/)?.[1]
-  return { slug: readStatusSlug(), id: id ? Number(id) : null }
+  const match = location.pathname.match(/^\/node\/(\d+)/)?.[1]
+  const id = match ? Number(match) : null
+  return { slug: readStatusSlug(), id, selection: readDetailSelection(id, history.state) }
 }
 
-function useDashboardRoute() {
-  const [{ slug, id }, navigate] = useState(currentRoute)
+export function readDetailSelection(id: number | null, state: { rustprobeDetail?: { nodeId?: unknown; tab?: unknown; checkId?: unknown } } | null): DetailSelection {
+  const saved = state?.rustprobeDetail
+  if (id === null || saved?.nodeId !== id) return { tab: "all", checkId: null }
+  const { tab, checkId } = saved
+  return {
+    tab: tab === "system" || tab === "ping" || tab === "e2e" ? tab : "all",
+    checkId: typeof checkId === "number" && Number.isSafeInteger(checkId) ? checkId : null,
+  }
+}
+
+export function useDashboardRoute() {
+  const [{ slug, id, selection }, navigate] = useState(currentRoute)
   useOnMount(() => onWindow("popstate", () => navigate(currentRoute())))
-  const nav = useCallback((next: number | null) => {
+  const nav = useCallback((next: number | null, tab: DetailTab = "all", checkId: number | null = null) => {
     const url = next === null ? "/" : `/node/${next}`
-    if (location.pathname !== url) history.pushState({}, "", url)
-    navigate(route => route.id === next ? route : { ...route, id: next })
+    const state = next === null ? {} : { rustprobeDetail: { nodeId: next, tab, checkId } }
+    if (location.pathname !== url) history.pushState(state, "", url)
+    navigate(route => ({ ...route, id: next, selection: readDetailSelection(next, state) }))
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior })
   }, [navigate])
-  return [slug, id, nav] as const
+  // Switching charts updates this entry without adding extra Back steps.
+  const setSelection = useCallback((next: DetailSelection) => {
+    if (id === null) return
+    history.replaceState({ ...history.state, rustprobeDetail: { nodeId: id, ...next } }, "")
+    navigate(route => route.id === id ? { ...route, selection: next } : route)
+  }, [id, navigate])
+  return [slug, id, nav, selection, setSelection] as const
 }
 
 export { readPref, savePref } from "@/components/shell/appearance"
@@ -111,7 +129,7 @@ export const App = () => {
   const demoMode = useMemo(() => isDemoShowcaseHost(), [])
   const [hideDemoPill, setHideDemoPill] = useState(false)
   const [themePref, setThemePref, isDark] = useThemePreference()
-  const [slug, nodeId, navNode] = useDashboardRoute()
+  const [slug, nodeId, openNode, detailSelection, setDetailSelection] = useDashboardRoute()
   const [StatusView] = useStatus(!!slug)
   const [{ me, meErr }, updateViewer] = useState({ me: null as MeResponse | null, meErr: "" })
   const [cfg, setCfg] = useState<ThemeConfig | null>(null)
@@ -141,7 +159,6 @@ export const App = () => {
   }, [cfg?.custom_css])
 
   const fxMeta = useLiveRates()
-  const [tab, setTab] = useState<DetailTab>("all")
   const [probes, setProbes] = useState<FocusProbesMap>({})
   const [pushes, setPushes] = useState<PublicPushCheck[]>([])
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -150,7 +167,6 @@ export const App = () => {
   const [DetailView, warmDetail] = useNodeDetail(nodeId !== null)
   const [ShareView, warmShare] = useShare()
 
-  const openNode = useCallback((id: number | null, nextTab: DetailTab = "all") => { setTab(nextTab); navNode(id) }, [navNode])
   const { openFromList, goHome } = useFleetReturn(nodeId, openNode)
   const openShare = useCallback((target: Node | null) => {
     setShareNode(target)
@@ -326,13 +342,13 @@ export const App = () => {
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => setMutedInc(incKey)} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) setMutedNotice(cfg.notice) }} />
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><Skeleton height="h-20" /><Skeleton height="h-80" /></Stack>
-              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} initialTab={tab} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)
+              : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} selection={detailSelection} onSelectionChange={setDetailSelection} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)
               : <EmptyPanel size="large">{t("nodeNotFound")}<Action onClick={() => openNode(null)} className="ml-2 text-brand underline">{t("backToFleet")}</Action></EmptyPanel>
           ) : !nodes || !cfg ? (
             <Columns gap={3.5} className="lg:grid-cols-3 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} height="h-64" />)}</Columns>
           ) : (
             <>
-              <LinkHealthStrip checks={pushes} onOpenNode={(id, t) => openNode(id, t ?? "e2e")} />
+              <LinkHealthStrip checks={pushes} onOpenNode={openNode} />
               {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
               <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={chooseSort} sortAsc={asc} onToggleSortAsc={() => chooseSort(sortBy)} showBilling={cfg.show_billing} />
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>

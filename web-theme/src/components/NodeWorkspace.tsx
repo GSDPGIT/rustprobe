@@ -8,7 +8,7 @@ import { Meter } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
 import { liveMetrics, baseOf, bytes, cpuName, cycle, FOREVER, money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
-import { NodeHistoryPane, type DetailTab } from "./detail/HistoryPane"
+import { NodeHistoryPane, type DetailSelection, type DetailTab } from "./detail/HistoryPane"
 import { DetailedUptimeStrip, hasHomelabTelemetry, hasNetSecurityTelemetry, HomelabAndSecurityGrid, RouteUnlockGrid, ServiceAndHardwarePanels } from "./detail/TelemetryPanels"
 
 export { hasHomelabTelemetry, hasNetSecurityTelemetry, type DetailTab }
@@ -28,8 +28,8 @@ const StatMini = ({ label, value, level }: { label: string; value: string; level
   </Box>
 )
 
-export default function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; initialTab?: DetailTab; onBack: () => void; onShare: (node: Node) => void }) {
-  const { node, historyDays, showBilling, targetCurrency, publicPushChecks, initialTab, onBack, onShare } = p
+export default function NodeDetail(p: { node: Node; historyDays: number; showBilling: boolean; targetCurrency: TargetCurrency; publicPushChecks?: PublicPushCheck[]; selection: DetailSelection; onSelectionChange: (next: DetailSelection) => void; onBack: () => void; onShare: (node: Node) => void }) {
+  const { node, historyDays, showBilling, targetCurrency, publicPushChecks, selection, onSelectionChange, onBack, onShare } = p
   const { t } = useI18n()
   useLiveRates()
 
@@ -108,6 +108,6 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
     <HomelabAndSecurityGrid node={node} />,
     <RouteUnlockGrid node={node} />,
     <ServiceAndHardwarePanels node={node} />,
-    <NodeHistoryPane nodeId={node.id} historyDays={historyDays} memTotal={node.mem_total} swapTotal={node.swap_total} diskTotal={node.disk_total} nodePushChecks={nodePushes} initialTab={initialTab} />,
+    <NodeHistoryPane nodeId={node.id} historyDays={historyDays} memTotal={node.mem_total} swapTotal={node.swap_total} diskTotal={node.disk_total} nodePushChecks={nodePushes} selection={selection} onSelectionChange={onSelectionChange} />,
   )
 }
