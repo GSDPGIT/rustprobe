@@ -247,8 +247,11 @@ export async function fetchPushCheckHistory(id: number, hours: number): Promise<
 }
 
 const SPEED_SERIES_CAP = 60
+const POLL_MS = 5000
 type Throughput = { rx: number; tx: number }
 export const speedHistory = new Map<string | null, Throughput[]>()
+export const speedSeriesKey = (mode: "region" | "group", name: string | null) =>
+  name === null ? null : `${mode}:${name}`
 
 export function sample(nodes: Node[]): void {
   const sums = new Map<string | null, Throughput>()
@@ -263,8 +266,8 @@ export function sample(nodes: Node[]): void {
     const rx = online && metrics ? metrics.net_rx : 0
     const tx = online && metrics ? metrics.net_tx : 0
     accumulate(null, rx, tx)
-    accumulate(group ?? "", rx, tx)
-    accumulate(`__region:${cc === "UK" ? "GB" : cc}`, rx, tx)
+    accumulate(speedSeriesKey("group", group ?? ""), rx, tx)
+    accumulate(speedSeriesKey("region", cc === "UK" ? "GB" : cc), rx, tx)
   }
   for (const k of speedHistory.keys()) if (!sums.has(k)) speedHistory.delete(k)
   for (const [k, point] of sums) {
@@ -307,7 +310,7 @@ export function useNodes(enabled = true) {
       pollTimer: null as ReturnType<typeof setInterval> | null,
       retryTimer: null as ReturnType<typeof setTimeout> | null,
       backoffStep: 0,
-      hadGap: false,
+      lastSampleAt: null as number | null,
       latest: null as Node[] | null,
       epoch: 0,
       liveStream: false,
@@ -338,12 +341,13 @@ export function useNodes(enabled = true) {
     const commitSnapshot = (merged: { nodes: Node[]; incidents?: Incident[] }) => {
       state.latest = merged.nodes
       const viewList = !merged.nodes.length && demo.isDemoShowcaseHost() ? demo.buildDemoPreviewNodes() : merged.nodes
-      if (state.hadGap) {
-        speedHistory.clear()
-        state.hadGap = false
-      }
-      sample(viewList)
       const lastSyncedAt = Date.now()
+      // Sparklines space samples uniformly. Do not draw a line across a
+      // long outage, a clock rollback, or a new foreground session.
+      const elapsed = state.lastSampleAt === null ? Infinity : lastSyncedAt - state.lastSampleAt
+      if (elapsed < 0 || elapsed > 2 * POLL_MS) speedHistory.clear()
+      state.lastSampleAt = lastSyncedAt
+      sample(viewList)
       update(prev => ({
         nodes: viewList, incidents: merged.incidents ?? prev.incidents,
         lastSyncedAt, syncDegraded: false, error: null, closed: false,
@@ -396,7 +400,7 @@ export function useNodes(enabled = true) {
     }
 
     const ensurePolling = () => {
-      state.pollTimer ??= setInterval(pollSnapshot, 5000)
+      state.pollTimer ??= setInterval(pollSnapshot, POLL_MS)
     }
 
     const cancelRetry = () => {
@@ -467,7 +471,7 @@ export function useNodes(enabled = true) {
 
     const begin = () => {
       state.backoffStep = 0
-      state.hadGap = true
+      state.lastSampleAt = null
       void pollSnapshot()
       openStream()
       return suspend

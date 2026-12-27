@@ -44,6 +44,32 @@ async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promis
 
 const snapshot = (online: boolean) => ({ nodes: [{ id: 1, online }, { id: 2, online: true }] })
 
+it("keeps 500-node histories bounded over one simulated hour and starts a new trace after a three-minute outage", () =>
+  withPolling(async (nodes, incidents) => {
+    const fleet = { nodes: Array.from({ length: 500 }, (_, i) => ({
+      id: i + 1, online: true, country: i % 2 ? "GB" : "UK", group: String(i % 10),
+    })) }
+    // At entry the initial request and first five-second timer have fired.
+    nodes[0](fleet)
+    incidents[0]({ incidents: [] })
+    await vi.advanceTimersByTimeAsync(1)
+    for (let tick = 1; tick <= 720; tick++) {
+      if (tick > 1) await vi.advanceTimersByTimeAsync(4999)
+      const down = tick >= 360 && tick < 396
+      nodes[tick](down ? new Error("offline") : fleet)
+      incidents[tick](down ? new Error("offline") : { incidents: [] })
+      await vi.advanceTimersByTimeAsync(1)
+      if (tick === 395) expect(view.syncDegraded).toBe(true)
+      if (tick === 396) expect(speedHistory.get(null)).toHaveLength(1)
+    }
+    expect(nodes).toHaveLength(721)
+    expect(incidents).toHaveLength(721)
+    expect(view.nodes).toHaveLength(500)
+    expect(view.syncDegraded).toBe(false)
+    expect(speedHistory.size).toBe(12)
+    for (const history of speedHistory.values()) expect(history).toHaveLength(60)
+  }))
+
 it("requires a fresh baseline after the stream worker fails and ignores its queued messages", async () => {
   const workers: FakeWorker[] = [], sockets: FakeSocket[] = []
   class FakeWorker {

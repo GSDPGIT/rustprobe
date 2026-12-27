@@ -2,7 +2,7 @@ import { lazyWidget, poll, useSearchText, useShortcut, useOnMount, useCallback, 
 import { onWindow, whileVisible } from "../../web-shared/viewport"
 import { Box, EmptyPanel, Skeleton, Action, Flow, Columns, Stack, Tracks, sectionStack, stack } from "@/components/Layout"
 import type { CSSProperties } from "preact"
-import { api, bucketBy, displayOrder, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
+import { api, bucketBy, displayOrder, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, speedSeriesKey, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
 import { hoverHistory, resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
@@ -349,7 +349,7 @@ export const App = () => {
           ) : (
             <>
               <LinkHealthStrip checks={pushes} onOpenNode={openNode} />
-              {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={grpMode === "region" ? (okReg === null ? null : `__region:${okReg}`) : okGrp} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
+              {cfg.show_summary && <FleetOverview nodes={scopedNodes} group={speedSeriesKey(grpMode, selection)} layout={activeLayout} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} />}
               <FleetToolbar totalCount={ordered.length} groupMode={grpMode} onGroupModeChange={setGrpMode} groups={groups} validGroup={okGrp} onSelectGroup={setGrp} regionEntries={regionEntries} validRegion={okReg} onSelectRegion={setReg} query={query} onQueryChange={setQuery} searchInputRef={searchEl} statusFilter={stFilter} onStatusFilterChange={setStFilter} activeView={view} sortBy={sortBy} onSortByChange={chooseSort} sortAsc={asc} onToggleSortAsc={() => chooseSort(sortBy)} showBilling={cfg.show_billing} />
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>

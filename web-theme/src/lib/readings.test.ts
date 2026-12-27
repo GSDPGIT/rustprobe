@@ -9,7 +9,7 @@ import { hasHomelabTelemetry, hasNetSecurityTelemetry } from "../components/Node
 import { formatIncidentTimestamp, incidentSeverityMeta, incidentStatusMeta } from "../components/StatusPage"
 import themeManifest from "../../theme.json"
 import type { NodeDelta, WsFrame } from "./wsMerge"
-import { applyWsFrame, groupsOf, incidentBody, isIncidentActive, normalizeFocusProbes, safeNodes, sample, speedHistory, type Incident, type Node } from "./fleetClient"
+import { applyWsFrame, groupsOf, incidentBody, isIncidentActive, normalizeFocusProbes, safeNodes, sample, speedHistory, speedSeriesKey, type Incident, type Node } from "./fleetClient"
 import { axisBytes, axisTop, clampZoomRange, computeSeriesStats, despike, inferIntervalSec, percentile, quarters, RATE_FLOOR, rateAxis, timeTicks, windows, withGaps } from "./plotScales"
 import { DEFAULT_CONFIG, getStudioSkin, hasAnyHoverSection, isStudioSkin, isValidWallpaperUrl, LAYOUTS, LEGACY_SKIN_MAP, MAX_CUSTOM_CSS_LEN, normalizeConfig, PALETTES_BY_LAYOUT, sanitizeCustomCss, STUDIO_SKINS, type LayoutId, type LegacyLayoutId, type PaletteId, type PlaceholderColor, type SkinId } from "./appearanceSchema"
 import { applyRatesPayload, baseOf, bytes, compactBytes, convertCurrency, countryDisplayName, cpuName, cycle, cycleMonths, deployed, escapeCsvCell, fleetBilling, fleetParts, getRatesMeta, isInMaintenance, money, monthUsage, monthlyCost, muteRemainingText, osName, pair, percent, powerHoursText, remainingValue, shortMoney, sinceSeen, splitRemarks, trafficResetCountdown, uptime } from "./readings"
@@ -140,6 +140,18 @@ function sampleHost(changes: Partial<Metrics>, fields: Partial<Node>) {
 describe("api safety, fleet status and theme config validation", () => {
   const host = { group: "亚太", last_seen: 10, last_seen_ago: 90 }
 
+  it("does not double count a user group named like a region key", () => {
+    const previous = new Map(speedHistory)
+    speedHistory.clear()
+    try {
+      sample([sampleHost({}, { group: "__region:GB", country: "UK" })])
+      expect(speedHistory.size).toBe(3)
+      expect(speedHistory.has(speedSeriesKey("region", "GB"))).toBe(true)
+      expect(speedHistory.has(speedSeriesKey("group", "__region:GB"))).toBe(true)
+      for (const samples of speedHistory.values()) expect(samples.at(-1)).toEqual({ rx: 500, tx: 200 })
+    } finally { speedHistory.clear(); previous.forEach((points, key) => speedHistory.set(key, points)) }
+  })
+
   it.each([{ cpu: Number.NaN }, { net_tx: -1 }, { mem_used: Infinity }])(
     "isolates malformed node metrics and tracks per-group speed history: %j",
     invalid => {
@@ -151,7 +163,7 @@ describe("api safety, fleet status and theme config validation", () => {
       speedHistory.clear()
       try {
         sample([good])
-        expect(speedHistory.get(host.group)?.at(-1)?.rx).toBe(500)
+        expect(speedHistory.get(speedSeriesKey("group", host.group))?.at(-1)?.rx).toBe(500)
       } finally { speedHistory.clear(); history.forEach((points, key) => speedHistory.set(key, points)) }
       expect(sinceSeen(good)).toBe(90)
       expect(deployed(good)).toBe(true)
