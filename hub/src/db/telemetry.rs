@@ -587,14 +587,34 @@ impl Db {
             let clock = now.timestamp();
             let days = Coverage::prepare(&edges, clock, &restarts);
             let mut coverage = conn.prepare_cached(
-                "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?2 AND ts < ?3
+                "SELECT ts, minutes FROM metric_hour WHERE node_id = ?1 AND ts >= ?5 AND ts < ?3
                  UNION ALL
                  SELECT ts, 1 FROM metric WHERE node_id = ?1 AND ts >= MAX(?2, ?3) AND ts <= ?4",
             )?;
+            let mut chunk = conn.prepare_cached(
+                "SELECT data FROM metric_chunk WHERE node_id = ?1 AND hour_ts = ?2 AND samples = ?3",
+            )?;
             read_rows(conn, "SELECT id, created_at, last_seen FROM node", [], |node| {
                 let id = node.get(0)?;
-                let samples = coverage.query([id, edges[0], mark, clock])?;
-                days.summarize(samples, mark, node.get(1)?, node.get(2)?).map(|sla| (id, sla))
+                // Include the UTC hour straddling the start of the first civil day.
+                let samples = coverage.query([id, edges[0], mark, clock, hour_start(edges[0])])?;
+                let detail = |hour, count| {
+                    let mut rows = chunk.query([id, hour, count])?;
+                    if let Some(row) = rows.next()? {
+                        let verified = row.get_ref(0)?.as_blob().ok()
+                            .and_then(|blob| verify_metric_chunk(hour, count, blob).ok());
+                        if let Some(samples) = verified {
+                            return Ok(Some(samples.into_iter().map(|sample| sample.ts).collect()));
+                        }
+                    }
+                    // An invalid chunk prevents compaction, so raw rows may still exist.
+                    let mut raw = conn.prepare_cached(
+                        "SELECT ts FROM metric WHERE node_id = ?1 AND ts >= ?2 AND ts < ?2 + 3600 LIMIT 60",
+                    )?;
+                    let times = raw.query_map([id, hour], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+                    Ok((times.len() as i64 == count).then_some(times))
+                };
+                days.summarize(samples, mark, node.get(1)?, node.get(2)?, detail).map(|sla| (id, sla))
             })
         })
     }
@@ -604,6 +624,7 @@ impl Db {
 // restart exemptions and rollup watermark. Only the first day can be partial.
 struct Coverage<'a> {
     edges: &'a [i64; 31],
+    split_hours: Vec<i64>,
     days: [(i64, i64); 30],
     restarts: &'a [(i64, i64)],
 }
@@ -614,7 +635,9 @@ impl<'a> Coverage<'a> {
             let end = edges[i + 1].min(now);
             (end, Self::expected(restarts, edges[i], end))
         });
-        Self { edges, days, restarts }
+        let split_hours = edges.iter().copied()
+            .filter(|&edge| hour_start(edge) != edge).map(hour_start).collect();
+        Self { edges, split_hours, days, restarts }
     }
 
     fn expected(restarts: &[(i64, i64)], start: i64, end: i64) -> i64 {
@@ -623,15 +646,17 @@ impl<'a> Coverage<'a> {
         ((end - start) / 60).max(1) - (exempt + 59) / 60
     }
 
-    fn summarize(&self, mut rows: rusqlite::Rows<'_>, mark: i64, created: i64, seen: i64) -> rusqlite::Result<NodeSla> {
+    fn summarize(
+        &self, mut rows: rusqlite::Rows<'_>, mark: i64, created: i64, seen: i64,
+        mut detail: impl FnMut(i64, i64) -> rusqlite::Result<Option<Vec<i64>>>,
+    ) -> rusqlite::Result<NodeSla> {
         let mut minutes = [0_i64; 30];
         let mut earliest = None;
         let mut day = 0;
-        while let Some(row) = rows.next()? {
-            let ts = row.get::<_, i64>(0)?;
-            let count = row.get::<_, i64>(1)?;
+        let mut add = |ts: i64, count: i64, rolled: bool| {
+            if ts < self.edges[0] { return; }
             if earliest.is_none_or(|(start, _)| ts < start) {
-                earliest = Some((ts, count));
+                earliest = Some((ts, rolled.then_some(count)));
             }
             // Reuse the current day for consecutive samples without assuming SQL order.
             if ts < self.edges[day] || day == minutes.len() || ts >= self.edges[day + 1] {
@@ -640,11 +665,32 @@ impl<'a> Coverage<'a> {
             if let Some(n) = minutes.get_mut(day) {
                 *n += count.max(0);
             }
+        };
+        while let Some(row) = rows.next()? {
+            let ts = row.get::<_, i64>(0)?;
+            let count = row.get::<_, i64>(1)?;
+            let rolled = ts < mark;
+            if rolled && self.split_hours.binary_search(&ts).is_ok() {
+                // Only complete hours have a known sample in every minute.
+                // Sparse hours need the original timestamps, even after compaction.
+                if count == 60 {
+                    for minute in 0..60 { add(ts + minute * 60, 1, false); }
+                    continue;
+                }
+                if (1..60).contains(&count) {
+                    if let Some(times) = detail(ts, count)? {
+                        for minute in times { add(minute, 1, false); }
+                        continue;
+                    }
+                }
+                // When detail has expired, retain the legacy hour attribution.
+            }
+            add(ts, count, rolled);
         }
         let first = match earliest {
             None if seen <= 0 => return Ok((None, None)),
             _ if created > 0 && created < self.edges[0] => self.edges[0],
-            Some((hour, count)) if hour < mark => {
+            Some((hour, Some(count))) => {
                 let until = if seen > hour { seen.min(hour + 3600) } else { hour + 3600 };
                 (until - count.clamp(1, 60) * 60).max(hour)
             }
@@ -763,6 +809,63 @@ scenarios! {
     }
 
     @check(db = crate::db::Db::open(":memory:")?) {
+        full_hour_keeps_daily_sla_across_fractional_midnight {
+            let zone = Zone::parse("Asia/Kathmandu").unwrap();
+            let now = "2026-12-12T21:00:00Z".parse::<DateTime<Utc>>()?;
+            let start = now.timestamp() - 3 * 3600;
+            let node = db.seed_node("midnight", false, "midnight");
+            db.conn().execute("UPDATE node SET created_at = ?1, last_seen = ?1 + 3600 WHERE id = ?2", [start, node])?;
+            // UTC 18:00 to 19:00 covers 23:45 to 00:45 in Kathmandu.
+            for minute in 0..60 {
+                db.insert_metric(node, &MetricSample { ts: start + minute * 60, ..Default::default() })?;
+            }
+            let live = db.sla_summary(now, &zone)?[&node];
+            assert_eq!(live.0, Some(33.33));
+            assert_eq!(&live.1.unwrap()[28..], &[100, 27]);
+            let later = now + chrono::Duration::days(29);
+            let first_day = db.sla_summary(later, &zone)?[&node];
+            assert_eq!(first_day.1.unwrap()[0], 3);
+            db.roll_up(now.timestamp(), 30)?;
+            assert_eq!(db.sla_summary(now, &zone)?[&node], live);
+            assert_eq!(db.compact_chunks(now.timestamp(), 7200)?, 60);
+            db.conn().execute("DELETE FROM metric_chunk WHERE node_id = ?1", [node])?;
+            assert_eq!(db.sla_summary(now, &zone)?[&node], live);
+            assert_eq!(db.sla_summary(later, &zone)?[&node], first_day);
+        }
+
+        sparse_hour_uses_recorded_minutes_on_each_side_of_local_midnight {
+            let zone = Zone::parse("Asia/Kolkata").unwrap();
+            let now = "2026-12-12T21:00:00Z".parse::<DateTime<Utc>>()?;
+            let start = now.timestamp() - 3 * 3600;
+            let node = db.seed_node("sparse", false, "sparse");
+            db.conn().execute("UPDATE node SET created_at = ?1, last_seen = ?1 + 3600 WHERE id = ?2", [start, node])?;
+            for minute in [10, 30, 31, 50] {
+                db.insert_metric(node, &MetricSample { ts: start + minute * 60, ..Default::default() })?;
+            }
+            let live = db.sla_summary(now, &zone)?[&node];
+            assert_eq!(&live.1.unwrap()[28..], &[5, 2]);
+            let later = now + chrono::Duration::days(29);
+            let first_day = db.sla_summary(later, &zone)?[&node];
+            db.roll_up(now.timestamp(), 30)?;
+            assert_eq!(db.compact_chunks(now.timestamp(), 7200)?, 4);
+            assert_eq!(db.sla_summary(now, &zone)?[&node], live);
+            assert_eq!(db.sla_summary(later, &zone)?[&node], first_day);
+
+            db.conn().execute("UPDATE metric_chunk SET data = X'00'", [])?;
+            let damaged = db.sla_summary(now, &zone)?;
+            assert_eq!(damaged[&node].0, Some(0.8));
+            db.conn().execute("UPDATE metric_chunk SET data = 'bad'", [])?;
+            assert_eq!(db.sla_summary(now, &zone)?, damaged);
+            db.conn().execute("DELETE FROM metric_chunk", [])?;
+            assert_eq!(db.sla_summary(now, &zone)?, damaged);
+            for minute in [10, 30, 31] {
+                db.insert_metric(node, &MetricSample { ts: start + minute * 60, ..Default::default() })?;
+            }
+            assert_eq!(db.sla_summary(now, &zone)?, damaged);
+            db.insert_metric(node, &MetricSample { ts: start + 50 * 60, ..Default::default() })?;
+            assert_eq!(db.sla_summary(now, &zone)?[&node], live);
+        }
+
         rollup_compaction_and_chunked_metric_queries_stay_consistent {
             let node = db.seed_node("tsdb", false, "tok-tsdb");
             let hour = 1_770_000_000 - (1_770_000_000 % 3_600);
