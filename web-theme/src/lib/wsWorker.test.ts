@@ -44,7 +44,51 @@ it("keeps the REST seed until a live baseline and discards later seeds", async (
     await vi.waitFor(() => expect(worker.postMessage).toHaveBeenLastCalledWith({
       type: "frame", source: "stream", epoch: 2, nodes: [live[0], live[1], live[3]],
     }))
+
+    for (const [i, broken] of ["{", '{"type":"delta","ts":55,"upserts":[null]}'].entries()) {
+      const epoch = i + 3
+      send({ cmd: "disconnect", epoch })
+      const data = (data: string) => send({ cmd: "ingest", epoch, data })
+      worker.postMessage.mockClear()
+      data(JSON.stringify({ type: "snapshot", nodes: live }))
+      data(broken)
+      data('{"type":"delta","ts":56,"removed":[1]}')
+      await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledTimes(2))
+      expect(worker.postMessage).toHaveBeenLastCalledWith({ type: "gap", epoch })
+    }
+
+    // Worker-owned sockets use the same recovery path. A decode already
+    // queued for a closed socket cannot invalidate its replacement.
+    const sockets: LocalSocket[] = []
+    class LocalSocket {
+      static OPEN = 1
+      readyState = 1
+      onmessage!: (event: { data: string }) => void
+      constructor() { sockets.push(this) }
+      close() { this.readyState = 3 }
+    }
+    vi.stubGlobal("WebSocket", LocalSocket)
+    const connect = (epoch: number) => {
+      send({ cmd: "disconnect", epoch })
+      send({ cmd: "connect", epoch, url: "wss://example.invalid" })
+      const socket = sockets.at(-1)!
+      socket.onmessage({ data: JSON.stringify({ type: "snapshot", nodes: live }) })
+      return socket
+    }
+    const first = connect(5)
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ epoch: 5 })))
+    first.onmessage({ data: "{" })
+    worker.postMessage.mockClear()
+    const second = connect(6)
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledTimes(1))
+    expect(worker.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ type: "frame", epoch: 6 }))
+    second.onmessage({ data: "{" })
+    second.onmessage({ data: '{"type":"delta","ts":60,"removed":[2]}' })
+    await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledTimes(2))
+    expect(worker.postMessage).toHaveBeenLastCalledWith({ type: "gap", epoch: 6 })
+    expect(sockets.map(socket => socket.readyState)).toEqual([3, 3])
   } finally {
+    worker.onmessage?.({ data: { cmd: "disconnect", epoch: 7 } })
     vi.unstubAllGlobals()
   }
 })

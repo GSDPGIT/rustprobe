@@ -44,6 +44,51 @@ async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promis
 
 const snapshot = (online: boolean) => ({ nodes: [{ id: 1, online }, { id: 2, online: true }] })
 
+it.each([
+  "{",
+  JSON.stringify({ type: "delta", ts: 20, upserts: {} }),
+  JSON.stringify({ type: "delta", ts: 20, removed: ["1"] }),
+  JSON.stringify({ type: "delta", ts: 20, incidents: {} }),
+  JSON.stringify({ type: "delta", ts: 20, upserts: [{ id: 1, node: { id: 2 } }] }),
+  JSON.stringify({ type: "snapshot", nodes: null }),
+])("stops applying deltas after a lost live update and restores the baseline: %s", async broken => {
+  const sockets: LocalSocket[] = []
+  class LocalSocket {
+    static OPEN = 1
+    readyState = 1
+    onmessage!: (event: { data: string }) => void
+    constructor() { sockets.push(this) }
+    close() { this.readyState = 3 }
+  }
+  await withPolling(async nodes => {
+    const [socket] = sockets
+    const received = socket.onmessage
+    received({ data: JSON.stringify({ type: "snapshot", ...snapshot(true) }) })
+    await vi.advanceTimersByTimeAsync(1)
+    const before = view.lastSyncedAt
+    received({ data: broken })
+    const delta = { data: JSON.stringify({ type: "delta", ts: 21, removed: [1] }) }
+    received(delta)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.nodes?.map(n => n.id)).toEqual([1, 2])
+    expect(view.syncDegraded).toBe(true)
+    expect(view.lastSyncedAt).toBe(before)
+    expect(socket.readyState).toBe(3)
+    expect(nodes).toHaveLength(2)
+    nodes[1](snapshot(false))
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(sockets).toHaveLength(2)
+    sockets[1].onmessage(delta)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.nodes?.[0].online).toBe(false)
+    sockets[1].onmessage({ data: JSON.stringify({ type: "snapshot", ...snapshot(true) }) })
+    sockets[1].onmessage(delta)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.nodes?.map(n => n.id)).toEqual([2])
+    expect(view.syncDegraded).toBe(false)
+  }, () => vi.stubGlobal("WebSocket", LocalSocket))
+})
+
 it("keeps 500-node histories bounded over one simulated hour and starts a new trace after a three-minute outage", () =>
   withPolling(async (nodes, incidents) => {
     const fleet = { nodes: Array.from({ length: 500 }, (_, i) => ({

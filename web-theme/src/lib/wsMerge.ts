@@ -62,7 +62,15 @@ export const WS_QUERY = typeof DecompressionStream === "function" ? "?delta=1&gz
 export function isStreamFrame(payload: unknown, seeded: boolean): payload is WsFrame {
   if (!payload || typeof payload !== "object") return false
   const rec = payload as Record<string, unknown>
-  if (rec.type === "delta") return seeded && Number.isFinite(rec.ts)
+  if (rec.type === "delta") {
+    return seeded && Number.isFinite(rec.ts)
+      && (rec.incidents === undefined || Array.isArray(rec.incidents))
+      && (rec.removed === undefined || (Array.isArray(rec.removed) && rec.removed.every(Number.isFinite)))
+      && (rec.upserts === undefined || (Array.isArray(rec.upserts) && rec.upserts.every(patch =>
+        Number.isFinite(patch?.id) && (patch.node === undefined
+          ? typeof patch.online === "boolean"
+          : patch.node?.id === patch.id))))
+  }
   return (rec.type === "snapshot" || rec.type === undefined) && Array.isArray(rec.nodes)
     && rec.nodes.every(node => Number.isFinite(node?.id))
 }
@@ -190,9 +198,9 @@ type WireData = Parameters<typeof frameText>[0]
 
 // Both the worker and the fallback reader must decode blobs in arrival order.
 // A delayed decode must never update a replacement socket.
-export function frameReader(onDrop?: (cause: unknown) => void) {
+export function frameReader() {
   let pending = Promise.resolve()
-  return (data: WireData, apply: (frame: unknown) => void) => {
+  return (data: WireData, apply: (frame: unknown) => void, onDrop?: (cause: unknown) => void) => {
     pending = pending.then(async () => apply(JSON.parse(await frameText(data))))
       .catch(cause => { onDrop?.(cause) })
     return pending

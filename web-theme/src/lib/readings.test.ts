@@ -205,10 +205,10 @@ describe("api safety, fleet status and theme config validation", () => {
 
   it("keeps ordered frame delivery after a malformed message", async () => {
     const seen: unknown[] = []
-    const read = frameReader(() => { seen.push("dropped") })
+    const read = frameReader()
     const receive = (frame: unknown) => { seen.push(frame) }
     read("1", receive)
-    read("{", receive)
+    read("{", receive, () => { seen.push("dropped") })
     await read("2", receive)
     expect(seen).toEqual([1, "dropped", 2])
   })

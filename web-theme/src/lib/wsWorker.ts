@@ -10,12 +10,13 @@ type WorkerEvent =
   | { type: "changes"; size: number; updates: [number, Node][]; incidents?: Incident[] }
   | { type: "frame"; source: "stream" | "seed"; nodes: Node[]; incidents?: Incident[] }
   | { type: "silent" }
+  | { type: "gap" }
   | { type: "close"; everOpened: boolean }
 export type WorkerMsg = WorkerEvent & { epoch: number }
 
 let socket: ReturnType<typeof watchStream> | undefined
 let currentNodes: Node[] | null = null
-const read = frameReader()
+let read = frameReader()
 let streamCurrent = false
 const session = { generation: 0, epoch: 0 }
 
@@ -25,19 +26,20 @@ function post(msg: WorkerEvent) {
 
 function closeSocket() {
   session.generation++
+  read = frameReader()
   streamCurrent = false
   socket?.dispose()
   socket = undefined
 }
 
 function emitMerged(rawFrame: unknown, source: "stream" | "seed") {
-  if (source === "seed" ? streamCurrent : !isStreamFrame(rawFrame, streamCurrent)) return false
+  if (source === "seed" && streamCurrent) return false
+  if (!isStreamFrame(rawFrame, streamCurrent)) return false
   const previous = currentNodes
   const merged = applyWsFrame(previous, rawFrame)
   currentNodes = merged.nodes
   if (source === "stream") streamCurrent = true
-  const delta = source === "stream" && previous?.length === currentNodes.length
-    && isStreamFrame(rawFrame, true) && rawFrame.type === "delta"
+  const delta = rawFrame.type === "delta" && previous?.length === currentNodes.length
   const updates = delta && previous ? sparse(previous, currentNodes) : null
   post(updates
     ? { type: "changes", size: currentNodes.length, updates, incidents: merged.incidents }
@@ -58,10 +60,17 @@ function sparse(before: Node[], after: Node[]) {
 // A decode may finish after the page changed transport or reconnected.
 function ingest(chunk: Parameters<typeof read>[0], fromSocket = false) {
   const { generation } = session
+  const current = () => session.generation === generation && (!fromSocket || socket?.online())
+  const lost = () => {
+    if (!current() || !streamCurrent) return
+    closeSocket()
+    post({ type: "gap" })
+  }
   return read(chunk, frame => {
-    if (session.generation !== generation || (fromSocket && !socket?.online())) return
-    if (emitMerged(frame, "stream") && fromSocket) socket?.arm()
-  })
+    if (!current()) return
+    if (!emitMerged(frame, "stream")) return lost()
+    if (fromSocket) socket?.arm()
+  }, lost)
 }
 
 self.onmessage = (e: MessageEvent<WorkerCmd & { epoch: number }>) => {

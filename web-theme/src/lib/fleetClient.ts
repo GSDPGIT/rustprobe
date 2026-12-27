@@ -422,17 +422,19 @@ export function useNodes(enabled = true) {
     const openMainSocket = () => {
       state.ws?.dispose()
       state.ws = undefined
-      const read = frames.frameReader(cause => console.warn("live frame dropped:", cause))
+      const read = frames.frameReader()
       try {
         const stream = frames.watchStream(wsUrl, {
           silent: onSilence,
           data(chunk) {
+            const current = () => state.ws === stream && stream.online()
+            if (!current()) return
             if (state.worker) sendWorker({ cmd: "ingest", data: chunk })
             else read(chunk, frame => {
-              if (state.ws === stream && stream.online() && frames.isStreamFrame(frame, state.liveStream)) {
-                acceptStream(frames.applyWsFrame(state.latest, frame))
-              }
-            })
+              if (!current()) return
+              if (!frames.isStreamFrame(frame, state.liveStream)) return onGap()
+              acceptStream(frames.applyWsFrame(state.latest, frame))
+            }, () => { if (current()) onGap() })
           },
           closed() {
             if (state.ws !== stream) return
@@ -469,6 +471,17 @@ export function useNodes(enabled = true) {
       cancelRetry()
     }
 
+    // A later heartbeat cannot replay an omitted removal or metadata change.
+    // Retire queued frames, refresh via REST and wait for a new WS snapshot.
+    function onGap() {
+      if (!state.liveStream) return
+      suspend()
+      markDegraded(new Error("实时数据不完整，正在重新同步…"))
+      ensurePolling()
+      void pollSnapshot()
+      queueReconnect()
+    }
+
     const begin = () => {
       state.backoffStep = 0
       state.lastSampleAt = null
@@ -499,6 +512,8 @@ export function useNodes(enabled = true) {
           } else if (msg.type === "frame") {
             if (msg.source === "stream") acceptStream(msg)
             else if (!state.liveStream) commitSnapshot(msg)
+          } else if (msg.type === "gap") {
+            onGap()
           } else if (msg.type === "silent") {
             onSilence()
           } else if (msg.type === "close") {
