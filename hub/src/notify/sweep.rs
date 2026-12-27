@@ -251,7 +251,7 @@ pub(super) struct MixedBatch {
 }
 
 impl MixedBatch {
-    pub(super) fn scoped(&self, event: &'static str, groups: &[&str]) -> Option<Note> {
+    pub(super) fn scoped(&self, event: &'static str, groups: &[String]) -> Option<Note> {
         let entries = self.rows.iter().filter(|(_, group, _)| {
             groups.iter().any(|allowed| allowed.eq_ignore_ascii_case(group))
         }).map(|(name, group, detail)| (name.as_str(), group.as_str(), detail.as_str()));
@@ -269,7 +269,15 @@ fn pack_note<'a>(
     let first = rows.first()?.1;
     let mut note = format_note(event, icon, suffix, rows.iter().map(|(n, g, d)| (*n, *g, d.as_str())))?;
     if rows.iter().any(|(_, g, _)| !g.eq_ignore_ascii_case(first)) {
-        let rows = rows.into_iter().map(|(n, g, d)| (n.to_owned(), g.to_owned(), d)).collect();
+        // The node field and omitted count use all rows. No group selector
+        // can display a detail beyond that group's own first page.
+        let mut listed = HashMap::new();
+        let rows = rows.into_iter().map(|(name, group, detail)| {
+            let count = listed.entry(group).or_insert(0usize);
+            *count += 1;
+            let shown = if *count <= MAX_LISTED_ITEMS { detail } else { String::new() };
+            (name.to_owned(), group.to_owned(), shown)
+        }).collect();
         note.batch = Some(Arc::new(MixedBatch { icon, suffix, rows }));
     }
     Some(note)
@@ -1324,7 +1332,47 @@ scenarios! {
         }
     }
 
+    @check {
+        large_mixed_batches_keep_only_details_that_can_appear {
+            let names = (0..1_000).map(|i| format!("node-{i:04}")).collect::<Vec<_>>();
+            let rows = names.iter().enumerate().map(|(i, n)| {
+                (n.as_str(), if i % 2 == 0 { "east" } else { "west" }, "d".repeat(512))
+            });
+            let note = pack_note("service", "🔴", "服务异常", rows).unwrap();
+            let batch = note.batch.as_ref().unwrap();
+            let retained = batch.rows.iter().map(|(_, _, detail)| detail.capacity()).sum::<usize>();
+            assert_eq!(retained, 2 * MAX_LISTED_ITEMS * 512);
+            for (group, first, last) in [("east", "node-0000", "node-0998"), ("west", "node-0001", "node-0999")] {
+                let scoped = batch.scoped(note.event, &[group.into()]).unwrap();
+                assert!(scoped.node.starts_with(first) && scoped.node.ends_with(last));
+                assert_eq!(scoped.title, "🔴 500 台节点服务异常");
+                assert_eq!(scoped.message.matches(&"d".repeat(512)).count(), MAX_LISTED_ITEMS);
+                assert!(scoped.message.ends_with("另外 480 台"));
+            }
+        }
+    }
+
     @check(app = App::isolated()) {
+        equivalent_channel_groups_share_only_the_current_delivery {
+            for i in 0..32 {
+                let filter = if i % 2 == 0 { "east, west" } else { "WEST,East,east" };
+                app.db.create_notify_channel(&NotifyChannelInput {
+                    name: format!("alert-{i}"), kind: "webhook".into(), target: "http://127.0.0.1:9/".into(),
+                    secret: String::new(), clear_secret: false, groups: filter.into(),
+                    events: "offline".into(), enabled: true,
+                })?;
+            }
+            for msg in ["first", "next"] {
+                let rows = [("hidden", "south", "other".into()), ("n1", "west", msg.into()), ("n2", "east", msg.into())];
+                let note = Arc::new(pack_note("offline", "🔴", "离线", rows).unwrap());
+                let plan = crate::notify::channels::deliveries(&app, &note);
+                assert_eq!(plan.len(), 32);
+                assert_eq!(plan[0].1.node, "n1, n2");
+                assert_eq!(plan[0].1.message, format!("n1 · {msg}\nn2 · {msg}"));
+                assert!(plan.iter().all(|(_, n)| Arc::ptr_eq(n, &plan[0].1)));
+            }
+        }
+
         each_channel_receives_its_own_node_rows_before_summary_truncation {
             arm(&app);
             for (name, groups, events) in [

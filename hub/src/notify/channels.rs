@@ -397,12 +397,19 @@ pub(super) fn resolve_targets(app: &App, note: &Note) -> Vec<Target> {
 }
 
 pub(super) fn deliveries(app: &App, note: &Arc<Note>) -> Vec<(Target, Arc<Note>)> {
+    // Only the immutable alert body is shared. Credentials, templates,
+    // delivery attempts and logs are still specific to each target.
+    let mut scoped = std::collections::HashMap::new();
     matched_targets(app, note).into_iter().filter_map(|(target, filter)| {
         if let Some(batch) = &note.batch {
-            let groups = crate::csv_items(&filter).collect::<Vec<_>>();
+            let mut groups = crate::csv_items(&filter).map(str::to_ascii_lowercase).collect::<Vec<_>>();
             if !groups.is_empty() {
-                let scoped = batch.scoped(note.event, &groups)?.at(note.time);
-                return Some((target, Arc::new(scoped)));
+                groups.sort_unstable();
+                groups.dedup();
+                let body = scoped.entry(groups).or_insert_with_key(|groups| {
+                    batch.scoped(note.event, groups).map(|n| Arc::new(n.at(note.time)))
+                });
+                return Some((target, Arc::clone(body.as_ref()?)));
             }
         }
         Some((target, Arc::clone(note)))
