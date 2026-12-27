@@ -115,13 +115,20 @@ impl NodeWatch {
         let grace = cycle.policy.notify_grace * 60;
         self.present = true;
         let node = sample.host;
+        // Removing a host from the policy retires its in-memory incidents,
+        // even while all delivery channels are temporarily unavailable.
+        if !sample.monitored() {
+            self.absent = None;
+            self.returned = None;
+            self.health = None;
+        }
         if sample.connected {
             if self.absent.take().is_some_and(|gap| steady - gap.start >= grace) {
                 self.returned = Some(steady);
             }
             return if node.down_since > 0 { Reachability::Recovered } else { Reachability::Unchanged };
         }
-        if !sample.visible() || node.last_seen == 0 {
+        if !node.notify || !sample.visible() || node.last_seen == 0 {
             self.absent = None;
         } else {
             // A complete connection may fit between two polls. A changed
@@ -213,10 +220,15 @@ struct NodeWatch {
     health: Option<Box<Health>>,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ItemKind { Service, Container, Homelab }
+
+type Cooldowns = HashMap<(i64, ItemKind, String), i64>;
+
 struct WatchState {
     nodes: HashMap<i64, NodeWatch>,
     cert_days_sent: HashMap<i64, CertNotice>,
-    cooldowns: HashMap<(i64, String), i64>,
+    cooldowns: Cooldowns,
     reachability_err: Recurring,
     traffic_err: Recurring,
 }
@@ -248,6 +260,7 @@ struct Sample<'a> {
 }
 
 impl Sample<'_> {
+    fn monitored(&self) -> bool { self.host.notify && self.scope != Scope::Outside }
     fn visible(&self) -> bool { self.scope == Scope::Visible }
     fn eligible(&self) -> bool { self.host.notify && self.visible() && self.connected }
 }
@@ -706,8 +719,14 @@ fn run_sweep(app: &App, st: &mut WatchState, now: i64, steady: i64) -> AnyResult
     }
     // Use the persistent watch index as this sweep's membership set.
     st.nodes.retain(|_, watch| std::mem::take(&mut watch.present));
-    st.cooldowns.retain(|(id, _), ts| {
-        st.nodes.contains_key(id) && (0..ITEM_COOLDOWN_SECS).contains(&steady.saturating_sub(*ts))
+    st.cooldowns.retain(|(id, kind, _), ts| {
+        let enabled = match kind {
+            ItemKind::Service => cycle.policy.notify_service,
+            ItemKind::Container => cycle.policy.notify_container,
+            ItemKind::Homelab => cycle.policy.notify_homelab,
+        };
+        enabled && st.nodes.get(id).is_some_and(|watch| watch.health.is_some())
+            && (0..ITEM_COOLDOWN_SECS).contains(&steady.saturating_sub(*ts))
     });
     let mut emitted = Vec::new();
     changes.append_to(&mut emitted, ("offline", "🔴", "离线"), ("online", "恢复在线"));
@@ -863,7 +882,7 @@ fn disk_usage(rep: &Report, fallback: i64, limit: i64) -> Option<(f64, Option<&s
 struct ItemSweep<'a, 'state> {
     host: &'a Node,
     sampled_at: i64,
-    cooldowns: &'state mut HashMap<(i64, String), i64>,
+    cooldowns: &'state mut Cooldowns,
 }
 
 impl<'a> ItemSweep<'a, '_> {
@@ -871,19 +890,19 @@ impl<'a> ItemSweep<'a, '_> {
         &mut self, seen: &mut Failures, changes: &mut Changes<'a>,
         key: &str, fault: bool, describe: impl FnOnce(bool) -> String,
     ) {
-        if let Some(failed) = self.transition(seen, "h", key, fault) {
+        if let Some(failed) = self.transition(seen, ItemKind::Homelab, key, fault) {
             changes.record(self.host, failed, describe(failed));
         }
     }
 
     // Record even a suppressed failure. Recovery is independent of cooldown,
     // and a continuing failure must not re-fire when the cooldown expires.
-    fn transition(&mut self, active: &mut Failures, kind: &str, key: &str, failed: bool) -> Option<bool> {
+    fn transition(&mut self, active: &mut Failures, kind: ItemKind, key: &str, failed: bool) -> Option<bool> {
         if !failed {
             return active.0.remove(key).map(|_| false);
         }
         active.mark(key).then_some(())?;
-        let item = (self.host.id, format!("{kind}:{key}"));
+        let item = (self.host.id, kind, key.to_owned());
         // run_sweep prunes expired and future timestamps before checking items.
         match self.cooldowns.entry(item) {
             std::collections::hash_map::Entry::Occupied(_) => Option::None,
@@ -900,10 +919,6 @@ impl NodeWatch {
     // Removing a node from the policy forgets its health history.
     fn active_health(&mut self, cycle: &Cycle<'_>, sample: &Sample<'_>, gauges: &[Threshold<'_>]) -> Option<&mut Health> {
         let policy = &cycle.policy;
-        if cycle.is_armed && (!sample.host.notify || sample.scope == Scope::Outside) {
-            self.health = Option::None;
-            return Option::None;
-        }
         let active = cycle.is_armed && sample.eligible();
         let state = match active {
             true => self.health.get_or_insert_with(Box::default),
@@ -1000,7 +1015,7 @@ impl Cycle<'_> {
             let mut items = ItemSweep { host: node, sampled_at: steady, cooldowns: &mut st.cooldowns };
             if let Some(list) = rep.containers().filter(|_| policy.notify_container) {
                 health.containers.inventory(list, |seen, c| {
-                    if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, "c", &c.name, true).is_some() {
+                    if !c.name.is_empty() && container_unhealthy(c) && items.transition(seen, ItemKind::Container, &c.name, true).is_some() {
                         let msg = match c.status.as_str() {
                             "" => format!("容器 {} 异常（{}）", c.name, c.state),
                             status => format!("容器 {} 异常（{} · {status}）", c.name, c.state),
@@ -1021,7 +1036,7 @@ impl Cycle<'_> {
                 health.services.inventory(list, |down, svc| {
                     let key = if svc.target.is_empty() { &svc.name } else { &svc.target };
                     if !key.is_empty() {
-                        if let Some(failed) = items.transition(down, "s", key, !svc.ok) {
+                        if let Some(failed) = items.transition(down, ItemKind::Service, key, !svc.ok) {
                             let label = match (svc.name.is_empty(), svc.kind.is_empty()) {
                                 (true, _) => std::borrow::Cow::Borrowed(key.as_str()),
                                 (_, true) => std::borrow::Cow::Borrowed(svc.name.as_str()),
@@ -1392,6 +1407,56 @@ scenarios! {
             assert_eq!(observe(210, json!({"cpu": 5}))?[0].event, "cpu_ok");
         }
 
+        retiring_health_during_a_channel_outage_cannot_generate_stale_recoveries {
+            for by_group in [false, true] {
+                let (app, id) = fixture("retired", &["notify_cpu"]);
+                let mut observe = samples(&app, id, START);
+                let high = json!({"cpu":95, "services":[{"name":"queue","ok":false}]});
+                assert_eq!(observe(0, high.clone())?[0].event, "service");
+                assert!(observe(30, high.clone())?.is_empty());
+                assert_eq!(observe(60, high.clone())?[0].event, "cpu");
+                app.db.set("notify_webhook_url", "")?;
+                let select = |enabled| -> AnyResult<()> {
+                    if by_group {
+                        app.db.set("notify_groups", if enabled { "" } else { "other" })?;
+                    } else {
+                        app.db.update_node(id, &NodePatch { notify: Some(enabled), ..Default::default() })?;
+                    }
+                    Ok(())
+                };
+                select(false)?;
+                assert!(observe(90, high)?.is_empty());
+                select(true)?;
+                arm(&app);
+                let back = observe(120, json!({"cpu":5,"services":[{"name":"queue","ok":true}]}))?;
+                assert!(back.is_empty(), "retired incidents recovered: {:?}", back.iter().map(|n| n.event).collect::<Vec<_>>());
+            }
+        }
+
+        reenabled_policy_does_not_suppress_the_first_new_incident {
+            for rule in ["node", "group", "services"] {
+                let (app, id) = fixture("toggle", &[]);
+                let mut observe = samples(&app, id, START);
+                let failed = json!({"services":[{"name":"queue","ok":false}]});
+                let enable = |on| -> AnyResult<()> {
+                    match rule {
+                        "node" => { app.db.update_node(id, &NodePatch {notify:Some(on), ..Default::default()})?; }
+                        "group" => app.db.set("notify_groups", if on { "" } else { "other" })?,
+                        _ => app.db.set("notify_service", if on { "on" } else { "off" })?,
+                    }
+                    Ok(())
+                };
+                assert_eq!(observe(0, failed.clone())?[0].event, "service");
+                enable(false)?;
+                assert!(observe(30, failed.clone())?.is_empty());
+                enable(true)?;
+                let notes = observe(60, failed.clone())?;
+                assert_eq!(notes.len(), 1, "first failure lost after enabling {rule}");
+                assert_eq!(notes[0].event, "service");
+                assert!(observe(390, failed)?.is_empty());
+            }
+        }
+
         loss_debounce_requires_consecutive_checks_across_empty_windows {
             let (app, id) = fixture("loss-gap", &["notify_loss"]);
             let probe = PingTask::fixture(id, "sample", "https://example.com", "http", 30);
@@ -1718,6 +1783,21 @@ scenarios! {
                 assert_eq!((retry[0].event, retry[0].node.as_str()), (event, "blocked"));
                 assert!(sweep(dt + 90)?.is_empty());
             }
+        }
+
+        unmonitored_disconnection_does_not_delay_the_first_real_outage {
+            arm(&app);
+            let id = mk_node(&app, "opt-in", false, START);
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            online(&app, id);
+            assert!(sweep(240)?.is_empty());
+            app.db.update_node(id, &NodePatch {notify:Some(true), ..Default::default()})?;
+            app.agents_mut().remove(&id);
+            assert!(sweep(270)?.is_empty());
+            assert!(sweep(420)?.is_empty());
+            assert_eq!(sweep(450)?.len(), 1, "first monitored outage inherited a 30-minute flap penalty");
         }
 
         brief_reconnect_between_sweeps_restarts_the_pending_offline_grace {
