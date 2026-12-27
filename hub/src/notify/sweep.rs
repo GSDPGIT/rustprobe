@@ -606,10 +606,13 @@ impl Cycle<'_> {
             let share = i128::from(used) * 100 / i128::from(node.traffic_limit);
             let tier = [100, pct_limit].into_iter().find(|&p| share >= i128::from(p)).unwrap_or(0);
             let prior = tracker.get(&node.id).filter(|(month, _)| *month == t.month_start).map(|v| v.1);
-            if prior != Some(tier) {
-                tracker.insert(node.id, (t.month_start.clone(), tier));
+            // A correction can lower usage, but cannot rearm an already reported
+            // tier. A different billing period has no prior tier.
+            if prior.is_some_and(|old| tier <= old) {
+                return None;
             }
-            (initialized && tier > 0 && prior.is_none_or(|old| tier > old)).then(|| {
+            tracker.insert(node.id, (t.month_start.clone(), tier));
+            (initialized && tier > 0).then(|| {
                 let used = format_gb(used, node.traffic_base);
                 let limit = format_gb(node.traffic_limit, node.traffic_base);
                 let start = &t.month_start;
@@ -1165,6 +1168,31 @@ scenarios! {
             assert!(app.db.watch_nodes()?.iter().all(|node| node.down_since == 0));
             app.db.update_node(quiet, &NodePatch { notify: Some(true), ..Default::default() })?;
             assert!(sweep(240)?.is_empty());
+        }
+
+        correcting_usage_does_not_repeat_a_billing_period_alert {
+            arm(&app);
+            let id = mk_node(&app, "metered", true, START);
+            online(&app, id);
+            app.db.set("notify_traffic", "80")?;
+            app.db.update_node(id, &NodePatch { traffic_limit: Some(100), ..Default::default() })?;
+            let check = |used| -> AnyResult<bool> {
+                app.db.set_traffic(id, &TrafficPatch { month_rx: Some(used), ..Default::default() })?;
+                // A new watch state forces each sweep to rely on the persisted high-water mark.
+                let notes = run_sweep(&app, &mut WatchState::default(), START, 0)?;
+                Ok(notes.iter().any(|n| n.event == "traffic"))
+            };
+            // A missing tracker establishes a baseline without sending old alerts.
+            assert!(app.db.get(TRAFFIC_ALERT_KEY).is_none());
+            assert!(!check(85)?);
+            assert!(check(100)?);
+            app.db.set(TRAFFIC_ALERT_KEY, "{}")?;
+            for (used, alert) in [(85, true), (75, false), (85, false), (100, true), (90, false), (100, false)] {
+                assert_eq!(check(used)?, alert, "usage {used}%");
+            }
+            app.db.set(TRAFFIC_ALERT_KEY, &json!({id.to_string(): ["2000-01-01", 100]}).to_string())?;
+            assert!(check(85)?);
+            assert!(!check(85)?);
         }
 
         offline_flap_traffic_and_expiry_lifecycle {
