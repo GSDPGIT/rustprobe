@@ -116,15 +116,21 @@ impl NodeWatch {
         self.present = true;
         let node = sample.host;
         if sample.connected {
-            if self.absent.take().is_some_and(|start| steady - start >= grace) {
+            if self.absent.take().is_some_and(|gap| steady - gap.start >= grace) {
                 self.returned = Some(steady);
             }
             return if node.down_since > 0 { Reachability::Recovered } else { Reachability::Unchanged };
         }
-        if !sample.visible() {
+        if !sample.visible() || node.last_seen == 0 {
             self.absent = None;
-        } else if node.last_seen != 0 {
-            let start = *self.absent.get_or_insert(steady);
+        } else {
+            // A complete connection may fit between two polls. A changed
+            // heartbeat breaks continuity, but its wall time is not a timer.
+            let gap = self.absent.get_or_insert(Absence { start: steady, last_seen: node.last_seen });
+            if gap.last_seen != node.last_seen && node.down_since == 0 {
+                *gap = Absence { start: steady, last_seen: node.last_seen };
+            }
+            let start = gap.start;
             let flapping = self.returned.is_some_and(|back| start - back < FLAP_WINDOW_SECS);
             let delay = if flapping { FLAP_GRACE_SECS } else { grace };
             if cycle.is_armed && node.notify && node.down_since == 0 && steady - start >= delay {
@@ -193,10 +199,16 @@ impl Health {
     }
 }
 
+#[derive(Debug)]
+struct Absence {
+    start: i64,
+    last_seen: i64,
+}
+
 #[derive(Default, Debug)]
 struct NodeWatch {
     present: bool,
-    absent: Option<i64>,
+    absent: Option<Absence>,
     returned: Option<i64>,
     health: Option<Box<Health>>,
 }
@@ -1706,6 +1718,22 @@ scenarios! {
                 assert_eq!((retry[0].event, retry[0].node.as_str()), (event, "blocked"));
                 assert!(sweep(dt + 90)?.is_empty());
             }
+        }
+
+        brief_reconnect_between_sweeps_restarts_the_pending_offline_grace {
+            arm(&app);
+            let id = mk_node(&app, "brief", true, START);
+            let mut state = WatchState::default();
+            let mut sweep = |dt| run_sweep(&app, &mut state, START + dt, dt);
+            assert!(sweep(0)?.is_empty());
+            assert!(sweep(150)?.is_empty());
+            app.db.record_report(id, crate::db::ReportWrite { seen: START + 179, ..Default::default() })?;
+            assert_eq!(app.db.watch_nodes()?[0].last_seen, START + 179);
+            assert!(sweep(180)?.is_empty(), "agent was seen one second ago");
+            assert!(sweep(330)?.is_empty());
+            assert_eq!(sweep(360)?[0].event, "offline");
+            assert_eq!(app.db.watch_nodes()?[0].down_since, START + 179);
+            assert!(sweep(390)?.is_empty());
         }
 
         zero_row_reachability_write_is_not_a_notification {
