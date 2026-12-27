@@ -1720,6 +1720,40 @@ scenarios! {
     }
 
     @check(app = App::isolated()) {
+        a_removed_legacy_destination_cannot_fan_out_a_log_retry {
+            let note = Note::compose("offline", "retry", "private detail".into()).for_node("node", "");
+            for name in ["team", "backup"] {
+                app.db.create_notify_channel(&NotifyChannelInput {
+                    name: name.into(), kind: "webhook".into(), target: "https://example.invalid".into(),
+                    enabled: true, ..Default::default()
+                })?;
+            }
+            let select = || crate::notify::dispatch::retry_target(&app, 0, "webhook", &note);
+            assert!(select().is_err(), "missing legacy webhook rerouted to both named channels");
+            arm(&app);
+            assert_eq!(select().unwrap().id, 0);
+        }
+
+        named_log_retries_respect_disabling_event_filters_and_provider_changes {
+            let note = Note::compose("cpu_ok", "recovery", "old load".into()).for_node("node", "");
+            let mut input = NotifyChannelInput {
+                name: "ops".into(), kind: "webhook".into(), target: "https://example.invalid".into(),
+                enabled: true, events: "load".into(), ..Default::default()
+            };
+            let id = app.db.create_notify_channel(&input)?;
+            let select = || crate::notify::dispatch::retry_target(&app, id, "webhook", &note);
+            assert_eq!(select().unwrap().id, id);
+            for (enabled, kind, events) in [(false, "webhook", "load"), (true, "discord", "load"), (true, "webhook", "offline")] {
+                input.enabled = enabled;
+                input.kind = kind.into();
+                input.events = events.into();
+                app.db.update_notify_channel(id, &input)?;
+                assert!(select().is_err(), "retried despite enabled={enabled}, kind={kind}, events={events}");
+            }
+            app.db.delete_notify_channel(id)?;
+            assert!(select().is_err());
+        }
+
         equivalent_channel_groups_share_only_the_current_delivery {
             for i in 0..32 {
                 let filter = if i % 2 == 0 { "east, west" } else { "WEST,East,east" };

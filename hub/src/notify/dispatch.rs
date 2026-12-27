@@ -605,19 +605,24 @@ pub async fn retry_log((Admin(app), Path(id)): AdminPath) -> ApiResult {
     let row = reply::required(logged, StatusCode::NOT_FOUND, "告警记录不存在")?;
     let mut note = Note::compose(event(&row.event).name, row.title, row.message).at(crate::unix_now());
     note.node = row.node_name;
-    let targets: Vec<Target> = if row.channel_id > 0 {
-        let original = db_blocking(|| app.db.notify_channel(row.channel_id));
+    let target = retry_target(&app, row.channel_id, &row.channel_kind, &note)?;
+    Ok(send_direct_batch(&app, &[target], &note, "没有找到可重试的通知渠道", reply::ok).await)
+}
+
+// A retry reuses one already scoped log body. Never re-route it through
+// the current fan-out list, which could include unrelated recipients.
+pub(super) fn retry_target(app: &App, id: i64, kind: &str, note: &Note) -> ApiResult<Target> {
+    let target = if id > 0 {
+        let original = db_blocking(|| app.db.notify_channel(id));
         let channel = reply::required(original, StatusCode::BAD_REQUEST, "原通知通道已被删除")?;
-        build_target(&app, &channel).into_iter().collect()
-    } else {
-        let mut matched: Vec<Target> = legacy_targets(&app)
-            .into_iter()
-            .filter(|t| t.delivery.kind() == row.channel_kind)
-            .collect();
-        if matched.is_empty() {
-            matched = resolve_targets(&app, &note);
+        if channel.kind != kind || !super::channels::accepts_event(&channel, note) {
+            return Err(answer(StatusCode::BAD_REQUEST, "原通知通道已停用、类型已改变或不再接收该事件"));
         }
-        matched
+        build_target(app, &channel)
+    } else if id == 0 {
+        legacy_targets(app).into_iter().find(|t| t.delivery.kind() == kind)
+    } else {
+        None
     };
-    Ok(send_direct_batch(&app, &targets, &note, "没有找到可重试的通知渠道", reply::ok).await)
+    target.ok_or_else(|| answer(StatusCode::BAD_REQUEST, "原通知通道已移除或配置不完整"))
 }

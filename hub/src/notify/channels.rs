@@ -306,7 +306,7 @@ impl Delivery {
     }
 }
 
-pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
+pub(super) fn accepts_event(row: &NotifyChannelRow, note: &Note) -> bool {
     if !row.enabled || note.event == "test" {
         return row.enabled;
     }
@@ -322,8 +322,15 @@ pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
             return false;
         }
     }
+    true
+}
+
+pub(super) fn channel_matches(row: &NotifyChannelRow, note: &Note) -> bool {
+    if !accepts_event(row, note) {
+        return false;
+    }
     let mut groups = crate::csv_items(&row.groups).peekable();
-    note.node.is_empty() || groups.peek().is_none()
+    note.event == "test" || note.node.is_empty() || groups.peek().is_none()
         || groups.any(|allowed| note.groups.iter().any(|g| allowed.eq_ignore_ascii_case(g)))
 }
 
