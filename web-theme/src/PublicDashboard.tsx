@@ -190,12 +190,6 @@ export const App = () => {
     if (!hoverOn || list.length > 40) return ""
     return list.filter((n) => n.online).slice(0, 12).map((n) => n.id).join(",")
   }, [nodes, hoverOn])
-  const hover = useHoverController({
-    enabled: hoverOn, ...hoverHistory(cfg),
-    onlineIdsKey,
-    suspended: Boolean(slug || nodeId !== null || shareNode !== undefined || drawerOpen || view !== "grid"),
-  })
-
   const { query, setQuery, term: needle } = useSearchText()
   const [grpMode, setGrpMode] = usePreference<"group" | "region">("rustprobe_group_mode", mode =>
     mode === "region" ? "region" : "group",
@@ -246,6 +240,11 @@ export const App = () => {
     return sortFleet(hits, sortBy, direction, currency)
   }, [scopedNodes, needle, stFilter, sortBy, asc, currency, fxMeta.updatedAt, lang])
 
+  const hover = useHoverController({
+    enabled: hoverOn, ...hoverHistory(cfg),
+    onlineIdsKey, visibleNodes,
+    suspended: Boolean(slug || nodeId !== null || shareNode !== undefined || drawerOpen || view !== "grid"),
+  })
   const windowed = useCardWindow(view === "grid" && nodeId === null && !slug ? visibleNodes.length : 0)
   const liveInc = useMemo(() => incidents.filter(isIncidentActive), [incidents])
   const incKey = useMemo(() => liveInc.map((i) => `${i.id}:${i.status}:${i.updated_at ?? ""}`).join("|"), [liveInc])
@@ -310,7 +309,7 @@ export const App = () => {
     return cardsOf(visibleNodes)
   }
 
-  const hoveredNode = hoverOn && hover.preview && hover.HoverComp && cfg && nodeId === null && view === "grid" ? ordered.find((n) => n.id === hover.preview!.nodeId) ?? null : null
+  const { hoveredNode } = hover
 
   const shell = (
     <Box className={cn("relative flex min-h-svh flex-col pb-4", wpOn && "has-wallpaper")} style={wpVars}>

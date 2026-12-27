@@ -8,8 +8,9 @@ const usePopover = lazyWidget(() => import("@/components/HoverPanorama"))
 
 export interface HoverPreviewState { nodeId: number; cardRect: CardRectSnapshot; layout: HoverPopoverLayout }
 
-export function useHoverController({ enabled, needsHistory, series, onlineIdsKey, suspended }: {
+export function useHoverController({ enabled, needsHistory, series, onlineIdsKey, visibleNodes, suspended }: {
   enabled: boolean; needsHistory: boolean; series: "all" | "metrics" | "ping"; onlineIdsKey: string; suspended: boolean
+  visibleNodes: readonly Node[]
 }) {
   const [HoverComp, warm] = usePopover(enabled && !suspended)
   const [preview, setPreview] = useState<HoverPreviewState | null>(null)
@@ -95,7 +96,15 @@ export function useHoverController({ enabled, needsHistory, series, onlineIdsKey
     return cleanup
   }, [enabled, needsHistory, series, onlineIdsKey, suspended])
 
-  useEffect(() => { if (suspended || !enabled) close() }, [suspended, enabled, close])
+  // Filtering can remove the card without firing mouseleave. Hide the
+  // preview in this render and release its pointer state and timers.
+  const hoveredNode = enabled && !suspended && preview
+    ? visibleNodes.find(node => node.id === preview.nodeId) ?? null : null
+  useEffect(() => {
+    const state = ctx.current
+    if (suspended || !enabled || (preview && !hoveredNode && state.openState === preview)) close()
+    else if (state.pendingId !== null && !visibleNodes.some(node => node.id === state.pendingId)) cancelOpen()
+  }, [suspended, enabled, preview, hoveredNode, visibleNodes, close, cancelOpen])
 
   const hoverLoadedRef = useRef(false)
   hoverLoadedRef.current = Boolean(HoverComp)
@@ -113,7 +122,9 @@ export function useHoverController({ enabled, needsHistory, series, onlineIdsKey
 
       c.openTimer = window.setTimeout(() => {
         c.openTimer = null
-        if (c.insidePopover || c.pendingId !== node.id || !el.isConnected) return
+        if (c.pendingId !== node.id) return
+        c.pendingId = null
+        if (c.insidePopover || !el.isConnected) return
         const cardRect = snapshotRect(el.getBoundingClientRect())
         const layout = computeHoverPopoverLayout(
           cardRect,
@@ -122,7 +133,6 @@ export function useHoverController({ enabled, needsHistory, series, onlineIdsKey
           window.innerHeight,
           needsHistory,
         )
-        c.pendingId = null
         c.cardEl = el
         const next = { nodeId: node.id, cardRect, layout }
         c.openState = next
@@ -212,6 +222,6 @@ export function useHoverController({ enabled, needsHistory, series, onlineIdsKey
     )
   }, [close, clearTimers])
 
-  const controller = { HoverComp, preview, popoverElRef, onCardEnter, onCardLeave, onPopoverEnter, onPopoverLeave, dismiss }
+  const controller = { HoverComp, preview, hoveredNode, popoverElRef, onCardEnter, onCardLeave, onPopoverEnter, onPopoverLeave, dismiss }
   return controller
 }
