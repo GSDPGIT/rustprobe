@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { MetricPoint } from "./fleetClient"
-import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, RATE_FLOOR, seriesLossLabel, timeSlice, withGaps } from "./plotScales"
+import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, RATE_FLOOR, seriesLossLabel, summarizePushSamples, timeSlice, withGaps } from "./plotScales"
 
 function sample(ts: number): MetricPoint {
   return { ts, cpu: 0, mem_used: 0, disk_used: 0, net_rx: 0, net_tx: 8192 }
@@ -100,4 +100,28 @@ it("distinguishes missing, estimated and very small loss percentages", () => {
   expect(seriesLossLabel(computeSeriesStats(points, 99.98))).toBe(">99.9%")
   expect(seriesLossLabel(computeSeriesStats(points, 0))).toBe("0.0%")
   expect(seriesLossLabel(computeSeriesStats(points, 100))).toBe("100.0%")
+})
+
+const liveCheck = {
+  last_ping_ms: 91, fail_rate_1h: 2, avg_ms_1h: 90, p99_ms_1h: 110,
+  samples: [{ ts: 60, ok: true, ping_ms: 91, msg: "" }],
+}
+
+it("keeps the latest live response separate from pending, failed or empty history", () => {
+  for (const rows of [null, []]) {
+    expect(summarizePushSamples(rows, liveCheck)).toMatchObject({
+      samples: [], count: 0, failRate: null, avg: null, p99: null, latest: 91,
+    })
+  }
+})
+
+it("does not borrow one-hour response times when every selected check failed", () => {
+  const failed = { ts: 120, ok: false, ping_ms: null, msg: "timeout" }
+  expect(summarizePushSamples([failed], liveCheck)).toMatchObject({
+    count: 1, failRate: 100, avg: null, p99: null, min: null, max: null, latest: null,
+  })
+  const ok = { ts: 180, ok: true, ping_ms: 0, msg: "" }
+  expect(summarizePushSamples([failed, ok], liveCheck)).toMatchObject({
+    count: 2, failRate: 50, avg: 0, p99: 0, min: 0, max: 0, latest: 0,
+  })
 })

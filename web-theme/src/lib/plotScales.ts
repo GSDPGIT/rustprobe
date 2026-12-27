@@ -1,4 +1,4 @@
-import type { MetricPoint } from "@/lib/fleetClient"
+import type { MetricPoint, PublicPushCheck, PushCheckSample } from "@/lib/fleetClient"
 import { bytes } from "@/lib/readings"
 
 const MAX_UNIT_INDEX = 5
@@ -220,6 +220,27 @@ function ranked(values: number[], quantile: number): number | null {
 }
 
 export const percentile = (nums: number[], quantile: number) => ranked(nums.slice(), quantile)
+
+// The live strip and its one-hour aggregates do not describe the selected
+// history window. Only the latest response can fall back to the live check.
+export function summarizePushSamples(rows: PushCheckSample[] | null, target: Pick<PublicPushCheck, "last_ping_ms"> | null) {
+  const samples = rows ?? []
+  const okMs: number[] = []
+  let fails = 0
+  for (const s of samples) {
+    if (!s.ok) fails++
+    else if (s.ping_ms !== null && Number.isFinite(s.ping_ms)) okMs.push(s.ping_ms)
+  }
+  const last = samples.at(-1)
+  return {
+    samples, count: samples.length,
+    failRate: samples.length ? (fails / samples.length) * 100 : null,
+    avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : null,
+    p99: percentile(okMs, 0.99),
+    min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
+    latest: last ? (last.ok ? last.ping_ms : null) : (target?.last_ping_ms ?? null),
+  }
+}
 
 export function inferIntervalSec(points: { ts: number }[]): number | null {
   if (points.length < 2) return null

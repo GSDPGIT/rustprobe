@@ -6,7 +6,7 @@ import { fetchNodeHistory, fetchPushCheckHistory, type PublicPushCheck } from "@
 import { E2EChart, ExtendedResourceCharts, LatencyChart, ResourceCharts } from "@/components/TelemetryPlots"
 import { IconActivity, IconChevronDown, IconChevronRight, IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { percentile, windows } from "@/lib/plotScales"
+import { summarizePushSamples, windows } from "@/lib/plotScales"
 
 type TabChoice<K> = { key: K; label: string }
 function tabs<K extends number | string>(choices: TabChoice<K>[], active: K, pick: (next: K) => void, small = false) {
@@ -28,34 +28,20 @@ const E2EKpiTile = ({ label, value, valueClass }: { label: string; value: string
   </Box>
 )
 
-function summarizePushSamples(samples: NonNullable<PublicPushCheck["samples"]>, target: PublicPushCheck | null) {
-  const okMs: number[] = []
-  let fails = 0
-  for (const s of samples) { if (!s.ok) fails++; else if (s.ping_ms !== null && Number.isFinite(s.ping_ms)) okMs.push(s.ping_ms) }
-  const last = samples.at(-1)
-  return {
-    failRate: samples.length ? (fails / samples.length) * 100 : (target?.fail_rate_1h ?? 0),
-    avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : (target?.avg_ms_1h ?? null),
-    p99: okMs.length ? percentile(okMs, 0.99) : (target?.p99_ms_1h ?? null),
-    min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
-    latest: last ? (last.ok ? last.ping_ms : null) : (target?.last_ping_ms ?? null), count: samples.length,
-  }
-}
-
 function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; hours: number; refreshSeq: number }) {
   const [selectedId, setSelectedId] = useState<number>(() => checks[0]?.id ?? 0)
   const target = useMemo(() => checks.find((m) => m.id === selectedId) ?? checks[0] ?? null, [checks, selectedId])
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
-  const { data: rows, loading } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
-  const samples = target ? rows ?? (Array.isArray(target.samples) ? target.samples : []) : []
-  const summary = useMemo(() => summarizePushSamples(samples, target), [samples, target])
+  const { data: rows, loading, err } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
+  const summary = useMemo(() => summarizePushSamples(rows, target), [rows, target])
+  const { samples, failRate } = summary
 
   if (!target) return null
   const pending = !target.stale && target.last_status === "pending" && !target.last_push_at
   const failed = target.last_status === "fail" || target.last_status === "down"
   const latestTone = pending ? "text-warn" : target.stale || failed ? "text-danger" : summary.latest === null || summary.latest < 200 ? "text-online" : "text-warn"
   const latestText = target.stale ? "已过期" : pending ? "等待上报" : failed ? "失败/超时" : summary.latest !== null ? `${Math.round(summary.latest)} ms` : "正常"
-  const failTone = summary.failRate <= 0 ? "text-online" : summary.failRate < 5 ? "text-warn" : "text-danger"
+  const failTone = failRate === null ? "text-muted-foreground" : failRate <= 0 ? "text-online" : failRate < 5 ? "text-warn" : "text-danger"
 
   return stack({ space: 3.5, className: "surface p-4" },
     <Flow wrap split>
@@ -67,16 +53,17 @@ function E2EPanel({ checks, hours, refreshSeq }: { checks: PublicPushCheck[]; ho
     </Flow>,
     <Tiles gap={2.5} className="tnum sm:grid-cols-4">
       <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
-      <E2EKpiTile label="请求失败率" value={`${summary.failRate.toFixed(2)}%`} valueClass={failTone} />
+      <E2EKpiTile label="请求失败率" value={failRate === null ? "—" : `${failRate.toFixed(2)}%`} valueClass={failTone} />
       <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
       <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
     </Tiles>,
-    <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
+    rows && <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
       <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
       <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
-      {loading && <span className="text-brand">· 正在同步历史…</span>}
     </Flow>,
-    <E2EChart samples={samples} hours={hours} name={target.name} />,
+    loading ? <EmptyPanel size="small">正在同步端到端历史…</EmptyPanel>
+      : err ? <EmptyPanel size="small" error>读取端到端历史失败：{err}</EmptyPanel>
+      : <E2EChart samples={samples} hours={hours} name={target.name} />,
   )
 }
 
