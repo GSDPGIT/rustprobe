@@ -49,7 +49,7 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
   const openNode = useCallback(() => onOpen(node.id), [onOpen, node.id])
   const { mounted, rowProps } = useWindowedRow<HTMLDivElement>(eager, observer, openNode)
   if (!mounted) {
-    return <div {...rowProps} role="button" style={COMPACT_PLACEHOLDER_STYLE} aria-label={node.name} />
+    return <div {...rowProps} data-node-slot={node.id} role="button" style={COMPACT_PLACEHOLDER_STYLE} aria-label={node.name} />
   }
   const live = liveMetrics(node), active = deployed(node), muted = isInMaintenance(node), offline = !node.online && active
   const leadRemark = remarks(node)[0]
@@ -59,7 +59,7 @@ const FleetCompactItem = memo(function FleetCompactItem({ node, eager, observer,
   const dotCls = muted ? "bg-maint" : node.online ? "bg-online dot-pulse" : active ? "bg-danger" : "bg-muted-foreground/40"
 
   const item = (
-    <div {...rowProps} role="button" onPointerEnter={onWarmDetail}
+    <div {...rowProps} data-node-slot={node.id} role="button" onPointerEnter={onWarmDetail}
       className={cn("grid cursor-pointer items-center gap-x-3 gap-y-2 px-3.5 py-2.5 transition-colors hover:bg-accent/55", cols, offline && (muted ? "bg-maint/[0.03] hover:bg-maint/[0.06]" : "bg-danger/[0.03] hover:bg-danger/[0.06]"))}>
       <Flow split shrinkable>
         <Flow shrinkable className="flex-1">

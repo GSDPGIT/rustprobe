@@ -83,7 +83,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
   const toggle = useCallback(() => setExpanded(previous => !previous), [])
   const { mounted, rowProps } = useWindowedRow<HTMLTableRowElement>(eager, observer, toggle)
   if (!mounted && !expanded) {
-    return <><tr {...rowProps} style={TABLE_PLACEHOLDER_STYLE} aria-label={node.name} aria-expanded={false}>
+    return <><tr {...rowProps} data-node-slot={node.id} style={TABLE_PLACEHOLDER_STYLE} aria-label={node.name} aria-expanded={false}>
       <td colSpan={spanCount} style={TABLE_PLACEHOLDER_STYLE} />
     </tr></>
   }
@@ -92,7 +92,7 @@ const FleetTableRow = memo(function FleetTableRow({ node, eager, observer, spanC
 
   const content = (
     <>
-      <tr {...rowProps} aria-expanded={expanded} onPointerEnter={onWarmDetail}
+      <tr {...rowProps} data-node-slot={node.id} aria-expanded={expanded} onPointerEnter={onWarmDetail}
         className={cn("cursor-pointer transition-colors hover:bg-accent/55", !node.online && active && (muted ? "bg-maint/[0.03]" : "bg-danger/[0.03]"), expanded && "bg-accent/40")}>
         <td className={cellSpacing.first}>
           <Flow>

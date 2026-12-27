@@ -14,6 +14,7 @@ import { isDemoShowcaseHost, localizeDemoNodes } from "@/lib/demoPreviewNodes"
 import { t as translate, useI18n } from "@/lib/i18n"
 import { usePreference, useDismissed, useAppearanceState, useThemePreference } from "@/components/shell/appearance"
 import { useHoverController } from "@/components/shell/useHoverController"
+import { useFleetReturn } from "@/lib/useFleetReturn"
 import { SkinDrawerPanel } from "@/components/shell/SkinDrawer"
 import { AppHeader, DemoBannerPill, SiteFooter, SystemBanners } from "@/components/shell/HeaderAndBanners"
 import { FleetToolbar, type SortOption, type StatusFilter } from "@/components/shell/FleetToolbar"
@@ -150,6 +151,7 @@ export const App = () => {
   const [ShareView, warmShare] = useShare()
 
   const openNode = useCallback((id: number | null, nextTab: DetailTab = "all") => { setTab(nextTab); navNode(id) }, [navNode])
+  const { openFromList, goHome } = useFleetReturn(nodeId, openNode)
   const openShare = useCallback((target: Node | null) => {
     setShareNode(target)
     warmShare()
@@ -258,11 +260,11 @@ export const App = () => {
     showCardRoutes: cfg.card_show_routes, showCardUnlocks: cfg.card_show_unlocks,
     showSla: cfg.show_sla, slaStripBars: cfg.sla_strip_bars,
     probeStripBars: cfg.probe_strip_bars, pushStripBars: cfg.push_strip_bars,
-    probePlaceholder: cfg, onOpen: openNode, onShare: openShare, onWarmDetail: warmDetail,
+    probePlaceholder: cfg, onOpen: openFromList, onShare: openShare, onWarmDetail: warmDetail,
     onHoverEnter: hoverOn ? hover.onCardEnter : undefined,
     onHoverLeave: hoverOn ? hover.onCardLeave : undefined,
   }) : null, [
-    skin, cfg, openNode, openShare, warmDetail, hoverOn, hover.onCardEnter, hover.onCardLeave,
+    skin, cfg, openFromList, openShare, warmDetail, hoverOn, hover.onCardEnter, hover.onCardLeave,
   ])
   const cardOptions = useMemo(() => cardView ? ({
     view: cardView, geometry: skin.id + density, windowed, probes, pushByNode,
@@ -319,7 +321,7 @@ export const App = () => {
         </Box>
       )}
       <Flow column align="stretch" gap={0} className="rp-scale-shell flex-1">
-        <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={() => openNode(null)} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
+        <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={goHome} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
         <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-4 pt-4 sm:px-6">
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => setMutedInc(incKey)} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) setMutedNotice(cfg.notice) }} />
           {nodeId !== null ? (
@@ -337,7 +339,7 @@ export const App = () => {
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()
                 : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
-                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} sortBy={sortBy} sortAsc={asc} onSortByChange={chooseSort} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
+                : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} sortBy={sortBy} sortAsc={asc} onSortByChange={chooseSort} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={view === "matrix" ? openNode : openFromList} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
             </>
           )}</main>
         <SiteFooter />
@@ -345,7 +347,7 @@ export const App = () => {
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
       <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom || density !== "standard"}
         density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />
-      {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={openNode} />}
+      {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={openFromList} />}
       {shareNode !== undefined && ShareView && cfg && <ShareView node={shareNode === null ? null : (ordered.find((n) => n.id === shareNode.id) ?? shareNode)} siteName={siteBrand} defaultCurrency={cfg.target_currency} onClose={() => setShareNode(undefined)} />}
     </Box>
   )
