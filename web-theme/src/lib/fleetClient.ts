@@ -288,9 +288,9 @@ export function useNodes(enabled = true) {
     lastSyncedAt: null as number | null,
     syncDegraded: false,
   })
-  const triggerReconnect = useRef<(() => void) | null>(null)
+  const reconnectRef = useRef<(() => void) | null>(null)
 
-  const retryNow = useCallback(() => triggerReconnect.current?.(), [triggerReconnect])
+  const retryNow = useCallback(() => reconnectRef.current?.(), [reconnectRef])
 
   useEffect(() => enabled ? connect() : undefined, [enabled])
 
@@ -446,7 +446,7 @@ export function useNodes(enabled = true) {
 
     function onSilence() {
       markDegraded(new Error("实时数据流中断，正在重新连接…"))
-      triggerReconnect.current?.()
+      reconnectRef.current?.()
     }
 
     const openStream = () => {
@@ -486,7 +486,7 @@ export function useNodes(enabled = true) {
         state.workerOwnsWs = !previewMock
         w.onmessage = (ev: MessageEvent<WorkerMsg>) => {
           const msg = ev.data
-          if (!msg || msg.epoch !== state.epoch) return
+          if (state.worker !== w || !msg || msg.epoch !== state.epoch) return
           if (msg.type === "changes") {
             if (!state.liveStream || state.latest?.length !== msg.size) return onSilence()
             const nodes = state.latest.slice()
@@ -511,16 +511,19 @@ export function useNodes(enabled = true) {
           }
         }
         w.onerror = () => {
-          const reconnect = state.workerOwnsWs
+          if (state.worker !== w) return
+          // The worker may own the socket or have an undecoded frame.
+          // In either case restart from a snapshot, never a partial delta.
           disposeWorker()
-          if (reconnect && !document.hidden) openMainSocket()
+          markDegraded()
+          reconnectRef.current?.()
         }
       } catch { disposeWorker() }
     }
 
     const live = whileVisible(begin)
-    triggerReconnect.current = live.refresh
-    return disposeTogether(() => { triggerReconnect.current = null }, live.dispose, disposeWorker)
+    reconnectRef.current = live.refresh
+    return disposeTogether(() => { reconnectRef.current = null }, live.dispose, disposeWorker)
   }
 
   return { ...view, retryNow }
