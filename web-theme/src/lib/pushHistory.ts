@@ -17,6 +17,7 @@ type Check = Pick<PublicPushCheck, "id" | "last_push_at" | "last_status" | "stal
 export interface PushHistory {
   samples: PushCheckSample[]
   hours: number
+  chartCount?: number
   stats?: PushWindowStats
   check?: Check
 }
@@ -24,29 +25,35 @@ export interface PushHistory {
 // Older hubs can return a bare series. Never substitute the one-hour card
 // statistics for a different window or count failure-biased plot buckets.
 export function parsePushHistory(raw: unknown, id: number, requested: number): PushHistory {
-  const payload = raw as Partial<PushHistory> & { history?: PushCheckSample[] }
-  const samples: PushCheckSample[] = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history ?? []
-  if (!Array.isArray(samples) || (!Array.isArray(raw) && !Array.isArray(payload?.samples) && !Array.isArray(payload?.history)) ||
+  const payload = raw as Partial<PushHistory> & { history?: PushCheckSample[]; chart_count?: number }
+  const samples: PushCheckSample[] | undefined = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history
+  if (!Array.isArray(samples) ||
       samples.some(row => !row || !Number.isFinite(row.ts) || typeof row.ok !== "boolean")) {
     throw new Error("缺少有效的端到端采样列表")
   }
   const hours = payload.hours ?? requested
   if (!Number.isInteger(hours) || hours <= 0 || hours > requested) throw new Error("端到端采样时间范围不符")
-  const { check, stats } = payload
+  const { check, stats, chart_count: chartCount } = payload
+  if (chartCount !== undefined && (!Number.isSafeInteger(chartCount) || chartCount < samples.length ||
+      !stats || chartCount > stats.count)) throw new Error("端到端图表覆盖数量不符")
   if (check && (check.id !== id || !Number.isFinite(check.last_push_at) || typeof check.last_status !== "string")) {
     throw new Error("端到端监控对象与所选链路不符")
   }
   if (stats) {
     const { count, failures, fail_rate, min_ms, max_ms, avg_ms, p99_ms } = stats
+    const failedPoints = samples.filter(row => !row.ok).length
+    const timings = [min_ms, max_ms, avg_ms, p99_ms]
+    const timed = timings.some(v => v !== null)
     if (!Number.isSafeInteger(count) || count < samples.length || (count > 0) !== (samples.length > 0) ||
-        (failures !== undefined && (!Number.isSafeInteger(failures) || failures < 0 || failures > count)) ||
+        (failures !== undefined && (!Number.isSafeInteger(failures) || failures < failedPoints ||
+          failures > count - (samples.length - failedPoints))) ||
         (stats.truncated !== undefined && typeof stats.truncated !== "boolean") || telemetryPercent(fail_rate) === null ||
-        [min_ms, max_ms, avg_ms, p99_ms].some(v => v !== null && !validLatency(v)) ||
-        (min_ms !== null && max_ms !== null && min_ms > max_ms)) {
+        (timed && (!count || count === failures || min_ms === null || max_ms === null ||
+          timings.some(v => !validLatency(v) || v < min_ms || v > max_ms)))) {
       throw new Error("端到端统计不完整，请重新读取")
     }
   }
-  return { samples, hours, check, stats }
+  return { samples, hours, check, stats, chartCount }
 }
 
 // The plot's final bucket may be a failure that precedes the latest success.

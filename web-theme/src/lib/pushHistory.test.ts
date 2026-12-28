@@ -49,3 +49,20 @@ it("keeps legacy arrays, nested history and old rounded stats readable", () => {
   const old = parsePushHistory({ ...data, stats: { ...stats, failures: undefined, fail_rate: 12.5 } }, 3, 168)
   expect(summarizePushSamples(old.samples, live, old.stats).failRate).toBe(12.5)
 })
+
+it("identifies the smaller chart source window and rejects conflicting coverage", () => {
+  const history = parsePushHistory({ ...data, chart_count: 15000 }, 3, 168)
+  expect(history.chartCount).toBe(15000)
+  for (const chart_count of [-1, 0, 60_001, 4.2]) {
+    expect(() => parsePushHistory({ ...data, chart_count }, 3, 168)).toThrow()
+  }
+  const contradictory = [
+    { count: 0, failures: 0 },
+    { count: 1, failures: 0 },
+    { count: 1, failures: 1 },
+    { count: 60_000, failures: 1, avg_ms: 9000 },
+  ]
+  for (const change of contradictory) {
+    expect(() => parsePushHistory({ ...data, stats: { ...stats, ...change } }, 3, 168)).toThrow()
+  }
+})

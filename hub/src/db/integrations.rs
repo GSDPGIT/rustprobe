@@ -351,7 +351,7 @@ impl Db {
             card["public"] = json!(check.public);
             let (samples, stats) = Window::History(now.saturating_sub(hours * 3600)).read(conn, id)?;
             // Move the bounded chart into the response instead of serializing its JSON twice.
-            let mut history = json!({ "hours": hours, "stats": stats });
+            let mut history = json!({ "hours": hours, "stats": stats, "chart_count": samples.len() });
             history["check"] = card;
             history["samples"] = Heartbeat::chart(&samples);
             Ok(Some(history))
@@ -427,6 +427,7 @@ scenarios! {
             ));
             let full = db.push_check_history(id, 24, now, None)?.unwrap();
             assert_eq!(full["stats"]["count"], 60_000);
+            assert_eq!(full["chart_count"], 15_000);
             assert!(full["samples"].as_array().unwrap().len() <= 720);
             assert_eq!(full["stats"]["failures"], 1);
             assert_eq!(full["stats"]["truncated"], false);
@@ -440,6 +441,7 @@ scenarios! {
             assert_eq!(limited["stats"]["min_ms"], 10);
             let empty = db.push_check_history(id, 1, now + 7200, None)?.unwrap();
             assert_eq!(empty["stats"]["count"], 0);
+            assert_eq!(empty["chart_count"], 0);
             assert_eq!(empty["stats"]["truncated"], false);
         }
 
