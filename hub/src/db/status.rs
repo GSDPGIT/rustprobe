@@ -296,12 +296,22 @@ impl Db {
 
             if let Some((id, verified)) = claim.lookup(self, tx, true)? {
                 require!(verified, "订阅密钥与现有端点不符");
+                // Keep identical registrations idempotent. A rotated key or
+                // owner must retire queued sends and old 404/410 receipts.
+                let unchanged = tx.query_row(
+                    "SELECT p256dh, admin_session FROM webpush_subscription WHERE id = ?1",
+                    [id],
+                    |row| Ok(self.keyring.open(row.get_ref(0)?.as_str()?) == p256dh
+                        && row.get_ref(1)?.as_str()? == owner_sess),
+                )?;
+                if unchanged { return Ok(id); }
+                let renewed = next_id(tx, "webpush_subscription")?;
                 apply_sql(
                     tx,
-                    "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4 WHERE id = ?1",
-                    params![id, p256dh_enc, auth_enc, owner_sess],
+                    "UPDATE webpush_subscription SET p256dh = ?2, auth = ?3, admin_session = ?4, id = ?5 WHERE id = ?1",
+                    params![id, p256dh_enc, auth_enc, owner_sess, renewed],
                 )?;
-                return Ok(id);
+                return Ok(renewed);
             }
 
             if !is_admin && !source_hash.is_empty() {
@@ -384,4 +394,24 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
     db.update_status_page(sp_id, &page("vip2", "VIP2"))?;
     assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
     assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
+});
+
+#[cfg(test)]
+storage_case!(push_rotation_retires_queued_delivery_and_late_expiration, |db| {
+    db.create_status_page(&StatusPageInput {
+        slug: "east".into(), title: "East".into(), ..Default::default()
+    })?;
+    let claim = || PushClaim {
+        scope: "status:east", endpoint: "https://push.example.com/test", auth: "proof", session: None,
+    };
+    let first = db.register_push(claim(), "original", None)?;
+    assert_eq!(first, db.register_push(claim(), "original", None)?);
+    let second = db.register_push(claim(), "rotated", None)?;
+    let allowed = db.webpush_delivery_allowed(first)?;
+    db.delete_webpush_sub(first)?;
+    assert_eq!((allowed, db.webpush_subs("status:east")?.len()), (false, 1));
+    assert!(db.webpush_delivery_allowed(second)?);
+    assert_eq!(db.webpush_subs("status:east")?[0].p256dh, "rotated");
+    db.delete_webpush_sub(second)?;
+    assert!(db.webpush_subs("status:east")?.is_empty());
 });
