@@ -3,7 +3,7 @@ import assert, { withFetch } from "./contractHarness.ts"
 import { readFileSync } from "node:fs"
 import * as client from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
-import { assignment, withArrivals } from "./fleetHelpers.ts"
+import { assignment, diskListSummary, withArrivals } from "./fleetHelpers.ts"
 import { editNode, prepareNode, switchMeter } from "./nodeDraft.ts"
 import { editProbe, prepareProbe, regionChoices } from "./probeDraft.ts"
 import { encodeQr, qrSvgPath } from "./qr.ts"
@@ -14,6 +14,14 @@ const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
 // Date, clock, timezone, rank & diff helpers
+eq(diskListSummary(2).note, "")
+eq(diskListSummary(16, 16).note, "")
+eq(diskListSummary(0).label, "磁盘总量")
+ok(diskListSummary(16, 500).label.includes("16 / 500"))
+ok(diskListSummary(16, 500).note.includes("使用率最高"))
+for (const count of [undefined, 4, 16.5, Infinity, 2 ** 32]) {
+  ok(diskListSummary(16, count).note.includes("可能未列出"))
+}
 for (const [d, m, want] of [
   ["2026-11-20", 1, "2026-12-20"], ["2026-12-31", 2, "2027-02-28"], ["2028-01-31", 1, "2028-02-29"],
   ["2026-03-10", 60, "2031-03-10"], ["2026-12-15", 12, "2027-12-15"], ["0026-11-20", 1, "0026-12-20"],

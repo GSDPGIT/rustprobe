@@ -141,7 +141,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
         <HomelabSection pve={m?.pve} zfs={m?.zfs} ups={m?.ups} />
         <RoutesAndUnlocksSection routes={m?.routes} unlocks={m?.unlocks} />
         <GpuSection gpus={m?.gpus} />
-        <DiskList disks={m?.disks} totalUsed={m?.disk_used ?? 0} totalSize={m?.disk_total || node.disk_total || 0} />
+        <DiskList disks={m?.disks} mountCount={m?.disk_mount_count} totalUsed={m?.disk_used ?? 0} totalSize={m?.disk_total || node.disk_total || 0} />
         <SmartSection smart={m?.smart} />
         <ContainersSection containers={m?.containers} running={m?.containers_running} total={m?.containers_total} />
         <NodeBadgeSection node={node} site={p.site} />

@@ -4,6 +4,7 @@ import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Sh
 import { copy, Segments } from "@/components/FieldKit"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
+import { diskListSummary } from "@/lib/fleetHelpers"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar, infoCard } from "./fleetUi"
 
 const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "移动", INTL: "国际" }
@@ -169,9 +170,10 @@ export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
   ), { gap: 2.5 })
 }
 
-export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[]; totalUsed: number; totalSize: number }) {
-  const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "/", fs: "总磁盘", total: totalSize, used: totalUsed }] : []
-  return sampleGrid(rows, HardDrive, "磁盘与挂载分区", disk => {
+export function DiskList({ disks, mountCount, totalUsed, totalSize }: { disks?: DiskMount[]; mountCount?: number; totalUsed: number; totalSize: number }) {
+  const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "全部分区", fs: "", total: totalSize, used: totalUsed }] : []
+  const summary = diskListSummary(disks?.length ?? 0, mountCount)
+  const grid = sampleGrid(rows, HardDrive, summary.label, disk => {
     const pct = occupied(disk.used, disk.total)
     return infoCard({ key: `${disk.mount}-${disk.fs}`, className: "py-2" },
       <Flow split>
@@ -181,7 +183,8 @@ export function DiskList({ disks, totalUsed, totalSize }: { disks?: DiskMount[];
       <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>,
       <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>,
     )
-  }, { right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span> })
+  }, { hideCount: true, right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span> })
+  return summary.note ? <Stack space={2}>{grid}<p className="text-xs text-muted-foreground">{summary.note}</p></Stack> : grid
 }
 
 export function SmartSection({ smart }: { smart?: SmartInfo[] }) {

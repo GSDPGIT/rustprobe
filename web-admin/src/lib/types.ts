@@ -25,7 +25,7 @@ export interface ZfsPool { alloc: number; health: string; name: string; size: nu
 export interface Metrics {
   iface?: string; uptime: number; cpu: number; cpu_steal?: number; cpu_iowait?: number; load: [number, number, number]
   mem_total: number; mem_used: number; mem_cached?: number; swap_total: number; swap_used: number
-  disk_total: number; disk_used: number; disk_read?: number; disk_write?: number; disks?: DiskMount[]; temp?: number
+  disk_total: number; disk_used: number; disk_read?: number; disk_write?: number; disks?: DiskMount[]; disk_mount_count?: number; temp?: number
   containers_running?: number; containers_total?: number; containers?: ContainerInfo[]; gpus?: GpuInfo[]; oom_kills?: number
   pve?: PveInfo | null; routes?: RouteInfo[]; services?: ServiceStatus[]; smart?: SmartInfo[]
   ssh_failed?: number | null; ssh_status?: "file" | "journal" | "unavailable"; unlocks?: UnlockInfo[]; ups?: UpsInfo | null; zfs?: ZfsPool[]

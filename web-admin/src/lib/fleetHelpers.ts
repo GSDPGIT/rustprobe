@@ -6,6 +6,19 @@ import type * as Contract from "./types.ts"
 export const gbOf = (base: number): number => (base === 1000 ? 1000 : 1024) ** 3
 export const GIB = gbOf(1024)
 
+export function diskListSummary(shown: number, count?: number) {
+  if (!shown) return { label: "磁盘总量", note: "" }
+  const label = `磁盘与挂载分区 (${shown})`
+  if (shown < 16 || count === shown) return { label, note: "" }
+  if (count == null || !Number.isInteger(count) || count < shown || count > 0xffff_ffff) {
+    return { label, note: "已达到代理上报上限，部分分区可能未列出。" }
+  }
+  return {
+    label: `磁盘与挂载分区 (${shown} / ${count})`,
+    note: "按名称显示前 15 个分区，最后一项为其余分区中使用率最高的一个。总量包含未列出的分区。",
+  }
+}
+
 const HAN_PREFIX = /^\p{Script=Han}/u
 const GREATER_CHINA = new Set(["CN", "HK", "MO"])
 const VALID_IFACE = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/
