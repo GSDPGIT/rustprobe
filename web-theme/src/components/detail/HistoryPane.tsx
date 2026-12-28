@@ -140,7 +140,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
               />
             </Stack>
           ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
-          {tab !== "system" && data.unavailable !== "ping" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
+          {tab !== "system" && data.unavailable !== "ping" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} unavailableProbes={data.unavailableProbes} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
         </Stack>) : null,
   )
 })

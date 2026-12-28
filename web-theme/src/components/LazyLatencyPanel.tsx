@@ -28,7 +28,7 @@ export function LazyLatencyPanel({ nodeId }: { nodeId: number }) {
         </Flow>
       ) : err ? <div className="rounded-lg border border-danger/30 bg-danger/[0.04] py-6 text-center text-xs text-danger">{isEn ? `Chart failed: ${err}` : isJa ? `読み込み失敗: ${err}` : `延迟图表加载失败：${err}`}</div>
         : data && Widget ? (
-          <Widget ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} compact embedded headerExtra={picker} />
+          <Widget ping={data.ping} probes={data.probes} loss={data.loss} unavailableProbes={data.unavailableProbes} probeMeta={data.probe_meta} hours={hours} compact embedded headerExtra={picker} />
         ) : null}
     </Box>
   )

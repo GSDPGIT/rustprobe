@@ -54,11 +54,12 @@ function lossTone(loss: number | null) {
 
 export interface LatencyChartProps {
   ping: PingPoint[]; probes: Record<string, string>; loss?: Record<string, number>
+  unavailableProbes?: number[]
   probeMeta?: Record<string, ProbeMeta>; hours: number; compact?: boolean; embedded?: boolean
   headerExtra?: ComponentChildren; onRefresh?: () => void
 }
 
-export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = false, embedded = false, headerExtra, onRefresh }: LatencyChartProps) {
+export function LatencyChart({ ping, probes, loss, probeMeta, unavailableProbes, hours, compact = false, embedded = false, headerExtra, onRefresh }: LatencyChartProps) {
   const { uid, boxRef, width, smooth, setSmooth, connectGaps, setConnectGaps, view } = useLatencyView(ping, hours, compact ? 640 : 760)
   const { zoomRange, setZoomRange } = view
   const [hiddenSet, setHidden] = useState(() => new Set<number>())
@@ -187,6 +188,14 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
         </Flow>
       </Flow>
 
+      {!!unavailableProbes?.length && (
+        <details className="my-2 rounded-lg border border-danger/25 px-3 py-2 text-xs text-danger">
+          <summary className="cursor-pointer">{unavailableProbes.length} 条线路采样异常，已隐藏。{onRefresh ? "请刷新探测数据。" : "请重新打开图表。"}</summary>
+          <ul className="mt-1 max-h-32 overflow-auto break-words">
+            {unavailableProbes.map(id => <li key={id}>#{id} {probes[id]}</li>)}
+          </ul>
+        </details>
+      )}
       {!compact && chains.length > 0 && (
         <Flow wrap className="rounded-lg border border-brand/25 bg-brand/[0.05] px-3 py-2 text-[11px]">
           {chains.map((c) => (

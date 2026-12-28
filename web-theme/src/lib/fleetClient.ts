@@ -26,6 +26,7 @@ export interface PingPoint { task_id: number; ts: number; latency: number | null
 export interface ProbeMeta { kind: string; chain: string; interval: number; card_pin?: boolean }
 export interface HistoryResponse {
   unavailable?: "metrics" | "ping"
+  unavailableProbes?: number[]
   metrics: MetricPoint[]; ping: PingPoint[]; step?: number
   probes: Record<string, string>; loss?: Record<string, number>; probe_meta?: Record<string, ProbeMeta>
 }
@@ -204,7 +205,7 @@ export async function fetchNodeHistory(
       // A forced refresh can replace this request. Its predecessor still
       // resolves for existing callers but no longer owns the shared cache.
       if (historyPending.get(key) !== task) return payload
-      if (payload.unavailable) {
+      if (payload.unavailable || payload.unavailableProbes?.length) {
         historyStore.delete(key)
         return payload
       }

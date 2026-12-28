@@ -120,10 +120,55 @@ it("allows probes to share times but never merges conflicting rows for the same 
     expect((await current).ping).toBe(ping)
     const retry = fetchNodeHistory(111, 1, "ping", 480, true)
     replies[1]({ping:[...ping, {...a, latency:null, loss:100}]})
-    await expect(retry).rejects.toThrow(/探测/)
+    expect(await retry).toMatchObject({ ping: [b], unavailableProbes: [1] })
+    expect(peekNodeHistory(111, 1, "ping")).toBeNull()
+    const alone = fetchNodeHistory(111, 2, "ping")
+    replies[2]({ping:[a, {...a,latency:12}]})
+    await expect(alone).rejects.toThrow(/探测/)
     const inconsistent = fetchNodeHistory(111, 6, "ping")
-    replies[2]({ping:[{ ...a, latency:null, loss:0 }]})
+    replies[3]({ping:[{ ...a, latency:null, loss:0 }]})
     await expect(inconsistent).rejects.toThrow(/探测/)
+  }))
+
+it("keeps complete sibling probes and discards all buckets of a damaged lane, including later ones", () =>
+  withHistory(async replies => {
+    const a = { ts: 60, task_id: 1, latency: 22 }
+    const b = { ...a, task_id: 2, latency: 0 }
+    const c = { ...a, task_id: 3, latency: null, loss: 100 }
+    const d = { ...a, task_id: 4, latency: null, loss: 100 }
+    const rows = [a, b, c, d, {...a, ts: 120, latency: -1}, {...a, ts:180}, {...c, ts:NaN}]
+    const original = structuredClone(rows)
+    const read = fetchNodeHistory(113, 6)
+    replies[0]({ metrics: [metric], ping: rows, probes: {1:"bad",2:"ok",3:"broken",4:"down"},
+      loss:{1:0,2:0,3:100,4:100} })
+    const result = await read
+    expect(result).toMatchObject({metrics:[metric],ping:[b,d],unavailableProbes:[1,3]})
+    expect(result.unavailable).toBeUndefined()
+    expect(result.probes[3]).toBe("broken")
+    expect(result.loss).toEqual({2:0,4:100})
+    expect(rows).toEqual(original)
+    expect(peekNodeHistory(113, 6)).toBeNull()
+    const retry = fetchNodeHistory(113, 6)
+    expect(replies).toHaveLength(2)
+    replies[1]({metrics:[metric],ping:[a,b,c,d],unavailableProbes:[1]})
+    expect((await retry).unavailableProbes).toBeUndefined()
+    expect(peekNodeHistory(113, 6)?.ping).toHaveLength(4)
+  }))
+
+it("never guesses a damaged probe's owner and never conceals a simultaneous resource failure", () =>
+  withHistory(async replies => {
+    const ok = history(0).ping[0]
+    const bad = {...ok, task_id:2, loss:150}
+    const partial = fetchNodeHistory(114, 1)
+    replies[0]({metrics:[null],ping:[bad,ok]})
+    expect(await partial).toMatchObject({unavailable:"metrics", unavailableProbes:[2], ping:[ok]})
+    const unassigned = fetchNodeHistory(114, 1)
+    replies[1]({metrics:[metric],ping:[bad,ok,null]})
+    expect(await unassigned).toMatchObject({unavailable:"ping",ping:[]})
+    expect((await unassigned).unavailableProbes).toBeUndefined()
+    const allBad = fetchNodeHistory(114, 1)
+    replies[2]({metrics:[metric],ping:[bad]})
+    expect(await allBad).toMatchObject({unavailable:"ping",ping:[]})
   }))
 
 it("does not let a late partial response evict a newer healthy refresh", () =>

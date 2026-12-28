@@ -20,20 +20,29 @@ function metricSeries(input: MetricPoint[] | undefined): MetricPoint[] | null {
   return rows.some((row, i) => i > 0 && row.ts === rows[i - 1].ts) ? null : rows
 }
 
-function probeSeries(input: PingPoint[] | undefined): PingPoint[] | null {
+function probeSeries(input: PingPoint[] | undefined, damaged: Set<number>): PingPoint[] | null {
   if (!Array.isArray(input)) return null
   let rows = input
   const buckets = new Map<number, Set<number>>()
   for (let i = 0; i < input.length; i++) {
     const row = input[i]
-    if (!isSecond(row?.ts) || !Number.isSafeInteger(row.task_id) || row.task_id <= 0 ||
+    // Without a reliable owner, no particular probe can be trusted as complete.
+    if (!Number.isSafeInteger(row?.task_id) || row.task_id <= 0) return null
+    if (damaged.has(row.task_id)) continue
+    if (!isSecond(row.ts) ||
         (row.latency === null ? row.loss === 0 : !validLatency(row.latency)) ||
-        (row.loss !== undefined && telemetryPercent(row.loss) === null)) return null
+        (row.loss !== undefined && telemetryPercent(row.loss) === null)) {
+      damaged.add(row.task_id)
+      continue
+    }
     // History::flush emits one point per probe and bucket. A repeated
     // sample would be counted twice in the card but only once on hover.
     let seen = buckets.get(row.task_id)
     if (!seen) buckets.set(row.task_id, seen = new Set())
-    if (seen.has(row.ts)) return null
+    if (seen.has(row.ts)) {
+      damaged.add(row.task_id)
+      continue
+    }
     seen.add(row.ts)
     const band = row.band
     if (band !== undefined && (!Array.isArray(band) || band.length !== 2 ||
@@ -43,7 +52,11 @@ function probeSeries(input: PingPoint[] | undefined): PingPoint[] | null {
       rows[i] = { ...row, band: undefined }
     }
   }
-  return rows
+  if (!damaged.size) return rows
+  // Don't let an earlier or later sample survive on its own and suggest
+  // that we know the latest latency or the loss rate of an incomplete lane.
+  const healthy = rows.filter(row => !damaged.has(row.task_id))
+  return healthy.length ? healthy : null
 }
 
 function labels<T>(values: Record<string, T> | undefined, valid: (item: T) => boolean) {
@@ -61,7 +74,8 @@ function isMeta(item: ProbeMeta) {
 export function readNodeHistory(raw: unknown, series: "all" | "metrics" | "ping"): HistoryResponse {
   const data = raw as Partial<HistoryResponse> | null
   const metrics = metricSeries(data?.metrics)
-  const ping = probeSeries(data?.ping)
+  const damaged = new Set<number>()
+  const ping = probeSeries(data?.ping, damaged)
   if (!metrics && series === "metrics") throw new Error("系统资源采样无效，请重新读取")
   if (!ping && series === "ping") throw new Error("探测采样无效，请重新读取")
   if (!metrics && !ping) throw new Error("历史监控数据不完整，请重新读取")
@@ -72,6 +86,10 @@ export function readNodeHistory(raw: unknown, series: "all" | "metrics" | "ping"
   if (series === "all" && (!metrics || !ping)) out.unavailable = !metrics ? "metrics" : "ping"
   if (data?.loss) out.loss = labels(data.loss, value => telemetryPercent(value) !== null)
   if (data?.probe_meta) out.probe_meta = labels(data.probe_meta, isMeta)
+  if (ping && damaged.size) {
+    out.unavailableProbes = [...damaged]
+    for (const id of damaged) delete out.loss?.[id]
+  }
   if (data?.step && Number.isSafeInteger(data.step) && data.step > 0) out.step = data.step
   return out
 }

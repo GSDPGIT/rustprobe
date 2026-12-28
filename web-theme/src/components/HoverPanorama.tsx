@@ -183,7 +183,7 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
               {hoverConfig.hover_show_resources && resolvedData.unavailable !== "metrics" && (resolvedData.metrics.length > 0
                 ? <ResourceCharts points={resolvedData.metrics} hours={hours} memTotal={node.mem_total} diskTotal={node.disk_total} compact />
                 : <Block title="系统资源历史"><p className="text-[11px] text-muted-foreground">暂无该时间段的历史资源监控数据</p></Block>)}
-              {hoverConfig.hover_show_latency && resolvedData.unavailable !== "ping" && <LatencyChart ping={resolvedData.ping} probes={resolvedData.probes} loss={resolvedData.loss} probeMeta={resolvedData.probe_meta} hours={hours} compact embedded />}
+              {hoverConfig.hover_show_latency && resolvedData.unavailable !== "ping" && <LatencyChart ping={resolvedData.ping} probes={resolvedData.probes} loss={resolvedData.loss} unavailableProbes={resolvedData.unavailableProbes} probeMeta={resolvedData.probe_meta} hours={hours} compact embedded />}
             </>
           ) : null)}
 
