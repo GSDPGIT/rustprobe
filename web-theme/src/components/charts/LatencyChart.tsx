@@ -4,7 +4,7 @@ import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps, checkDrawing } from "@/lib/plotScales"
 import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -340,17 +340,15 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
 
 export interface E2EChartProps { samples: PushCheckSample[]; hours: number; name: string; color?: string }
 
-function summarizeE2ERows(rows: { ts: number; ok: boolean; val: number | null }[]) {
-  const failures: number[] = []
+function e2eScale(rows: { val: number | null }[]) {
   let min = Infinity, max = -Infinity
-  for (const { ts, ok, val } of rows) {
-    if (!ok) failures.push(ts)
+  for (const { val } of rows) {
     if (val !== null) {
       min = Math.min(min, val)
       max = Math.max(max, val)
     }
   }
-  return { yScale: computeMsScale(min, max, 200, 10, 10), failures }
+  return computeMsScale(min, max, 200, 10, 10)
 }
 
 export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" }: E2EChartProps) {
@@ -364,12 +362,12 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   const gapLimit = useMemo(() => gapThreshold(allRows), [allRows])
   const rows = useMemo(() => clipWindow(allRows, zoomRange), [allRows, zoomRange])
   const height = 256
-  const { yScale, failures } = useMemo(() => summarizeE2ERows(rows), [rows])
+  const yScale = useMemo(() => e2eScale(rows), [rows])
   const {
     minTs, maxTs, spanTs, plotW, baseY, xOf, yOf, axes, activePoint, syncX, flipLeft, drag, dragRect, handlers,
   } = useMillisPlot({ rows, gapLimit, ...view }, width, height, yScale)
-  const geo = useMemo(() => buildCurveAndArea(connectGaps ? rows : withGaps(rows, gapLimit), xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [rows, gapLimit, smooth, connectGaps, plotW, yScale, minTs, spanTs])
-  const failedXs = useMemo(() => failures.map(xOf), [failures, minTs, spanTs, plotW])
+  const { points, failedXs, failureCount } = useMemo(() => checkDrawing(rows, gapLimit, xOf, plotW, connectGaps), [rows, gapLimit, connectGaps, minTs, spanTs, plotW])
+  const geo = useMemo(() => buildCurveAndArea(points, xOf, (r) => ("val" in r && r.val !== null ? yOf(r.val) : null), baseY, smooth, connectGaps), [points, smooth, connectGaps, plotW, yScale, minTs, spanTs])
 
   if (!rows.length) {
     return <div className="rounded-xl border border-border/60 bg-muted/20 py-10 text-center text-xs text-muted-foreground">该时间窗口暂无端到端响应采样记录</div>
@@ -379,7 +377,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     <Flow wrap split className="text-[11px] text-muted-foreground">
       <Flow wrap className="tnum">
         {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "push",
-          failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示含失败请求的采样点 ({failedXs.length})</span></span>
+          failureCount > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 含失败请求的采样点 ({failureCount}){failedXs.length < failureCount && "，重叠标记已合并"}</span></span>
         )}
       </Flow>
       <Flow gap={1.5}>

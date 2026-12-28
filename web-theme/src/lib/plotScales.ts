@@ -170,6 +170,64 @@ export function withGaps<T extends Timed>(series: T[], threshold = gapThreshold(
   return result
 }
 
+type CheckRow = Timed & { ok: boolean; val: number | null }
+
+// Draw only the first, lowest, highest and last valid reading in each
+// pixel of a dense, chronological window. Hover and zoom use all rows.
+export function checkDrawing(rows: CheckRow[], gapLimit: number, xOf: (ts: number) => number, width: number, bridge: boolean) {
+  if (rows.length <= Math.max(720, width * 4)) {
+    const failedXs = rows.filter(row => !row.ok).map(row => xOf(row.ts))
+    return { points: bridge ? rows : withGaps(rows, gapLimit), failedXs, failureCount: failedXs.length }
+  }
+
+  const points: (CheckRow | { ts: number; gap: true })[] = []
+  const failedXs: number[] = []
+  let failureCount = 0, previous = -1
+  function keep(index: number) {
+    if (index === previous) return
+    // Inspect original neighbours, never the distance between thinned
+    // points. Each source interval is checked at most once.
+    if (!bridge && previous >= 0) {
+      for (let i = previous + 1; i <= index; i++) {
+        if (rows[i].val === null || rows[i].ts - rows[i - 1].ts > gapLimit) {
+          points.push({ ts: (rows[i - 1].ts + rows[i].ts) / 2, gap: true })
+          break
+        }
+      }
+    }
+    points.push(rows[index])
+    previous = index
+  }
+
+  let i = 0
+  while (i < rows.length) {
+    const pixel = Math.floor(xOf(rows[i].ts))
+    let first = -1, low = -1, high = -1, last = -1
+    let min = Infinity, max = -Infinity, marked = false
+    do {
+      const { ts, ok, val } = rows[i]
+      if (!ok) {
+        failureCount++
+        if (!marked) failedXs.push(xOf(ts))
+        marked = true
+      }
+      if (val !== null) {
+        if (first < 0) first = i
+        if (val < min) { min = val; low = i }
+        if (val > max) { max = val; high = i }
+        last = i
+      }
+      i++
+    } while (i < rows.length && Math.floor(xOf(rows[i].ts)) === pixel)
+    if (first < 0) continue
+    keep(first)
+    keep(Math.min(low, high))
+    keep(Math.max(low, high))
+    keep(last)
+  }
+  return { points, failedXs, failureCount }
+}
+
 export function rateAxis(minVal: number, maxVal: number): { domain: [number, number]; ticks: number[] } {
   const floorVal = Math.min(minVal, maxVal)
   let lo = 3
