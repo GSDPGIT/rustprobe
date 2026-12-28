@@ -1,4 +1,5 @@
 import { readJson } from "./textInput.ts"
+import { checkedRegistration } from "../../../web-shared/pushSubscription.ts"
 import { api, checked } from "./http.ts"
 import type * as Contract from "./types.ts"
 
@@ -165,9 +166,18 @@ export async function getVapidPublicKey(): Promise<{ public_key: string }> {
   return { public_key: r.public_key ?? r.vapid_public_key ?? r.key ?? "" }
 }
 
-export const subscribeWebPush = (body: { scope?: string; endpoint: string; keys: { p256dh: string; auth: string } }) =>
-  api<{ ok?: boolean }>("/webpush/subscribe", jsonInit("POST", { scope: "admin", ...body }))
+export async function subscribeWebPush(body: { scope?: string; endpoint: string; keys: { p256dh: string; auth: string } }) {
+  const receipt = await api<{ ok?: boolean }>("/webpush/subscribe", jsonInit("POST", { scope: "admin", ...body }))
+  checkedRegistration(receipt)
+  return receipt
+}
 
-export const testWebPush = () => api<{ ok?: boolean; sent?: number }>("/webpush/test", jsonInit("POST"))
+export async function testWebPush() {
+  const receipt = await api<{ ok?: boolean; sent?: number; error?: string }>("/webpush/test", jsonInit("POST"))
+  if (receipt?.ok !== true || receipt.error || !Number.isSafeInteger(receipt.sent) || !receipt.sent || receipt.sent < 1) {
+    throw new Error("未能确认测试通知已投递，请检查设备订阅")
+  }
+  return receipt
+}
 
 export const triggerRemoteBackup = () => api<Contract.RemoteBackupResult>("/db/backup-remote", jsonInit("POST"))

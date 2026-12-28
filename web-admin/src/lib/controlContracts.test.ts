@@ -506,6 +506,7 @@ await withFetch(async mock => {
     if (url.startsWith("/api/admin/gitops/export")) return new Response("ping_tasks:\n  - name: HK\n", { headers: { "content-type": "text/yaml; charset=utf-8" } })
     if (url === "/api/admin/gitops/import") return jsonRes({ ok: true, applied: { ping_tasks: 1 } })
     if (url === "/api/webpush/vapid-public-key") return jsonRes({ public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFg" })
+    if (url === "/api/webpush/test") return jsonRes({ ok: true, sent: 2 })
     if (url === "/api/db/backup-remote") return jsonRes({ ok: true, bytes: 4096, target: "s3" })
     return jsonRes({ ok: true, id: 1 })
   })
@@ -551,8 +552,16 @@ await withFetch(async mock => {
 
   ok((await client.getVapidPublicKey()).public_key.startsWith("BEl62"))
   await client.subscribeWebPush({ endpoint: "https://fcm.googleapis.com/fcm/send/1", keys: { p256dh: "k1", auth: "a1" } })
-  await client.testWebPush()
+  eq((await client.testWebPush()).sent, 2)
   deq(await client.triggerRemoteBackup(), { ok: true, bytes: 4096, target: "s3" })
+  for (const body of [{}, { ok: false }, { ok: true, id: 0 }, { ok: true, error: "failed" }]) {
+    mock(async () => jsonRes(body))
+    await assert.rejects(client.subscribeWebPush({ endpoint: "https://example.invalid/device", keys: { p256dh: "k", auth: "a" } }))
+  }
+  for (const body of [{}, { ok: false, sent: 1 }, { ok: true, sent: 0 }, { ok: true, sent: 1.5 }]) {
+    mock(async () => jsonRes(body))
+    await assert.rejects(client.testWebPush())
+  }
 
   mock(async () => jsonRes({ base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" }))
   deq(await client.fetchFxRates(), { base: "USD", rates: { USD: 1, CNY: 6.685924, EUR: 0.92 }, source: "live" })

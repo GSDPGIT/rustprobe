@@ -1,4 +1,5 @@
-import { useCurrent, useEscape, useState } from "@/lib/lifetime"
+import { useCurrent, useEscape, useRef, useState } from "@/lib/lifetime"
+import { cancelPushSubscription, checkedRegistration, readPushSubscription, type PushState } from "../../../web-shared/pushSubscription"
 import { Action, Flow, Stack, Tiles, Tracks } from "@/components/Layout"
 import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
@@ -18,43 +19,70 @@ const TABS = [["webhook", "Webhook"], ["webpush", "浏览器推送"], ["rss", "R
 export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: StatusSubscribeModalProps) {
   const [tab, setTab] = useState<"webhook" | "webpush" | "rss">("webhook"), [webhookUrl, setWebhookUrl] = useState("")
   const [busy, setBusy] = useState(false), [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
-  const [copied, setCopied] = useState(false), [pushActive, setPushActive] = useState(false)
+  const [copied, setCopied] = useState(false), [device, setDevice] = useState<PushState>("checking")
+  const scope = `status:${slug}`
+  const operationRef = useRef(false), revisionRef = useRef(0)
   const fullRssUrl = `${location.origin}${rssUrl}`
   const pushSupported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window
 
   useEscape(onClose)
 
-  useCurrent(live => {
+  async function refreshDevice() {
+    const request = ++revisionRef.current
+    setDevice("checking")
+    setMsg(null)
+    try {
+      const current = await readPushSubscription(scope, apiPost)
+      if (request === revisionRef.current) setDevice(current)
+    } catch {
+      if (request !== revisionRef.current) return
+      setDevice("unknown")
+      setMsg({ ok: false, text: "未能确认当前设备的订阅状态，请重新检查。" })
+    }
+  }
+
+  useCurrent(() => {
     if (!pushSupported || tab !== "webpush") return
-    setPushActive(false)
-    navigator.serviceWorker.getRegistration().then((r) => r?.pushManager.getSubscription()).then(async (sub) => {
-      const auth = sub?.toJSON().keys?.auth
-      if (!sub || !auth) return
-      const { active } = await apiPost<{ active: boolean }>("/webpush/subscription", { scope: `status:${slug}`, endpoint: sub.endpoint, auth })
-      if (live()) setPushActive(active)
-    }).catch(() => {})
+    void refreshDevice()
+    return () => { revisionRef.current++ }
   }, [pushSupported, slug, tab])
+
+  function changeTab(next: typeof tab) {
+    if (operationRef.current || next === tab) return
+    revisionRef.current++
+    setDevice("checking")
+    setTab(next)
+    setMsg(null)
+  }
 
   const submitWebhook = async (event: Event) => {
     event.preventDefault()
+    if (operationRef.current) return
     const target = webhookUrl.trim()
     if (!target.startsWith("https://")) return setMsg({ ok: false, text: "请输入以 https:// 开头的公网 Webhook 地址" })
+    operationRef.current = true
     setBusy(true); setMsg(null)
     try {
-      await apiPost(`/status-pages/${encodeURIComponent(slug)}/subscribe`, { kind: "webhook", target })
-      setMsg({ ok: true, text: "Webhook 订阅成功！状态页发布或更新故障事件时将自动推送。" }); setWebhookUrl("")
-    } catch (err) { setMsg({ ok: false, text: (err as Error).message || "订阅失败，请稍后再试" }) } finally { setBusy(false) }
+      checkedRegistration(await apiPost(`/status-pages/${encodeURIComponent(slug)}/subscribe`, { kind: "webhook", target }))
+      setMsg({ ok: true, text: "已订阅提交的 Webhook 地址。状态页发布或更新故障事件时将自动推送。" })
+      setWebhookUrl(value => value.trim() === target ? "" : value)
+    } catch (err) { setMsg({ ok: false, text: (err as Error | null)?.message || "订阅失败，请稍后再试" }) }
+    finally { operationRef.current = false; setBusy(false) }
   }
 
   const toggleWebPush = async () => {
     if (!pushSupported) return setMsg({ ok: false, text: "当前浏览器环境不支持 Web Push 锁屏推送（需 HTTPS 或 localhost）。" })
+    if (operationRef.current || device === "checking") return
+    if (device === "unknown") return refreshDevice()
+    operationRef.current = true
+    revisionRef.current++
     setBusy(true); setMsg(null)
     try {
-      if (pushActive) {
-        const sub = await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription()
-        const auth = sub?.toJSON().keys?.auth
-        if (sub && auth) await apiPost("/webpush/subscription", { scope: `status:${slug}`, endpoint: sub.endpoint, auth, cancel: true })
-        setPushActive(false); return
+      if (device) {
+        await cancelPushSubscription(scope, device, apiPost)
+        setDevice(false)
+        setMsg({ ok: true, text: "已取消此状态页推送。" })
+        return
       }
       if ((await Notification.requestPermission()) !== "granted") return setMsg({ ok: false, text: "浏览器通知权限未开启，请在地址栏允许通知后重试。" })
       const keyRes = await api<{ public_key?: string; vapid_public_key?: string; key?: string }>("/webpush/vapid-public-key")
@@ -63,10 +91,15 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
       if (!(await navigator.serviceWorker.getRegistration())) await navigator.serviceWorker.register("/sw.js")
       const reg = await navigator.serviceWorker.ready
       const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(pubKey) }))
-      const raw = sub.toJSON()
-      await apiPost("/webpush/subscribe", { scope: `status:${slug}`, endpoint: raw.endpoint ?? sub.endpoint, keys: { p256dh: raw.keys?.p256dh ?? "", auth: raw.keys?.auth ?? "" } })
-      setPushActive(true); setMsg({ ok: true, text: "浏览器锁屏推送已成功开启！发生服务事件时将第一时间提醒。" })
-    } catch (err) { setMsg({ ok: false, text: (err as Error).message || (pushActive ? "取消订阅失败" : "开启 Web Push 失败") }) } finally { setBusy(false) }
+      const { p256dh, auth } = sub.toJSON().keys ?? {}
+      if (!sub.endpoint || !p256dh || !auth) throw new Error("当前设备订阅信息不完整，请重新检查订阅")
+      checkedRegistration(await apiPost("/webpush/subscribe", { scope, endpoint: sub.endpoint, keys: { p256dh, auth } }))
+      setDevice({ endpoint: sub.endpoint, auth })
+      setMsg({ ok: true, text: "浏览器锁屏推送已成功开启！发生服务事件时将第一时间提醒。" })
+    } catch (err) {
+      setDevice("unknown")
+      setMsg({ ok: false, text: (err as Error | null)?.message || (device ? "取消订阅失败" : "开启 Web Push 失败") })
+    } finally { operationRef.current = false; setBusy(false) }
   }
 
   const copyRss = async () => { try { await navigator.clipboard.writeText(fullRssUrl); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch {} }
@@ -81,7 +114,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
 
         <Tiles columns={3} gap={1} className="rounded-lg bg-muted/70 p-1 text-xs">
           {TABS.map(([k, label]) => (
-            <Action key={k} onClick={() => { setTab(k); setMsg(null) }} className={cn("rounded-md py-1.5 font-medium transition-all", tab === k ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</Action>
+            <Action key={k} disabled={busy} onClick={() => changeTab(k)} className={cn("rounded-md py-1.5 font-medium transition-all", tab === k ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground")}>{label}</Action>
           ))}
         </Tiles>
 
@@ -95,8 +128,8 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
         {tab === "webpush" && (
           <Stack space={3} className="text-xs">
             <p className="leading-relaxed text-muted-foreground">使用原生 W3C VAPID Web Push 标准订阅本状态页，无需保持网页打开即可接收系统级桌面/锁屏推送提醒。</p>
-            <Action disabled={busy} onClick={() => void toggleWebPush()} className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary py-2 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
-              <IconBell className="size-3.5" />{busy ? "正在处理订阅…" : pushActive ? "取消此状态页推送" : "开启当前设备浏览器推送"}
+            <Action disabled={busy || (pushSupported && device === "checking")} onClick={() => void toggleWebPush()} className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-primary py-2 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50">
+              <IconBell className="size-3.5" />{busy ? "正在处理订阅…" : !pushSupported ? "检查浏览器支持" : device === "checking" ? "正在检查订阅…" : device === "unknown" ? "重新检查订阅" : device ? "取消此状态页推送" : "开启当前设备浏览器推送"}
             </Action>
           </Stack>
         )}

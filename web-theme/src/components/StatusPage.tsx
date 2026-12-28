@@ -434,7 +434,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             <footer className="pt-2 text-center text-[11px] text-muted-foreground">Powered by RustProbe · © 2026 GSDP</footer>
           </>
         )}</main>
-      {subOpen && SubModal && <SubModal slug={slug} pageTitle={data?.page.title || slug} rssUrl={rssUrl} onClose={() => setSubOpen(false)} />}
+      {subOpen && SubModal && <SubModal key={slug} slug={slug} pageTitle={data?.page.title || slug} rssUrl={rssUrl} onClose={() => setSubOpen(false)} />}
     </Box>
   )
   return page
