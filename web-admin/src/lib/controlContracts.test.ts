@@ -502,7 +502,7 @@ await withFetch(async mock => {
       return jsonRes({ rules: [{ id: 1, node_id: 5, provider: "cloudflare", zone_id: "z1", record_name: "hk.example.com", ip_mode: "ipv4", last_ip: "", last_sync_at: 0, last_error: "", enabled: 1 }, { id: 2, node_id: 9, provider: "aliyun", zone_id: "ak", record_name: "jp.example.com", ip_mode: "both", last_ip: "", last_sync_at: 0, last_error: "", enabled: 1 }] })
     }
     if (url === "/api/nodes/5/rbl-check") return jsonRes({ ok: true, rbl_hits: ["zen.spamhaus.org"] })
-    if (url === "/api/admin/status-subscribers" && method === "GET") return jsonRes({ subscribers: [{ id: 3, page_slug: "vip", kind: "webhook", target_mask: "https://hooks.slack.com/***", created_at: 1700000000 }] })
+    if (url === "/api/admin/status-subscribers" && method === "GET") return jsonRes({ subscribers: [{ id: 3, page_slug: "vip", kind: "webhook", target_mask: "https://hooks.example.test/••••", created_at: 1700000000, revision: "a".repeat(64) }] })
     if (url.startsWith("/api/admin/gitops/export")) return new Response("ping_tasks:\n  - name: HK\n", { headers: { "content-type": "text/yaml; charset=utf-8" } })
     if (url === "/api/admin/gitops/import") return jsonRes({ ok: true, applied: { ping_tasks: 1 } })
     if (url === "/api/webpush/vapid-public-key") return jsonRes({ public_key: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFg" })
@@ -545,7 +545,13 @@ await withFetch(async mock => {
   await client.updateDdnsRule(1, { ip_mode: "both", enabled: false }); await client.syncDdnsRule(1); await client.deleteDdnsRule(1)
 
   deq((await client.checkNodeRbl(5)).rbl_hits, ["zen.spamhaus.org"])
-  eq((await client.listStatusSubscribers())[0].page_slug, "vip"); await client.deleteStatusSubscriber(3)
+  const subscriber = (await client.listStatusSubscribers())[0]
+  eq(subscriber.page_slug, "vip")
+  await client.deleteStatusSubscriber(subscriber)
+  eq(calls.at(-1)?.url, `/api/admin/status-subscribers/3?revision=${"a".repeat(64)}`)
+  const count = calls.length
+  await assert.rejects(() => client.deleteStatusSubscriber({ ...subscriber, revision: undefined }), /订阅版本/)
+  eq(calls.length, count)
 
   const yml = await client.exportGitops("yaml")
   ok(yml.startsWith("ping_tasks:")); eq((await client.importGitops("yaml", yml)).applied?.ping_tasks, 1)

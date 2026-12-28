@@ -110,7 +110,7 @@ export interface OpsPort { proto: string; local: string; pid: number; name: stri
 export interface OpsExecResponse { req_id?: string; ok: boolean; status?: "not_dispatched" | "unknown" | "finished" | "rejected"; error: string; data?: { processes?: OpsProcess[]; ports?: OpsPort[]; message?: string } }
 
 export interface StatusPageItem { id: number; revision?: string; slug: string; title: string; subtitle: string; logo_url: string; custom_domain?: string; groups?: string; node_ids?: number[]; nodes?: number[]; show_hardware: boolean; show_matrix: boolean; created_at?: number }
-export interface StatusSubscriber { id: number; page_slug: string; kind: string; target_mask: string; created_at: number }
+export interface StatusSubscriber { id: number; revision?: string; page_slug: string; kind: string; target_mask: string; created_at: number }
 export interface IncidentItem { id: number; revision?: string; node_ids?: number[]; page_slug: string; title: string; severity: IncidentSeverity; status: IncidentStatus; body: string; created_at: number; updated_at?: number; resolved_at?: number | null }
 export interface AlertLogItem { id: number; created_at: number; event: string; node_name: string; channel_id: number | null; channel_name: string; channel_kind: string; title: string; message: string; status: string; http_code: number | null; error_msg: string; route_recorded?: boolean }
 export interface ApiKeyItem { id: number; name: string; prefix: string; scopes: string; created_at: number; last_used_at?: number | null }

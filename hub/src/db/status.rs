@@ -8,7 +8,7 @@ use ring::hmac;
 
 use super::models::{
     format_id_csv, mask_subscriber_target, IncidentInput,
-    IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, WebPushSubRow,
+    IncidentRow, StatusPageInput, StatusPageRow, StatusSubscriberRow, SubscriberReview, WebPushSubRow,
 };
 use super::schema::next_id;
 
@@ -125,6 +125,7 @@ impl Db {
         reader Vec status_pages() => StatusPageRow::ORDERED;
         reader Option status_page_by_slug(slug: &str) => StatusPageRow::BY_SLUG;
         reader Vec incidents() => IncidentRow::RECENT;
+        reader Vec subscriber_reviews() => SubscriberReview::ORDERED;
     }
 
     pub(crate) const MAX_STATUS_PAGES: i64 = 32;
@@ -365,7 +366,16 @@ impl Db {
         })
     }
 
-    delete_by_id!(delete_status_subscriber, status_subscriber);
+    pub(crate) fn delete_status_subscriber(&self, id: i64, expected: Option<&str>) -> Result<bool> {
+        self.immediate(|tx| {
+            if let Some(revision) = expected {
+                let Some(current) = read_optional(tx, SubscriberReview::BY_ID, [id], SubscriberReview::decode)?
+                    else { return Ok(false) };
+                require!(current.revision == revision, "访客订阅已变化，请刷新列表后重新核对");
+            }
+            apply_changed(tx, "DELETE FROM status_subscriber WHERE id = ?1", [id])
+        })
+    }
 
     // Subscription IDs are monotonic within a database. A page rename or
     // cancellation removes the old row even if the same URL subscribes again.
@@ -505,6 +515,43 @@ impl Db {
         apply_changed(&conn, "DELETE FROM webpush_subscription WHERE id = ?1", [id])
     }
 }
+
+#[cfg(test)]
+storage_case!(admin_subscriber_list_hides_legacy_delivery_paths, |db| {
+    let source = "192.0.2.15".parse()?;
+    let id = db.create_status_subscriber_from_client("", None, "webhook",
+        "https://hooks.example.test/mock-path?channel=demo", source)?;
+    db.conn().execute("UPDATE status_subscriber SET target_mask = ?2 WHERE id = ?1",
+        (id, "https://hooks.example.test/mock-path…••••"))?;
+    let rows = db.status_subscribers(None)?;
+    assert!(!rows[0].target_mask.contains("mock-path"));
+    assert!(rows[0].target.contains("mock-path"));
+    let listed = db.subscriber_reviews()?;
+    assert_eq!(listed[0].target_mask, "https://hooks.example.test/••••");
+    assert_eq!(mask_subscriber_target("invalid-path"), "••••");
+    assert_eq!(mask_subscriber_target("https://demo@example.test:8443/short?q=x#other"), "https://example.test:8443/••••");
+});
+
+#[cfg(test)]
+storage_case!(subscriber_review_does_not_cross_a_restore_with_the_same_id_and_mask, "review-restore", |dir| {
+    let snap = dir.0.join("alternate.db");
+    let db = Db::open(dir.0.join("live.db").to_str().unwrap())?;
+    let other = Db::open(dir.0.join("source.db").to_str().unwrap())?;
+    let source = "192.0.2.18".parse()?;
+    let id = db.create_status_subscriber_from_client("", None, "webhook", "https://hooks.example.test/first", source)?;
+    let alt = other.create_status_subscriber_from_client("", None, "webhook", "https://hooks.example.test/second", source)?;
+    assert_eq!(id, alt);
+    let old = db.subscriber_reviews()?.pop().unwrap();
+    other.conn().execute("UPDATE status_subscriber SET created_at = ?1", [old.created_at])?;
+    other.backup_into(snap.to_str().unwrap())?;
+    db.restore_from(snap.to_str().unwrap())?;
+    let new = db.subscriber_reviews()?.pop().unwrap();
+    assert_eq!(old.target_mask, new.target_mask);
+    assert_ne!(old.revision, new.revision);
+    assert!(db.delete_status_subscriber(id, Some(&old.revision)).is_err());
+    assert!(db.delete_status_subscriber(id, Some(&new.revision))?);
+    assert!(!db.delete_status_subscriber(id, Some(&new.revision))?);
+});
 
 #[cfg(test)]
 storage_case!(old_status_page_editor_cannot_republish_hidden_hardware, |db| {

@@ -428,10 +428,25 @@ scenarios! {
                     Ok(Json(StatusSubscribeBody { kind: "webhook".into(), target: target.into(), page_id: None })),
                 )
             };
-            let subscribe = || call("https://hooks.example.com/a");
+            let subscribe = || call("https://hooks.example.com/fixture-12345");
             let b1 = response_json(subscribe().await, usize::MAX).await?;
             let b2 = response_json(subscribe().await, usize::MAX).await?;
             assert_eq!(b1["id"], b2["id"]);
+            let listing = admin_list_status_subscribers(Admin(app.clone())).await;
+            let data = response_json(listing, 65536).await?;
+            let sub = &data["subscribers"][0];
+            assert!(!data.to_string().contains("fixture-12345"));
+            assert!(sub["target_mask"].as_str().unwrap().contains("hooks.example.com"));
+            assert!(sub.get("target").is_none() && sub.get("target_enc").is_none());
+            assert_eq!(sub["revision"].as_str().map(str::len), Some(64));
+            let subscriber = (Admin(app.clone()), Path(sub["id"].as_i64().unwrap()));
+            let stale = Query(status::StatusReview { revision: Some(String::new()) });
+            let rejected = admin_delete_status_subscriber(subscriber, stale).await;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let subscriber = (Admin(app.clone()), Path(sub["id"].as_i64().unwrap()));
+            let current = Query(status::StatusReview { revision: Some(sub["revision"].as_str().unwrap().into()) });
+            assert!(admin_delete_status_subscriber(subscriber, current).await.status().is_success());
+            assert!(app.db.status_subscribers(None)?.is_empty());
 
             let svg_resp = badge_summary(
                 State(app.clone()),

@@ -167,10 +167,10 @@ export const syncDdnsRule = (id: number) =>
 export const checkNodeRbl = (id: number) =>
   api<{ ok?: boolean; rbl_hits?: string[]; hits?: string[]; checked_at?: number }>(`/nodes/${id}/rbl-check`, jsonInit("POST"))
 
-export const {
-  list: listStatusSubscribers,
-  remove: deleteStatusSubscriber,
-} = crudApi<Contract.StatusSubscriber, never>("/admin/status-subscribers", "subscribers", "status_subscribers")
+export const listStatusSubscribers = listReader<Contract.StatusSubscriber>("/admin/status-subscribers", "subscribers", "status_subscribers")
+export async function deleteStatusSubscriber(item: Contract.StatusSubscriber) {
+  await api(`/admin/status-subscribers/${item.id}?revision=${reviewedVersion(item, "订阅")}`, { method: "DELETE" })
+}
 
 export async function exportGitops(format: Contract.GitopsFormat): Promise<string> {
   const res = await checked(`/admin/gitops/export?format=${encodeURIComponent(format)}`)

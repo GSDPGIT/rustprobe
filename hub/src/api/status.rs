@@ -386,11 +386,11 @@ pub async fn subscribe_status_page(
 }
 
 pub async fn admin_list_status_subscribers(Admin(app): Admin) -> Response {
-    reply::field("subscribers", app.db.status_subscribers(None))
+    ([(header::CACHE_CONTROL, "no-store")], reply::field("subscribers", app.db.subscriber_reviews())).into_response()
 }
 
 pub async fn admin_delete_status_subscriber(
-    (Admin(app), Path(id)): AdminPath,
+    (Admin(app), Path(id)): AdminPath, Query(review): Query<StatusReview>,
 ) -> Response {
-    crate::api::changed(app.db.delete_status_subscriber(id), Some("订阅记录不存在"))
+    crate::api::changed(app.db.delete_status_subscriber(id, review.revision.as_deref()), Some("订阅记录不存在"))
 }

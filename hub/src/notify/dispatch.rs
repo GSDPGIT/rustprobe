@@ -578,7 +578,7 @@ scenarios!(@group paused {
         let mut sent = 0;
         let pending = dispatch_incident_request(&app, &published, original, &slots, async { sent += 1; });
         let change = async {
-            app.db.delete_status_subscriber(original).unwrap();
+            app.db.delete_status_subscriber(original, None).unwrap();
             let fresh = register().unwrap();
             slots.add_permits(1);
             fresh

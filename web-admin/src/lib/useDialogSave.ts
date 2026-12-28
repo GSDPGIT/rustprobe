@@ -139,7 +139,7 @@ export function useRowEditor<T extends { id: number }>(onSaved: () => void) {
 
 // Keep the confirmation open on failure. Refresh only after the success toast and close.
 type DeletePlan<T> = {
-  remove: `/${string}` | ((id: number) => Promise<unknown>)
+  remove: `/${string}` | ((id: number, target: T) => Promise<unknown>)
   message: string | ((target: T) => string)
   reload: () => void; afterRemove?: (target: T) => void
 }
@@ -153,7 +153,7 @@ export function useConfirmDelete<T extends { id: number }>({ remove, message, re
     if (!target || writing.current) return
     const request = () => typeof remove === "string"
       ? api(`${remove}/${target.id}`, { method: "DELETE" })
-      : remove(target.id)
+      : remove(target.id, target)
     return commit(request, () => typeof message === "string" ? message : message(target), reload)
   }
   const dialog = { busy, onClose: () => setTarget(null), onConfirm: confirm }

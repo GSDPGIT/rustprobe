@@ -157,7 +157,7 @@ export function StatusSubscribersFold() {
   const { items, refresh } = useCollection(listStatusSubscribers, true)
 
   const [pending, setPending, deletion] = useConfirmDelete<StatusSubscriber>({
-    remove: deleteStatusSubscriber,
+    remove: (_, target) => deleteStatusSubscriber(target),
     message: "已移除该访客故障订阅",
     reload: refresh,
   })
@@ -178,13 +178,13 @@ export function StatusSubscribersFold() {
                 <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal uppercase">{sub.kind}</Badge>
                 <code className="truncate font-mono text-foreground">{sub.target_mask}</code>
               </Flow>
-              <div className="tnum text-muted-foreground">订阅于 {formatTs(sub.created_at)}</div>
+              <div className="tnum text-muted-foreground">订阅 #{sub.id} · {formatTs(sub.created_at)}</div>
             </Stack>
             <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
           </Flow>
         ))}
       </SettingsList>
     ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
-    {pending && <ConfirmDialog title="移除该访客故障订阅？" description={`移除后发布或更新故障公告时将不再向 ${pending.target_mask} 推送通知。`} confirmLabel="确认移除" {...deletion} />}
+    {pending && <ConfirmDialog title={`移除访客订阅 #${pending.id}？`} description={`${pending.page_slug ? "/s/" + pending.page_slug : "全局状态页"} · ${formatTs(pending.created_at)} · ${pending.target_mask}。移除后，该订阅将不再收到故障公告。`} confirmLabel="确认移除" {...deletion} />}
   </>)
 }

@@ -1029,6 +1029,27 @@ impl PushCheckInput {
     }
 }
 
+// The operator list does not need to decrypt any delivery URLs. Include
+// the sealed value in comparisons: two endpoints may have the same mask.
+read_model! {
+    #[derive(Serialize)]
+    SubscriberReview from status_subscriber (row) {
+        ORDERED: "ORDER BY id DESC",
+        BY_ID: "WHERE id = ?1",
+    } {
+        id: i64,
+        page_slug: String,
+        kind: String,
+        target_mask: String => mask_subscriber_target(&row.next::<String>()?),
+        created_at: i64,
+        revision: String as target_enc => {
+            let sealed = row.next::<String>()?;
+            let snapshot = serde_json::json!([id, &page_slug, &kind, &target_mask, created_at, sealed]);
+            super::schema::sha256_hex(&snapshot.to_string())
+        },
+    }
+}
+
 read_model! {
     exposed StatusSubscriberRow from status_subscriber (row, key: &Keyring) {
         ORDERED: "ORDER BY id DESC",
@@ -1038,7 +1059,7 @@ read_model! {
         kind: String,
         #[serde(skip_serializing)]
         target: String as target_enc => key.open(&row.next::<String>()?),
-        target_mask: String,
+        target_mask: String => mask_subscriber_target(&row.next::<String>()?),
         created_at: i64,
     }
 }
@@ -1113,14 +1134,14 @@ pub(super) fn format_id_csv(ids: &[i64]) -> String {
 }
 
 pub(super) fn mask_subscriber_target(target: &str) -> String {
-    let trimmed = target.trim();
-    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
-        let host = parsed.host_str().unwrap_or("webhook");
-        let path_head: String = parsed.path().chars().take(18).collect();
-        return format!("{}://{}{}…••••", parsed.scheme(), host, path_head);
+    // A short webhook credential may be the entire first path component.
+    // Reapply to old stored masks as well as new registrations.
+    if let Ok(url) = reqwest::Url::parse(target.trim()) {
+        if matches!(url.scheme(), "http" | "https") && url.has_host() {
+            return format!("{}/••••", url.origin().ascii_serialization());
+        }
     }
-    let head: String = trimmed.chars().take(16).collect();
-    format!("{head}…••••")
+    "••••".to_owned()
 }
 
 struct StrictCursor<'a>(&'a Row<'a>, usize);
