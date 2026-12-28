@@ -6,6 +6,11 @@ import type * as Contract from "./types.ts"
 export const gbOf = (base: number): number => (base === 1000 ? 1000 : 1024) ** 3
 export const GIB = gbOf(1024)
 
+export function capacityPercent(used: number | undefined, capacity: number): number | undefined {
+  if (used == null || !Number.isFinite(used) || used < 0 || !Number.isFinite(capacity) || capacity <= 0) return undefined
+  return Math.min(100, (used / capacity) * 100)
+}
+
 export function diskListSummary(shown: number, count?: number) {
   if (!shown) return { label: "磁盘总量", note: "" }
   const label = `磁盘与挂载分区 (${shown})`

@@ -10,6 +10,7 @@ import { nameText } from "@/components/ScopePickers"
 import { chartFrame, chartPanel, TrendChart } from "@/components/TrendChart"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/controlClient"
 import { bytes, rate, uptime } from "@/lib/displayUnits"
+import { capacityPercent } from "@/lib/fleetHelpers"
 import { ContainersSection, DiskList, GpuSection, HomelabSection, NodeBadgeSection, RoutesAndUnlocksSection, SecurityPostureSection, ServicesSection, SmartSection, UptimeStrip } from "./DrawerSections"
 import { levelTextClass, StatusPill, UsageBar } from "./fleetUi"
 
@@ -62,12 +63,10 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
   const muteLeft = Math.max(0, (until ?? 0) - nowSec)
 
   const [probing, probe] = useDialogSave()
-  const memCap = m?.mem_total || node.mem_total || 0
-  const swapCap = m?.swap_total || node.swap_total || 0
-  const occupied = (bytes: number | undefined, capacity: number) =>
-    bytes !== undefined && capacity > 0 ? Math.min(100, (bytes / capacity) * 100) : 0
-  const memPct = occupied(m?.mem_used, memCap)
-  const swapPct = occupied(m?.swap_used, swapCap)
+  const memCap = m?.mem_total ?? node.mem_total ?? 0
+  const swapCap = m?.swap_total ?? node.swap_total ?? 0
+  const memPct = capacityPercent(m?.mem_used, memCap)
+  const swapPct = capacityPercent(m?.swap_used, swapCap)
 
   const doReprobe = () => probe(async () => {
     const r = await reprobeNode(node.id)
@@ -112,12 +111,14 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
           </MetricTile>
 
           <MetricTile icon={MemoryStick} label="内存与交换分区" reading={
-            <span className={`tnum text-sm font-semibold ${m ? levelTextClass(memPct, 80, 92) : ""}`}>{m && memCap > 0 ? `${memPct.toFixed(1)}%` : "—"}</span>
+            <span className={`tnum text-sm font-semibold ${memPct != null ? levelTextClass(memPct, 80, 92) : ""}`}>{memPct != null ? `${memPct.toFixed(1)}%` : "—"}</span>
           }>
-            {m && memCap > 0 && <UsageBar percent={memPct} warn={80} crit={92} />}
-            <div className="tnum text-xs text-muted-foreground">{m ? `${bytes(m.mem_used)} / ${bytes(memCap)}` : bytes(memCap)}{m?.mem_cached !== undefined && m.mem_cached > 0 && `（缓存 ${bytes(m.mem_cached)}）`}</div>
+            {memPct != null && <UsageBar percent={memPct} warn={80} crit={92} />}
+            <div className="tnum text-xs text-muted-foreground">{memCap > 0 ? `${m && memPct != null ? bytes(m.mem_used) : "—"} / ${bytes(memCap)}` : "容量未知"}{m?.mem_cached !== undefined && m.mem_cached > 0 && `（缓存 ${bytes(m.mem_cached)}）`}</div>
             <Flow wrap split className="tnum text-[11px] text-muted-foreground">
-              <span>Swap：{swapCap > 0 ? `${m ? bytes(m.swap_used) : "0 B"} / ${bytes(swapCap)} (${swapPct.toFixed(0)}%)` : "未启用"}</span>
+              <span>Swap：{swapCap > 0
+                ? m && swapPct != null ? `${bytes(m.swap_used)} / ${bytes(swapCap)} (${swapPct.toFixed(0)}%)` : `— / ${bytes(swapCap)}`
+                : m?.swap_total === 0 ? "未启用" : "—"}</span>
               {(m?.oom_kills ?? 0) > 0 && <span className="inline-flex items-center gap-0.5 font-medium text-over"><ShieldAlert className="size-3" /> OOM {m!.oom_kills} 次</span>}
             </Flow>
           </MetricTile>
@@ -141,7 +142,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
         <HomelabSection pve={m?.pve} zfs={m?.zfs} ups={m?.ups} />
         <RoutesAndUnlocksSection routes={m?.routes} unlocks={m?.unlocks} />
         <GpuSection gpus={m?.gpus} />
-        <DiskList disks={m?.disks} mountCount={m?.disk_mount_count} totalUsed={m?.disk_used ?? 0} totalSize={m?.disk_total || node.disk_total || 0} />
+        <DiskList disks={m?.disks} mountCount={m?.disk_mount_count} totalUsed={m?.disk_used} totalSize={m?.disk_total ?? node.disk_total ?? 0} />
         <SmartSection smart={m?.smart} />
         <ContainersSection containers={m?.containers} running={m?.containers_running} total={m?.containers_total} />
         <NodeBadgeSection node={node} site={p.site} />

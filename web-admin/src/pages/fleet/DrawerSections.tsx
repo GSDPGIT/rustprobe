@@ -4,7 +4,7 @@ import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Sh
 import { copy, Segments } from "@/components/FieldKit"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
-import { diskListSummary } from "@/lib/fleetHelpers"
+import { capacityPercent, diskListSummary } from "@/lib/fleetHelpers"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar, infoCard } from "./fleetUi"
 
 const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "移动", INTL: "国际" }
@@ -170,20 +170,21 @@ export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
   ), { gap: 2.5 })
 }
 
-export function DiskList({ disks, mountCount, totalUsed, totalSize }: { disks?: DiskMount[]; mountCount?: number; totalUsed: number; totalSize: number }) {
-  const rows: DiskMount[] = disks?.length ? disks : totalSize > 0 ? [{ mount: "全部分区", fs: "", total: totalSize, used: totalUsed }] : []
+export function DiskList({ disks, mountCount, totalUsed, totalSize }: { disks?: DiskMount[]; mountCount?: number; totalUsed?: number; totalSize: number }) {
+  const rows = disks?.length ? disks : totalSize > 0 ? [{ mount: "全部分区", fs: "", total: totalSize, used: totalUsed }] : []
+  const totalText = totalUsed != null && capacityPercent(totalUsed, totalSize) != null ? bytes(totalUsed) : "—"
   const summary = diskListSummary(disks?.length ?? 0, mountCount)
   const grid = sampleGrid(rows, HardDrive, summary.label, disk => {
-    const pct = occupied(disk.used, disk.total)
+    const pct = capacityPercent(disk.used, disk.total)
     return infoCard({ key: `${disk.mount}-${disk.fs}`, className: "py-2" },
       <Flow split>
         <Flow shrinkable gap={1.5}><code className="truncate font-mono font-medium">{disk.mount}</code>{disk.fs && <StatusPill>{disk.fs}</StatusPill>}</Flow>
-        <span className={`tnum shrink-0 font-medium ${levelTextClass(pct, 80, 90)}`}>{pct.toFixed(1)}%</span>
+        <span className={`tnum shrink-0 font-medium ${pct != null ? levelTextClass(pct, 80, 90) : ""}`}>{pct != null ? `${pct.toFixed(1)}%` : "—"}</span>
       </Flow>,
-      <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>,
-      <div className="tnum mt-1 text-[11px] text-muted-foreground">{bytes(disk.used)} / {bytes(disk.total)}</div>,
+      pct != null && <div className="mt-1.5"><UsageBar percent={pct} warn={80} crit={90} /></div>,
+      <div className="tnum mt-1 text-[11px] text-muted-foreground">{pct != null && disk.used != null ? bytes(disk.used) : "用量未知"} / {disk.total > 0 ? bytes(disk.total) : "容量未知"}</div>,
     )
-  }, { hideCount: true, right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {bytes(totalUsed)} / {bytes(totalSize)}</span> })
+  }, { hideCount: true, right: totalSize > 0 && <span className="tnum text-xs text-muted-foreground">总计 {totalText} / {bytes(totalSize)}</span> })
   return summary.note ? <Stack space={2}>{grid}<p className="text-xs text-muted-foreground">{summary.note}</p></Stack> : grid
 }
 

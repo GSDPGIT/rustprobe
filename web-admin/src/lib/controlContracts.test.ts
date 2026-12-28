@@ -3,7 +3,7 @@ import assert, { withFetch } from "./contractHarness.ts"
 import { readFileSync } from "node:fs"
 import * as client from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
-import { assignment, diskListSummary, withArrivals } from "./fleetHelpers.ts"
+import { assignment, capacityPercent, diskListSummary, withArrivals } from "./fleetHelpers.ts"
 import { editNode, prepareNode, switchMeter } from "./nodeDraft.ts"
 import { editProbe, prepareProbe, regionChoices } from "./probeDraft.ts"
 import { encodeQr, qrSvgPath } from "./qr.ts"
@@ -14,6 +14,12 @@ const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
 // Date, clock, timezone, rank & diff helpers
+for (const [used, total] of [[undefined, 400], [0, 0], [42, 0], [-1, 50], [NaN, 500], [1, Infinity]] as const) {
+  eq(capacityPercent(used, total), undefined)
+}
+eq(capacityPercent(0, 400), 0)
+eq(capacityPercent(15, 40), 37.5)
+eq(capacityPercent(500, 400), 100)
 eq(diskListSummary(2).note, "")
 eq(diskListSummary(16, 16).note, "")
 eq(diskListSummary(0).label, "磁盘总量")
