@@ -167,7 +167,28 @@ export const syncDdnsRule = (id: number) =>
 export const checkNodeRbl = (id: number) =>
   api<{ ok?: boolean; rbl_hits?: string[]; hits?: string[]; checked_at?: number }>(`/nodes/${id}/rbl-check`, jsonInit("POST"))
 
-export const listStatusSubscribers = listReader<Contract.StatusSubscriber>("/admin/status-subscribers", "subscribers", "status_subscribers")
+export async function listStatusSubscribers(): Promise<Contract.StatusSubscriber[]> {
+  const data = await api<{ subscribers?: unknown; status_subscribers?: unknown }>("/admin/status-subscribers", { cache: "no-store" })
+  const rows = Array.isArray(data) ? data : data?.subscribers ?? data?.status_subscribers
+  const ids = new Set<number>()
+  if (!Array.isArray(rows)) throw Error("未收到访客订阅列表")
+  return rows.map(row => {
+    if (!Number.isSafeInteger(row?.id) || row.id < 1 || ids.has(row.id) ||
+        typeof row.page_slug !== "string" || typeof row.kind !== "string" ||
+        typeof row.target_mask !== "string" || !Number.isSafeInteger(row.created_at)) {
+      throw Error("访客订阅列表不完整或出现重复编号")
+    }
+    ids.add(row.id)
+    // Old hubs may include part of the delivery path in the stored mask.
+    let target_mask = "••••"
+    try {
+      const url = new URL(row.target_mask)
+      if (url.protocol === "https:" || url.protocol === "http:") target_mask = url.origin + "/••••"
+    } catch { /* Keep unrecognized destinations hidden. */ }
+    const { id, page_slug, kind, created_at, revision } = row
+    return { id, page_slug, kind, created_at, revision, target_mask }
+  })
+}
 export async function deleteStatusSubscriber(item: Contract.StatusSubscriber) {
   await api(`/admin/status-subscribers/${item.id}?revision=${reviewedVersion(item, "订阅")}`, { method: "DELETE" })
 }

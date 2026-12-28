@@ -48,5 +48,5 @@ export function useCollection<T>(load: () => Promise<T[]>, quiet = false, option
   const { data, error, refresh, replace } = useResource(load, options?.enabled, options?.settled)
   useLoadFailure(error, quiet)
   const items = useMemo(() => data ?? [], [data])
-  return { rows: error ? items : data, items, refresh, replace }
+  return { rows: error ? items : data, items, refresh, replace, error }
 }

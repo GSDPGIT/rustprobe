@@ -645,6 +645,17 @@ await withFetch(async mock => {
   await assert.rejects(() => client.statusPages.remove({ ...page, revision: "" }), /状态页版本/)
   eq(writes.length, 6)
 
+  for (const broken of [{}, { subscribers: null }, { subscribers: [{}] }, [subscriber, subscriber]]) {
+    mock(async () => jsonRes(broken))
+    await assert.rejects(client.listStatusSubscribers, /订阅列表/)
+  }
+  mock(async () => jsonRes({ subscribers: [] }))
+  deq(await client.listStatusSubscribers(), [])
+  mock(async () => jsonRes({ status_subscribers: [{ ...subscriber, target_mask: "https://hooks.example.test/legacy-path", target: "not-for-display" }] }))
+  const masked = (await client.listStatusSubscribers())[0]
+  eq(masked.target_mask, "https://hooks.example.test/••••")
+  ok(!("target" in masked))
+
   eq(client.computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
   ok(client.computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)
   const hSum = client.summarizeLatencyHealth([{ id: 10, name: "HK-Good" } as never, { id: 20, name: "US-Degraded" } as never], mat)

@@ -154,19 +154,30 @@ export function IncidentModal({ initial, editing, pages, onClose, onSaved }: Row
 }
 
 export function StatusSubscribersFold() {
-  const { items, refresh } = useCollection(listStatusSubscribers, true)
+  const { items, rows, error, refresh } = useCollection(listStatusSubscribers, true)
 
   const [pending, setPending, deletion] = useConfirmDelete<StatusSubscriber>({
-    remove: (_, target) => deleteStatusSubscriber(target),
+    remove: async (_, target) => {
+      if (error || !items.some(item => item.id === target.id && item.revision === target.revision)) {
+        throw Error("无法核对当前订阅，请取消并重新读取列表")
+      }
+      await deleteStatusSubscriber(target)
+    },
     message: "已移除该访客故障订阅",
     reload: refresh,
   })
 
   return foldSection({
     title: "访客故障订阅列表", summary: "查看并管理公开状态页访客登记的故障与维护公告 Webhook 订阅（目标地址在库内加密存储并脱敏展示）",
-    badge: <Badge variant={items.length > 0 ? "secondary" : "outline"} className="tnum font-normal">{items.length} 个活跃订阅</Badge>,
+    badge: <Badge variant={items.length > 0 ? "secondary" : "outline"} className="tnum font-normal">
+      {error ? "读取失败" : rows === null ? "正在读取" : `${items.length} 个活跃订阅`}
+    </Badge>,
     onOpen: refresh,
   }, <>
+    {error && <Flow wrap split>
+      <span role="alert">{items.length ? "刷新失败，以下为上次读取的订阅，暂不能移除。" : "订阅列表读取失败。"}</span>
+      <Button size="xs" variant="outline" onClick={() => void refresh()}>重新读取</Button>
+    </Flow>}
     {items.length > 0 ? (
       <SettingsList>
         {items.map((sub) => (
@@ -180,11 +191,12 @@ export function StatusSubscribersFold() {
               </Flow>
               <div className="tnum text-muted-foreground">订阅 #{sub.id} · {formatTs(sub.created_at)}</div>
             </Stack>
-            <Button size="icon" variant="ghost" title="移除此订阅" aria-label="移除此订阅" onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
+            <Button size="icon" variant="ghost" disabled={!!error} title="移除此订阅" aria-label={`移除订阅 #${sub.id}`} onClick={() => setPending(sub)}><Trash2 className="size-3.5 text-destructive" /></Button>
           </Flow>
         ))}
       </SettingsList>
-    ) : <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
+    ) : error ? null : rows === null ? <EmptyBox>正在读取订阅…</EmptyBox> :
+      <EmptyBox>暂无访客登记 Webhook 故障订阅。访客可在分身状态页自助订阅故障进展通知。</EmptyBox>}
     {pending && <ConfirmDialog title={`移除访客订阅 #${pending.id}？`} description={`${pending.page_slug ? "/s/" + pending.page_slug : "全局状态页"} · ${formatTs(pending.created_at)} · ${pending.target_mask}。移除后，该订阅将不再收到故障公告。`} confirmLabel="确认移除" {...deletion} />}
   </>)
 }
