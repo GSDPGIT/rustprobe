@@ -615,6 +615,10 @@ await withFetch(async mock => {
   await client.saveIncident(event, { ...event, status: "resolved" })
   eq(writes[2].url, "/api/admin/incidents/42")
   eq(writes[2].body.status, "resolved")
+  eq(writes[2].body.base_page_slug, "vip")
+  await client.saveIncident({}, { ...event, page_id: 7 })
+  eq(writes[3].body.page_id, 7)
+  ok(!("base_page_slug" in writes[3].body))
   deq(writes[2].body.node_ids, [5])
   ok(!("created_at" in writes[2].body))
 

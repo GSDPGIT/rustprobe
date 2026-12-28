@@ -21,7 +21,7 @@ export default function StatusPages({ site }: { site: string }) {
     savedNotice(okMsg, refresh)
   })
 
-  const origin = site.replace(/\/$/, ""), ongoingCount = (incidents ?? []).filter((i) => i.status !== "resolved").length
+  const origin = site.replace(/\/$/, ""), ongoingCount = (incidents ?? []).filter((i) => i.status !== "resolved" && !i.page_slug.startsWith("archived:")).length
   return stack({},
     <Flow wrap split>
       <Segments label="状态页与公告切换" value={tab} onPick={setTab} options={[
@@ -69,6 +69,8 @@ export default function StatusPages({ site }: { site: string }) {
     tab === "incidents" && (
       <Stack space={3}>
         {(incidents ?? []).map((item) => {
+          const archived = item.page_slug.startsWith("archived:")
+          const owner = pages?.find(page => page.slug === item.page_slug)
           const sev = SEVERITY_INFO[item.severity] ?? SEVERITY_INFO.info
           const st = STATUS_INFO[item.status] ?? ((item.status as string) === "maintenance" ? STATUS_INFO.scheduled : STATUS_INFO.investigating)
           return panelCard({ key: item.id, className: "gap-3 p-5" },
@@ -76,14 +78,14 @@ export default function StatusPages({ site }: { site: string }) {
               <Stack space={1} className="min-w-0 flex-1">
                 <Flow wrap>
                   <StatusTag tone={st.tone}>{st.label}</StatusTag><StatusTag tone={sev.tone}>{sev.label}</StatusTag>
-                  <Badge variant="secondary" className="font-mono font-normal">{item.page_slug ? `/s/${item.page_slug}` : "全局所有状态页"}</Badge>
+                  <Badge variant="secondary" className="font-mono font-normal">{archived ? `已归档 · 原 /s/${item.page_slug.slice(9)}` : item.page_slug ? `/s/${item.page_slug}` : "全局所有状态页"}</Badge>
                   <h3 className="font-medium">{item.title}</h3>
                 </Flow>
                 <div className="tnum text-xs text-muted-foreground">发布于 {formatTs(item.created_at)}{item.updated_at && item.updated_at !== item.created_at ? ` · 更新于 ${formatTs(item.updated_at)}` : ""}</div>
               </Stack>
               <Flow fixed gap={1}>
-                {item.status !== "resolved" && (
-                  <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction(() => saveIncident(item, { ...item, status: "resolved" }), `已将「${item.title}」标记为已恢复`)}>
+                {!archived && item.status !== "resolved" && (
+                  <Button size="xs" variant="outline" disabled={busy || (!!item.page_slug && !owner)} onClick={() => void runAction(() => saveIncident(item, { ...item, page_id: owner?.id, status: "resolved" }), `已将「${item.title}」标记为已恢复`)}>
                     <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" /> 标记已恢复
                   </Button>
                 )}
@@ -98,7 +100,7 @@ export default function StatusPages({ site }: { site: string }) {
     ),
     <StatusSubscribersFold />,
     pageDraft && <StatusPageModal {...pageDraft} nodes={nodes} />,
-    pageToDelete && <ConfirmDialog title={`删除分身状态页「${pageToDelete.title}」？`} description={`删除后公开路径 /s/${pageToDelete.slug} 与对应的 RSS 订阅源将立即失效（不影响节点本身）。`} confirmLabel="删除状态页" busy={busy} onClose={() => setPageToDelete(null)} onConfirm={() => void runAction(async () => { await statusPages.remove(pageToDelete.id); setPageToDelete(null) }, `已删除状态页 /s/${pageToDelete.slug}`)} />,
+    pageToDelete && <ConfirmDialog title={`删除分身状态页「${pageToDelete.title}」？`} description={`公开路径 /s/${pageToDelete.slug} 与订阅将失效。该页专属公告会归档，重新使用同一路径也不会自动公开。节点不受影响。`} confirmLabel="删除状态页" busy={busy} onClose={() => setPageToDelete(null)} onConfirm={() => void runAction(async () => { await statusPages.remove(pageToDelete.id); setPageToDelete(null) }, `已删除状态页 /s/${pageToDelete.slug}`)} />,
     incidentDraft && <IncidentModal {...incidentDraft} pages={pages ?? []} />,
     incidentToDelete && <ConfirmDialog title={`删除公告「${incidentToDelete.title}」？`} description="该条故障/维护时间轴记录将从状态页与 RSS 中永久移除。" confirmLabel="确认删除" busy={busy} onClose={() => setIncidentToDelete(null)} onConfirm={() => void runAction(async () => { await incidentApi.remove(incidentToDelete.id); setIncidentToDelete(null) }, "已删除公告记录")} />,
   )

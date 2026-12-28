@@ -118,7 +118,10 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![id, input.slug, input.title, input.subtitle, input.logo_url, input.groups.as_deref().unwrap_or_default(), node_csv, i64::from(input.show_hardware), i64::from(input.show_matrix), domain, crate::unix_now()],
             "该状态页路径 slug 已被占用",
-        ).map(|_| id)
+        )?;
+        // Older versions left scoped incidents behind when their page was removed.
+        Self::archive_incidents(tx, &input.slug)?;
+        Ok(id)
     }
 
     pub(crate) fn update_status_page(&self, id: i64, input: &StatusPageInput) -> Result<bool> {
@@ -144,6 +147,9 @@ impl Db {
             "该状态页路径 slug 已被占用",
         )?;
         if prev_slug != input.slug {
+            Self::archive_incidents(tx, &input.slug)?;
+            apply_sql(tx, "UPDATE incident SET page_slug = ?2 WHERE page_slug = ?1 AND page_slug <> ''",
+                (&prev_slug, &input.slug))?;
             Self::purge_status_subscriptions(tx, &prev_slug)?;
         }
         Ok(changed)
@@ -156,9 +162,16 @@ impl Db {
     pub(crate) fn delete_status_page(&self, id: i64) -> Result<bool> {
         self.immediate(|tx| {
             let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
+            Self::archive_incidents(tx, &slug)?;
             Self::purge_status_subscriptions(tx, &slug)?;
             apply_changed(tx, "DELETE FROM status_page WHERE id = ?1", [id])
         })
+    }
+
+    // ':' cannot occur in a public slug. Keep the original path for the
+    // operator without making these records global or assigning a new owner.
+    fn archive_incidents(conn: &Connection, slug: &str) -> Result<()> {
+        apply_sql(conn, "UPDATE incident SET page_slug = 'archived:' || page_slug WHERE page_slug = ?1 AND page_slug <> ''", [slug])
     }
 
     fn purge_status_subscriptions(conn: &Connection, slug: &str) -> Result<()> {
@@ -177,7 +190,22 @@ impl Db {
 
     pub(crate) fn save_incident(&self, target: Option<i64>, input: &IncidentInput) -> Result<Option<PublishedIncident>> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
+            if input.page_slug.is_empty() {
+                require!(input.page_id.is_none(), "全局公告不能指定状态页编号");
+            } else {
+                let owner: Option<i64> = read_optional(&tx, "SELECT id FROM status_page WHERE slug = ?1",
+                    [&input.page_slug], |row| row.get(0))?;
+                require!(owner.is_some() && (input.page_id.is_none() || input.page_id == owner),
+                    "目标状态页已变化，请刷新并重新选择展示范围");
+            }
             let id = if let Some(id) = target {
+                let Some(previous) = read_optional(&tx, "SELECT page_slug FROM incident WHERE id = ?1",
+                    [id], |row| row.get::<_, String>(0))? else { return Ok(None) };
+                let matches = match &input.base_page_slug {
+                    Some(base) => *base == previous,
+                    None => !previous.starts_with("archived:"),
+                };
+                require!(matches, "公告展示范围已变化，请刷新后重新核对");
                 let sql = "UPDATE incident SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
                            node_ids = COALESCE(?7, node_ids), updated_at = ?8,
                            resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
@@ -422,6 +450,55 @@ impl Db {
         apply_changed(&conn, "DELETE FROM webpush_subscription WHERE id = ?1", [id])
     }
 }
+
+#[cfg(test)]
+storage_case!(page_rename_moves_incidents_without_leaking_them_to_a_reused_slug, |db| {
+    let page = |slug: &str| StatusPageInput { slug: slug.into(), title: "Status".into(), ..Default::default() };
+    let id = db.create_status_page(&page("east"))?;
+    let event = IncidentInput { title: "Maintenance".into(), page_slug: "east".into(), ..Default::default() };
+    db.save_incident(None, &event)?;
+    db.update_status_page(id, &page("west"))?;
+    db.create_status_page(&page("east"))?;
+    assert_eq!(db.public_incidents(Some("east"), 0)?.len(), 0);
+    assert_eq!(db.public_incidents(Some("west"), 0)?.len(), 1);
+    assert!(db.public_incidents(None, 0)?.is_empty());
+});
+
+#[cfg(test)]
+storage_case!(deleting_a_page_retains_private_history_without_republishing_it, |db| {
+    let page = StatusPageInput { slug: "east".into(), title: "Status".into(), ..Default::default() };
+    let id = db.create_status_page(&page)?;
+    db.save_incident(None, &IncidentInput { title: "Global".into(), ..Default::default() })?;
+    db.save_incident(None, &IncidentInput { title: "Scoped".into(), page_slug: "east".into(), ..Default::default() })?;
+    db.delete_status_page(id)?;
+    db.create_status_page(&page)?;
+    assert_eq!(db.incidents()?.len(), 2);
+    let feed = db.public_incidents(Some("east"), 0)?;
+    assert_eq!(feed.len(), 1);
+    assert_eq!(feed[0].title, "Global");
+    assert_eq!(db.public_incidents(None, 0)?.len(), 1);
+    let old = db.incidents()?.into_iter().find(|event| event.title == "Scoped").unwrap();
+    assert_eq!(old.page_slug, "archived:east");
+    let mut draft = IncidentInput { title: "Reissued".into(), page_slug: "east".into(), ..Default::default() };
+    assert!(db.save_incident(Some(old.id), &draft).is_err());
+    draft.base_page_slug = Some("east".into());
+    assert!(db.save_incident(Some(old.id), &draft).is_err());
+    draft.base_page_slug = Some(old.page_slug);
+    db.save_incident(Some(old.id), &draft)?.unwrap();
+    assert_eq!(db.public_incidents(Some("east"), 0)?.len(), 2);
+});
+
+#[cfg(test)]
+storage_case!(stale_page_choices_cannot_publish_incidents, |db| {
+    let page = StatusPageInput { slug: "east".into(), title: "Status".into(), ..Default::default() };
+    let id = db.create_status_page(&page)?;
+    let event: IncidentInput = serde_json::from_value(json!({"title":"Draft", "page_slug":"east", "page_id":id}))?;
+    db.delete_status_page(id)?;
+    assert!(db.save_incident(None, &event).is_err());
+    db.create_status_page(&page)?;
+    assert!(db.save_incident(None, &event).is_err());
+    assert!(db.incidents()?.is_empty());
+});
 
 #[cfg(test)]
 storage_case!(queued_incident_keeps_its_publication_audience, |db| {

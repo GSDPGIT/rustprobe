@@ -48,7 +48,7 @@ export const fetchLatencyMatrix = (hours = 24) => api<Contract.LatencyMatrixResp
 type PageFields = Pick<Contract.StatusPageItem, "slug" | "title" | "subtitle" | "logo_url" | "custom_domain" | "show_matrix" | "show_hardware"> & {
   node_ids: number[]
 }
-type Announcement = Pick<Contract.IncidentItem, "page_slug" | "title" | "severity" | "status" | "body">
+type Announcement = Pick<Contract.IncidentItem, "page_slug" | "title" | "severity" | "status" | "body"> & { page_id?: number }
 
 export const statusPages = crudApi<Contract.StatusPageItem, PageFields & Pick<Contract.StatusPageItem, "groups" | "nodes">>(
   "/admin/status-pages", "pages", "status_pages",
@@ -64,9 +64,11 @@ export async function saveStatusPage({ id, groups }: Partial<Contract.StatusPage
   else await statusPages.update(id, payload)
 }
 
-export async function saveIncident({ id, node_ids }: Partial<Contract.IncidentItem>, fields: Announcement) {
-  const { page_slug, title, severity, status, body } = fields
-  const payload = { page_slug, title, severity, status, body, node_ids }
+export async function saveIncident(initial: Partial<Contract.IncidentItem>, fields: Announcement) {
+  const { id, node_ids } = initial
+  const { page_slug, page_id, title, severity, status, body } = fields
+  const base_page_slug = id === undefined ? undefined : initial.page_slug
+  const payload = { page_slug, page_id, base_page_slug, title, severity, status, body, node_ids }
   if (id === undefined) await incidents.create(payload)
   else await incidents.update(id, payload)
 }

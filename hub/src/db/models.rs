@@ -550,6 +550,8 @@ editor_input! {
             severity: String,
             status: String,
             page_slug: String,
+            page_id: Option<i64>,
+            base_page_slug: Option<String>,
             node_ids: Option<Vec<i64>> [deserialize_with = "deser_id_list"],
         }
     }

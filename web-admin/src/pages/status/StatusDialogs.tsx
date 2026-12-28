@@ -66,7 +66,9 @@ export function StatusPageModal({ initial, editing, nodes, onClose, onSaved }: R
       <Columns>
         <LiteralField
           label="路径标识 (slug)"
-          hint={`公开访问地址：/s/${cleanSlug || "example"}`}
+          hint={editing && initial.slug !== cleanSlug
+            ? "更改路径后，已有公告将迁移到新路径，原路径的订阅将失效。"
+            : `公开访问地址：/s/${cleanSlug || "example"}`}
           autoFocus={!editing}
           maxLength={48}
           styleKey="lower"
@@ -98,15 +100,20 @@ export function StatusPageModal({ initial, editing, nodes, onClose, onSaved }: R
     </>)
 }
 
+const scopeKey = (page: StatusPageItem) => `${page.id}:${page.slug}`
+
 export function IncidentModal({ initial, editing, pages, onClose, onSaved }: RowEditor<IncidentItem> & { pages: StatusPageItem[] }) {
+  const original = pages.find(page => page.slug === initial.page_slug)
   const { draft, set, replace, field } = useDraft(() => ({
-    scope: initial.page_slug || GLOBAL_KEY,
+    scope: initial.page_slug ? (original ? scopeKey(original) : "__missing__") : GLOBAL_KEY,
     title: initial.title ?? "",
     severity: initial.severity ?? "warning",
     status: (initial.status as string | undefined) === "maintenance" ? "scheduled" as const : initial.status ?? "investigating",
     body: initial.body ?? "",
   }))
   const { scope, status, severity, body } = draft
+  const selected = pages.find(page => scopeKey(page) === scope)
+  const unavailable = scope !== GLOBAL_KEY && !selected
 
   const insertStamp = () => {
     const dt = new Date(), p = (n: number) => String(n).padStart(2, "0")
@@ -117,7 +124,8 @@ export function IncidentModal({ initial, editing, pages, onClose, onSaved }: Row
   const formSave = useFormSave(onClose, commit => {
     const title = draft.title.trim()
     if (!title) return "请填写故障或维护公告标题"
-    const payload = { page_slug: scope === GLOBAL_KEY ? "" : scope, title, severity, status, body: body.trim() }
+    if (unavailable) return "原状态页已不可用，请重新选择展示范围后再发布"
+    const payload = { page_slug: selected?.slug ?? "", page_id: selected?.id, title, severity, status, body: body.trim() }
     return commit(() => saveIncident(initial, payload), editing ? "公告时间轴已更新" : "公告已发布", onSaved)
   })
 
@@ -133,8 +141,9 @@ export function IncidentModal({ initial, editing, pages, onClose, onSaved }: Row
       />
       <Columns columns={3}>
         <ChoiceField label="展示范围" value={scope} onValueChange={value => set("scope", value)}>
+          {unavailable && <SelectItem value={scope} disabled>原页面不可用，请重新选择</SelectItem>}
           <SelectItem value={GLOBAL_KEY}>全局所有页面</SelectItem>
-          {pages.map((p) => <SelectItem key={p.slug} value={p.slug}>/s/{p.slug} ({p.title})</SelectItem>)}
+          {pages.map((p) => <SelectItem key={p.id} value={scopeKey(p)}>/s/{p.slug} ({p.title})</SelectItem>)}
         </ChoiceField>
         <CatalogField label="影响等级" value={severity} catalog={SEVERITY_INFO} onPick={value => set("severity", value)} />
         <CatalogField label="当前进展状态" value={status} catalog={STATUS_INFO} onPick={value => set("status", value)} />
