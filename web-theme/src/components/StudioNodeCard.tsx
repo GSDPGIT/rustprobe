@@ -3,7 +3,7 @@ import { Box, spark, Tracks, Action, FlexItem, Flow, Tiles, type ComponentChildr
 import { EditionPanel } from "./EditionPanel"
 import { memo } from "@/lib/renderCache"
 import { cn } from "@/lib/classNames"
-import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/fleetClient"
+import type { FocusProbeRow, Node, PublicPushCheck } from "@/lib/fleetClient"
 import type { ProbePlaceholderConfig, TargetCurrency } from "@/lib/appearanceSchema"
 import type { StudioSkinDef } from "@/lib/studioSkins"
 import { CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
@@ -146,7 +146,7 @@ function DonutGauge({ pctVal, size = 44, stroke = 4, track, fill, fg, label }: {
 
 export type Card = {
   node: Node; skin: StudioSkinDef; showBilling: boolean; showCardRoutes?: boolean; showCardUnlocks?: boolean; showSla?: boolean; slaStripBars?: number
-  targetCurrency: TargetCurrency; focusProbes?: FocusProbeItem[]; pushChecks?: PublicPushCheck[]; probeStripBars?: number; pushStripBars?: number
+  targetCurrency: TargetCurrency; focusProbes?: FocusProbeRow[]; pushChecks?: PublicPushCheck[]; probeStripBars?: number; pushStripBars?: number
   probePlaceholder?: ProbePlaceholderConfig; onOpen: (id: number) => void; onShare: (node: Node) => void; onWarmDetail: () => void
   onHoverEnter?: (node: Node, el: HTMLElement, clientY: number) => void
   onHoverLeave?: (nodeId: number, clientX: number, clientY: number, relatedTarget: EventTarget | null) => void

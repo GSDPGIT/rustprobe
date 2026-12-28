@@ -2,7 +2,7 @@ import { fetchFocusProbes, fetchPublicPushChecks, REQUEST_TIMEOUT_MS, type Focus
 import { poll } from "./lifetime"
 
 const period = 60_000
-export type Feed<T> = { rows: T, failed: boolean, receivedAt?: number }
+export type Feed<T> = { rows: T, failed: boolean, receivedAt?: number, partial?: number }
 type Update<T> = StripRead<T> | "resume" | "tick"
 
 // Do not flag ordinary background polls as failures. On returning from a
@@ -27,20 +27,35 @@ export function updateChecks(previous: Feed<PublicPushCheck[]>, event: Update<Pu
 }
 
 export function updateProbes(previous: Feed<FocusProbesMap>, event: Update<FocusProbesMap>, now = Date.now()) {
-  return updateFeed(previous, event, {}, (rows, refreshState) => {
+  const next = updateFeed(previous, event, {}, (rows, refreshState) => {
     const cached: FocusProbesMap = {}
     for (const [id, items] of Object.entries(rows)) {
-      cached[id] = items.map(row => ({ ...row, refreshState }))
+      cached[id] = items.map(row => row.refreshState === "failed" ? row : { ...row, refreshState })
     }
     return cached
   }, now)
+  if (next === previous || next.failed) return next
+  let partial = 0
+  for (const items of Object.values(next.rows)) {
+    if (items.some(row => row.refreshState === "failed")) partial++
+  }
+  return partial ? { ...next, partial } : next
 }
 
-export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: boolean) {
+export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: boolean, partial = 0) {
+  const warning = feedWarning(checks, probes, en, ja)
+  if (!partial || probes) return warning
+  const detail = en ? `Some probe readings are unavailable on ${partial} ${partial === 1 ? "node" : "nodes"}.`
+    : ja ? `${partial} 台のノードで一部のプローブ値を取得できません。`
+    : `${partial} 个节点的部分探测数据无法读取。`
+  return warning ? warning + " " + detail : detail
+}
+
+function feedWarning(checks: boolean, probes: boolean, en: boolean, ja: boolean) {
   if (!checks && !probes) return ""
   const both = checks && probes
-  if (en) return `${both ? "Link and probe updates" : checks ? "Link updates" : "Probe updates"} failed. Any displayed bars are from the last successful refresh.`
-  if (ja) return `${both ? "リンクとプローブ" : checks ? "リンク" : "プローブ"}の更新に失敗しました。表示中の棒グラフは前回取得したデータです。`
+  if (en) return `${both ? "Link and probe updates" : checks ? "Link updates" : "Probe updates"} failed. Affected charts show the last successful refresh.`
+  if (ja) return `${both ? "リンクとプローブ" : checks ? "リンク" : "プローブ"}の更新に失敗しました。対象の棒グラフは前回取得したデータです。`
   return `${both ? "链路与探测数据" : checks ? "链路数据" : "探测数据"}更新失败，相关柱状图仅显示上次成功读取的记录。`
 }
 

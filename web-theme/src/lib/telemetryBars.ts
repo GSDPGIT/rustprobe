@@ -1,4 +1,4 @@
-import type { FocusProbeItem, PublicPushCheck } from "./fleetClient"
+import type { FocusProbeRow, PublicPushCheck } from "./fleetClient"
 
 type LatencyPoint = { ms: number | null; ok: boolean }
 export const validLatency = (ms: number | null | undefined): ms is number =>
@@ -68,7 +68,7 @@ export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_
   return { tone: "ok", text: validLatency(m.last_ping_ms) ? `${Math.round(m.last_ping_ms)} ms` : en ? "OK" : "正常" }
 }
 
-export function focusReading(m: Pick<FocusProbeItem, "bars" | "latest_ms" | "fail_rate" | "refreshState">, en: boolean, ja: boolean): Reading & { rate: number | null } {
+export function focusReading(m: Pick<FocusProbeRow, "bars" | "latest_ms" | "fail_rate" | "refreshState">, en: boolean, ja: boolean): Reading & { rate: number | null } {
   if (m.refreshState) return { ...updateNotice(m.refreshState, en, ja), rate: null }
   // The hub also returns fail_rate=0 for a pin with no observations yet.
   const last = m.bars?.at(-1)

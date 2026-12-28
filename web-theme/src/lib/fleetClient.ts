@@ -33,7 +33,11 @@ export interface FocusProbeItem {
   source: "ping"; task_id: number; name: string; kind: string; chain: string
   interval: number; latest_ms: number | null; fail_rate: number; bars: FocusProbeBar[]
 }
-export type FocusProbesMap = Record<string, FocusProbeItem[]>
+// Keep a failed slot in position without inventing a task id or a reading.
+export type FocusProbeRow = FocusProbeItem | {
+  name: string; refreshState: "failed"; latest_ms: null; fail_rate: null; bars: []
+}
+export type FocusProbesMap = Record<string, FocusProbeRow[]>
 export interface PushCheckSample { ts: number; ok: boolean; ping_ms: number | null; msg: string }
 export interface PublicPushCheck {
   refreshState?: "waiting" | "failed"
@@ -210,11 +214,24 @@ export function normalizeFocusProbes(raw: unknown): FocusProbesMap {
   if (!nested || typeof nested !== "object" || Array.isArray(nested)) throw new Error("探测列表无效")
 
   const normalized: FocusProbesMap = {}
+  let valid = 0, invalid = 0
   for (const [nodeKey, value] of Object.entries(nested)) {
     const items: FocusProbeItem[] = Array.isArray(value) ? value : [value]
-    if (!/^[1-9]\d*$/.test(nodeKey)) throw new Error("探测采样无效")
-    normalized[nodeKey] = items.map(normalizePin)
+    if (!/^[1-9]\d*$/.test(nodeKey) || !Number.isSafeInteger(Number(nodeKey))) throw new Error("探测采样无效")
+    normalized[nodeKey] = items.map((item): FocusProbeRow => {
+      try {
+        const pin = normalizePin(item)
+        valid++
+        return pin
+      } catch {
+        invalid++
+        const name = typeof item?.name === "string" && item.name.trim() ? item.name : "—"
+        return { name, refreshState: "failed", latest_ms: null, fail_rate: null, bars: [] }
+      }
+    })
   }
+  // A wholly unreadable response still uses the feed-wide failure path.
+  if (invalid && !valid) throw new Error("探测采样无效")
   return normalized
 }
 
@@ -230,8 +247,8 @@ function normalizePin(row: FocusProbeItem) {
   }
   const latest_ms = bars.at(-1)?.ms ?? null
   const fail_rate = Math.round(failures * 1000 / Math.max(1, bars.length)) / 10
-  return bars === row.bars && row.latest_ms === latest_ms && row.fail_rate === fail_rate
-    ? row : { ...row, bars, latest_ms, fail_rate }
+  return row.refreshState === undefined && bars === row.bars && row.latest_ms === latest_ms && row.fail_rate === fail_rate
+    ? row : { ...row, bars, latest_ms, fail_rate, refreshState: undefined }
 }
 
 function readPublicChecks(raw: unknown) {

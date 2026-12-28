@@ -170,6 +170,45 @@ it("treats conflicting or invalid pin observations as a failed refresh while che
   stop()
 })
 
+it("isolates broken pins across a fleet and keeps valid slots on the same node", async () => {
+  const { pending, stop, onProbes } = monitor()
+  const fleet = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i + 1, probe]))
+  const broken = { ...probe, name: "unavailable", bars: [null], latest_ms: 999 }
+  pending[0]({ probes: { ...fleet, "211": [broken, probe], "382": null } })
+  pending[1](checks)
+  await vi.advanceTimersByTimeAsync(60000)
+  const before = updateProbes({ rows: {}, failed: false }, { "501": [probe], "211": [probe] })
+  const feed = updateProbes(before, onProbes.mock.calls[0][0], 1000)
+  expect(Object.keys(feed.rows)).toHaveLength(500)
+  expect(feed.rows["501"]).toBeUndefined()
+  expect(feed.rows["211"][0]).toMatchObject({ name: "unavailable", bars: [], latest_ms: null })
+  expect(feed.rows["211"][1]).toBe(probe)
+  expect(focusReading(feed.rows["382"][0], false, false)).toEqual({ text: "更新失败", tone: "warn", rate: null })
+  expect(focusReading(feed.rows["500"][0], false, false).text).toBe("2 ms")
+  expect(feed).toMatchObject({ failed: false, partial: 2 })
+  const waiting = updateProbes(feed, "resume", 90000)
+  expect(waiting).toMatchObject({ partial: 2 })
+  expect(waiting.rows["211"][0].refreshState).toBe("failed")
+  expect(waiting.rows["211"][1].refreshState).toBe("waiting")
+  expect(updateProbes(feed, "denied")).toEqual({ rows: {}, failed: true })
+  pending[2]({ probes: fleet })
+  pending[3](checks)
+  await vi.advanceTimersByTimeAsync(1)
+  const fresh = updateProbes(waiting, onProbes.mock.calls[1][0])
+  expect(fresh.rows["211"]).toEqual([probe])
+  expect(fresh.partial).toBeUndefined()
+  stop()
+})
+
+it("distinguishes partial probe errors from late checks and ignores server UI flags", () => {
+  const rows = normalizeFocusProbes({ "1": { ...probe, refreshState: "failed" } })
+  expect(focusReading(rows["1"][0], false, false).text).toBe("2 ms")
+  expect(stripNotice(false, false, false, false, 3)).toContain("3 个节点")
+  expect(stripNotice(true, false, true, false, 3)).toMatch(/Link updates.*3 nodes/)
+  expect(stripNotice(false, false, false, true, 1)).toContain("1 台")
+  expect(() => normalizeFocusProbes({ "1": probe, "bad id": probe })).toThrow()
+})
+
 it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
   const missed = { ...push, refreshState: "failed" as const }
   expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })

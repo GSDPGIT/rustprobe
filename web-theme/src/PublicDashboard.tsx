@@ -163,7 +163,7 @@ export const App = () => {
   const [probeFeed, setProbes] = useState<Feed<FocusProbesMap>>({ rows: {}, failed: false })
   const [pushFeed, setPushes] = useState<Feed<PublicPushCheck[]>>({ rows: [], failed: false })
   const probes = probeFeed.rows, pushes = pushFeed.rows
-  const stripWarning = stripNotice(pushFeed.failed, probeFeed.failed && nodeId === null, en, ja)
+  const stripWarning = stripNotice(pushFeed.failed, probeFeed.failed && nodeId === null, en, ja, nodeId === null ? probeFeed.partial : 0)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [shareNode, setShareNode] = useState<Node | null | undefined>(undefined)
 
