@@ -253,6 +253,10 @@ export const speedHistory = new Map<string | null, Throughput[]>()
 export const speedSeriesKey = (mode: "region" | "group", name: string | null) =>
   name === null ? null : `${mode}:${name}`
 
+export function hasThroughput(m: Node["metrics"]): m is NonNullable<Node["metrics"]> {
+  return m != null && Number.isFinite(m.net_rx) && m.net_rx >= 0 && Number.isFinite(m.net_tx) && m.net_tx >= 0
+}
+
 export function sample(nodes: Node[]): void {
   const sums = new Map<string | null, Throughput>()
   const accumulate = (key: string | null, rx: number, tx: number) => {
@@ -262,9 +266,12 @@ export function sample(nodes: Node[]): void {
     current.tx += tx
   }
   for (const { country, group, online, metrics } of nodes) {
+    // No valid sample for a group ends its current series. A measured
+    // zero remains a real sample and does not interrupt the line.
+    if (!online || !hasThroughput(metrics)) continue
     const cc = (country ?? "").trim().toUpperCase()
-    const rx = online && metrics ? metrics.net_rx : 0
-    const tx = online && metrics ? metrics.net_tx : 0
+    const rx = metrics.net_rx
+    const tx = metrics.net_tx
     accumulate(null, rx, tx)
     accumulate(speedSeriesKey("group", group ?? ""), rx, tx)
     accumulate(speedSeriesKey("region", cc === "UK" ? "GB" : cc), rx, tx)

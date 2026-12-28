@@ -1,7 +1,7 @@
 import { Box, Inline, Tracks, drawing, spark, Flow, Columns, Stack } from "@/components/Layout"
 import { memo } from "@/lib/renderCache"
 import { useId, useMemo } from "preact/hooks"
-import { speedHistory, type Node } from "@/lib/fleetClient"
+import { hasThroughput, speedHistory, type Node } from "@/lib/fleetClient"
 import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/appearanceSchema"
 import { IconActivity, IconArrowDown, IconArrowUp, IconCpu, IconGauge, IconServer, IconWallet } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
@@ -11,7 +11,8 @@ import { useI18n } from "@/lib/i18n"
 const GAUGE_R = 15, GAUGE_C = 2 * Math.PI * GAUGE_R
 
 function BandwidthSpark({ samples }: { samples: { rx: number; tx: number }[] }) {
-  const fillId = `rp-bw-fill-${useId()}`, pts = samples.length >= 2 ? samples : [{ rx: 0, tx: 0 }, ...samples]
+  const fillId = `rp-bw-fill-${useId()}`, pts = samples
+  if (pts.length < 2) return null
   const peak = Math.max(1024, ...pts.map((s) => Math.max(s.rx, s.tx))), W = 120, H = 32, span = Math.max(1, pts.length - 1)
   const trace = (get: (pt: { rx: number; tx: number }) => number) =>
     pts.map((pt, i) => `${i ? "L" : "M"}${((i / span) * W).toFixed(1)},${(H - 2 - (get(pt) / peak) * (H - 5)).toFixed(1)}`).join("")
@@ -50,7 +51,8 @@ const KpiTile = ({ shellClass, icon, title, badge: tag, editorial, wide, childre
 
 export function summarize(fleet: Node[]) {
   let online = 0
-  const fallbackIo = { rx: 0, tx: 0 }
+  const throughput = { rx: 0, tx: 0 }
+  let networkReported = 0
   let coresTotal = 0, dayBytes = 0, monthRx = 0, monthTx = 0, allTimeBytes = 0, slaSum = 0, slaCount = 0
   let memInventory = 0, memReported = 0, memTotal = 0, memUsed = 0
   let diskInventory = 0, diskReported = 0, diskTotal = 0, diskUsed = 0
@@ -66,8 +68,11 @@ export function summarize(fleet: Node[]) {
     online++
     const live = n.metrics
     if (live) {
-      fallbackIo.rx += live.net_rx ?? 0
-      fallbackIo.tx += live.net_tx ?? 0
+      if (hasThroughput(live)) {
+        throughput.rx += live.net_rx
+        throughput.tx += live.net_tx
+        networkReported++
+      }
       // A node can report one resource while the other is unavailable.
       // Each numerator and denominator must come from the same sample.
       if (capacityPercent(live.mem_used, live.mem_total) !== undefined) {
@@ -87,7 +92,7 @@ export function summarize(fleet: Node[]) {
   const onlineRatio = fleet.length ? (online / fleet.length) * 100 : 0
   const meanSla = slaCount ? slaSum / slaCount : null
   return { online, coresTotal, memInventory, memReported, memTotal, memUsed, diskInventory, diskReported, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
-    allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla }
+    allTimeBytes, peakNode, currentIo: networkReported ? throughput : null, networkReported, onlineRatio, meanSla }
 }
 
 export const FleetOverview = memo(function FleetOverview({ nodes, group, layout = "s317", showBilling, targetCurrency }: {
@@ -95,9 +100,8 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
 }) {
   const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
   const { online, coresTotal, memInventory, memReported, memTotal, memUsed, diskInventory, diskReported, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
-    allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla } = useMemo(() => summarize(nodes), [nodes])
+    allTimeBytes, peakNode, currentIo, networkReported, onlineRatio, meanSla } = useMemo(() => summarize(nodes), [nodes])
   const samples = speedHistory.get(group) ?? []
-  const currentIo = samples.at(-1) ?? fallbackIo
   const costSummary = useMemo(
     () => (showBilling ? fleetBilling(nodes, targetCurrency) : null),
     [showBilling, nodes, targetCurrency, fxState.updatedAt],
@@ -151,12 +155,15 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
         </Flow>
       </KpiTile>
 
-      <KpiTile {...shell} icon={<IconGauge className="size-3.5 text-online" />} title={isTerminal ? "[NET·IO]" : t("bandwidthTitle")}>
+      <KpiTile {...shell} icon={<IconGauge className="size-3.5 text-online" />} title={isTerminal ? "[NET·IO]" : t("bandwidthTitle")}
+        badge={networkReported < nodes.length && <span className="tnum text-[10px]" title={t("reportingNodes")}>{networkReported}/{nodes.length}</span>}>
         <Columns gap={0.5} className="tnum mt-1.5 grid-cols-1 text-xs font-semibold">
-          <span className="inline-flex items-center gap-1 text-foreground"><IconArrowDown className="size-3 text-online" />{rate(currentIo.rx)}</span>
-          <span className="inline-flex items-center gap-1 text-foreground/85"><IconArrowUp className="size-3 text-brand" />{rate(currentIo.tx)}</span>
+          <span className="inline-flex items-center gap-1 text-foreground"><IconArrowDown className="size-3 text-online" />{currentIo ? rate(currentIo.rx) : "—"}</span>
+          <span className="inline-flex items-center gap-1 text-foreground/85"><IconArrowUp className="size-3 text-brand" />{currentIo ? rate(currentIo.tx) : "—"}</span>
         </Columns>
-        <div className="mt-1.5"><BandwidthSpark samples={samples} /></div>
+        <div className="mt-1.5 h-8 text-[11px] text-muted-foreground">
+          {!currentIo ? t("noThroughput") : samples.length < 2 ? t("waitingThroughput") : <BandwidthSpark samples={samples} />}
+        </div>
       </KpiTile>
 
       <KpiTile {...shell} icon={<IconActivity className="size-3.5 text-brand" />} title={isTerminal ? "[TRAFFIC]" : t("trafficTitle")}

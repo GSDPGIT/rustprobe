@@ -1,5 +1,6 @@
 import { expect, it } from "vitest"
 import type { Node } from "./fleetClient"
+import { sample, speedHistory, speedSeriesKey } from "./fleetClient"
 import { summarize } from "../components/FleetOverview"
 
 function machine(id: number, online: boolean, measured: boolean): Node {
@@ -55,5 +56,43 @@ it("keeps entirely offline fleets distinct from live zero use", () => {
     expect(result.memTotal).toBe(0)
     expect(result.diskTotal).toBe(0)
     expect(result.peakNode).toBeNull()
+    expect(result.currentIo).toBeNull()
+  }
+})
+
+it("reports a measured zero with coverage but never counts missing or invalid samples", () => {
+  const idle = machine(1, true, true)
+  idle.metrics!.net_rx = idle.metrics!.net_tx = 0
+  const invalid = machine(4, true, true)
+  invalid.metrics!.net_tx = NaN
+  const result = summarize([idle, machine(2, true, false), machine(3, false, true), invalid])
+  expect(result.currentIo).toEqual({ rx: 0, tx: 0 })
+  expect(result.networkReported).toBe(1)
+})
+
+it("breaks only the group and regional sparklines that lose all samples", () => {
+  const previous = new Map(speedHistory)
+  speedHistory.clear()
+  try {
+    const east = { ...machine(1, true, true), group: "east", country: "JP" }
+    const west = { ...machine(2, true, true), group: "west", country: "US" }
+    const key = speedSeriesKey("group", "east")
+    const region = speedSeriesKey("region", "JP")
+    sample([east, west])
+    sample([{ ...east, online: false }, west])
+    expect(speedHistory.has(key)).toBe(false)
+    expect(speedHistory.has(region)).toBe(false)
+    expect(speedHistory.get(null)).toEqual([{ rx: 100, tx: 400 }, { rx: 50, tx: 200 }])
+    sample([{ ...east, metrics: null }, west])
+    expect(speedHistory.get(speedSeriesKey("group", "west"))).toHaveLength(3)
+    sample([east, west])
+    expect(speedHistory.get(key)).toEqual([{ rx: 50, tx: 200 }])
+    sample([{ ...east, metrics: null }])
+    expect(speedHistory.size).toBe(0)
+    sample([{ ...east, metrics: { ...east.metrics!, net_rx: 0, net_tx: 0 } }])
+    expect(speedHistory.get(null)).toEqual([{ rx: 0, tx: 0 }])
+  } finally {
+    speedHistory.clear()
+    previous.forEach((value, key) => speedHistory.set(key, value))
   }
 })

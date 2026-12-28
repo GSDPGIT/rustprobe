@@ -36,6 +36,8 @@ export const JA_DICT: I18nDict = {
   totalPrefix: "累計",
   computeTitle: "計算・ストレージ",
   reportingNodes: "計測済みノード",
+  noThroughput: "帯域データなし",
+  waitingThroughput: "次の計測を待っています",
   knownCapacity: "既知の容量",
   coresUnit: "コア",
   mem: "メモリ",

@@ -40,6 +40,8 @@ export const ZH_DICT = {
   totalPrefix: "累计",
   computeTitle: "算力与存储池",
   reportingNodes: "有读数的节点",
+  noThroughput: "暂无带宽读数",
+  waitingThroughput: "等待下一次采样",
   knownCapacity: "已知容量",
   coresUnit: "核",
   mem: "内存",

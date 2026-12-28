@@ -42,7 +42,27 @@ async function withPolling(check: (nodes: Reply[], incidents: Reply[]) => Promis
   }
 }
 
-const snapshot = (online: boolean) => ({ nodes: [{ id: 1, online }, { id: 2, online: true }] })
+const measured = {
+  uptime: 10, cpu: 5, load: [1, 0, 0], mem_total: 1024, mem_used: 10, swap_total: 0, swap_used: 0,
+  disk_total: 4096, disk_used: 100, net_rx: 8, net_tx: 4, total_rx: 500, total_tx: 300,
+  month_rx: 50, month_tx: 30, tcp: 1, udp: 0, procs: 3,
+}
+const snapshot = (online: boolean) => ({ nodes: [{ id: 1, online, metrics: measured }, { id: 2, online: true }] })
+
+it("separates a healthy poll without network data from an idle measurement", () =>
+  withPolling(async nodes => {
+    nodes[0](snapshot(true))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(speedHistory.get(null)).toEqual([{ rx: 8, tx: 4 }])
+    nodes[1](snapshot(false))
+    await vi.advanceTimersByTimeAsync(1)
+    expect(view.syncDegraded).toBe(false)
+    expect(speedHistory.size).toBe(0)
+    await vi.advanceTimersByTimeAsync(5000)
+    nodes[2]({ nodes: [{ id: 1, online: true, metrics: { ...measured, net_rx: 0, net_tx: 0 } }] })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(speedHistory.get(null)).toEqual([{ rx: 0, tx: 0 }])
+  }))
 
 it.each([
   "{",
@@ -92,7 +112,7 @@ it.each([
 it("keeps 500-node histories bounded over one simulated hour and starts a new trace after a three-minute outage", () =>
   withPolling(async (nodes, incidents) => {
     const fleet = { nodes: Array.from({ length: 500 }, (_, i) => ({
-      id: i + 1, online: true, country: i % 2 ? "GB" : "UK", group: String(i % 10),
+      id: i + 1, online: true, country: i % 2 ? "GB" : "UK", group: String(i % 10), metrics: measured,
     })) }
     // At entry the initial request and first five-second timer have fired.
     nodes[0](fleet)
@@ -112,6 +132,7 @@ it("keeps 500-node histories bounded over one simulated hour and starts a new tr
     expect(view.nodes).toHaveLength(500)
     expect(view.syncDegraded).toBe(false)
     expect(speedHistory.size).toBe(12)
+    expect(speedHistory.get(null)?.at(-1)).toEqual({ rx: 4000, tx: 2000 })
     for (const history of speedHistory.values()) expect(history).toHaveLength(60)
   }))
 

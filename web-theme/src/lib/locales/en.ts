@@ -36,6 +36,8 @@ export const EN_DICT: I18nDict = {
   totalPrefix: "Total",
   computeTitle: "Compute & Storage",
   reportingNodes: "Reporting nodes",
+  noThroughput: "No bandwidth samples",
+  waitingThroughput: "Waiting for next sample",
   knownCapacity: "Known capacity",
   coresUnit: "C",
   mem: "Memory",
