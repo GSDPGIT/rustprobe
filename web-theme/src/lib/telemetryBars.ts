@@ -7,6 +7,14 @@ export const validLatency = (ms: number | null | undefined): ms is number =>
 export const telemetryPercent = (value: number | null | undefined) =>
   typeof value === "number" && value >= 0 && value <= 100 ? value : null
 
+export function cardFailureLabel(value: number | null | undefined) {
+  const rate = telemetryPercent(value)
+  if (rate === null) return "—"
+  if (rate > 0 && rate < 0.1) return "<0.1%"
+  if (rate > 99.9 && rate < 100) return ">99.9%"
+  return rate.toFixed(1) + "%"
+}
+
 type Reading = { text: string; tone: "ok" | "warn" | "fail" }
 export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_ms" | "last_push_at" | "stale">, en: boolean, ja: boolean): Reading {
   if (m.last_status === "down") return { tone: "fail", text: en ? "Timeout" : ja ? "タイムアウト" : "超时下线" }

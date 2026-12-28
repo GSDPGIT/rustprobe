@@ -28,7 +28,8 @@ impl Window {
     // Only fetch the message for points that will actually reach the client.
     fn read(self, conn: &Connection, id: i64) -> Result<(Vec<Heartbeat>, PushStats)> {
         let (floor, since, limit, keep) = match self {
-            Self::Card(now) => (i64::MIN, now.saturating_sub(3600), 3600, 60),
+            // Both endpoints are inclusive at one-second resolution.
+            Self::Card(now) => (i64::MIN, now.saturating_sub(3600), 3601, 60),
             Self::History(start) => (start, start, 60_000, 15_000),
         };
         let query = "SELECT ts, ok, ping_ms, msg FROM push_sample
@@ -321,7 +322,10 @@ impl Db {
                     let mut card = check.card(now, linked);
                     let (recent, stats) = Window::Card(now).read(conn, check.id)?;
                     card["samples"] = json!(recent);
-                    card["fail_rate_1h"] = json!(stats.fail_rate);
+                    card["count_1h"] = json!(stats.count);
+                    card["failures_1h"] = json!(stats.failures);
+                    card["fail_rate_1h"] = json!((stats.count > 0)
+                        .then(|| stats.failures as f64 * 100.0 / stats.count as f64));
                     card["avg_ms_1h"] = json!(stats.avg_ms);
                     card["p99_ms_1h"] = json!(stats.p99_ms);
                     Ok(card)
@@ -415,6 +419,27 @@ scenarios! {
     }
 
     @check(db = crate::db::Db::open(":memory:")?) {
+        hourly_card_keeps_rare_failures_and_does_not_invent_idle_success {
+            let node = db.seed_node("hour", true, "synthetic");
+            let (id, _) = db.create_push_check(&PushCheckInput::linked("push", "home", node, "demo", 2))?;
+            let now = 1_770_000_000i64;
+            db.execute_for_test(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<3600)
+                 INSERT INTO push_sample(check_id,ts,ok,ping_ms,msg)
+                 SELECT {id}, {now}-i, i!=3600, NULL, '' FROM n;"
+            ));
+            let card = &db.public_push_checks(now, false, None)?[0];
+            assert!(card["fail_rate_1h"].as_f64().unwrap() > 0.0);
+            assert_eq!(card["count_1h"], 3601);
+            assert_eq!(card["failures_1h"], 1);
+            let clean = &db.public_push_checks(now + 1, false, None)?[0];
+            assert_eq!(clean["fail_rate_1h"], 0.0);
+            let idle = &db.public_push_checks(now + 3601, false, None)?[0];
+            assert_eq!(idle["samples"].as_array().unwrap().len(), 60);
+            assert_eq!(idle["count_1h"], 0);
+            assert!(idle["fail_rate_1h"].is_null());
+        }
+
         push_history_exposes_exact_failures_and_marks_only_truncated_windows {
             let node = db.seed_node("sample", true, "test");
             let input = PushCheckInput::linked("path", "group", node, "test", 2);

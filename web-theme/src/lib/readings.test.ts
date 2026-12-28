@@ -18,7 +18,7 @@ import { computeHoverPopoverLayout, isHeadingTowardPopover } from "./hoverIntent
 import { getLang, normalizeLang, setLang, t } from "./i18n"
 import { mountCoverage, diskRate } from "./readings"
 import { memo } from "./renderCache"
-import { buildSlaSamples, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle } from "./telemetryBars"
+import { buildSlaSamples, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle, cardFailureLabel } from "./telemetryBars"
 
 describe("byte & traffic helpers", () => {
   it("formats binary & decimal sizes cleanly without sub-byte drift", () => {
@@ -1079,6 +1079,11 @@ describe("hover intent popover layout & directional bridge", () => {
 })
 
 describe("OpenAI latency & 30d SLA gradient telemetry bars", () => {
+  it("keeps a single hourly failure visible and distinguishes an idle hour from a successful one", () => {
+    expect([null, 0, 100 / 3601, 50, 100 - 100 / 3601, 100].map(cardFailureLabel))
+      .toEqual(["—", "0.0%", "<0.1%", "50.0%", ">99.9%", "100.0%"])
+  })
+
   it("distinguishes a pinned probe awaiting its first report from failure and zero latency", () => {
     const blank = { latest_ms: null, fail_rate: 0, bars: [] }
     expect(focusReading(blank, true, false)).toMatchObject({ text: "No data", rate: null, tone: "warn" })

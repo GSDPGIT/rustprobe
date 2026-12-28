@@ -10,7 +10,7 @@ import { CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBad
 import { baseOf, capacityPercent, compactBytes, cycleShort, deployed, distroShort, expiresIn, isInMaintenance, money, monthUsage, muteRemainingText, percent, rate, remainingValue, shortMoney, trafficResetCountdown, uptime } from "@/lib/readings"
 import { IconShare } from "@/components/Glyphs"
 import { useI18n } from "@/lib/i18n"
-import { buildSlaSamples, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle, telemetryPercent, type TelemetryBarSample as Sample } from "@/lib/telemetryBars"
+import { buildSlaSamples, cardFailureLabel, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle, telemetryPercent, type TelemetryBarSample as Sample } from "@/lib/telemetryBars"
 
 const PH_TONES: Record<string, { hex: string; rgb: string }> = {
   red: { hex: "#f87171", rgb: "248,113,113" }, green: { hex: "#4ade80", rgb: "74,222,128" }, amber: { hex: "#fbbf24", rgb: "251,191,36" },
@@ -195,7 +195,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const first = push0 ? pushReading(push0, en, ja) : firstProbe
   const r1Ms = first?.text ?? "—"
   const firstRate = push0 ? telemetryPercent(push0.fail_rate_1h) : firstProbe?.rate
-  const rateLabel = (v: number | null | undefined) => `${failLbl} ${v == null ? "—" : v.toFixed(1) + "%"}`
+  const rateLabel = (v: number | null | undefined) => `${failLbl} ${cardFailureLabel(v)}`
   const rateColor = (v: number | null | undefined) => v == null ? PH_TONES.muted.hex
     : v >= 20 ? (skin.dark ? "#fbbf24" : "#d97706") : skin.okHex
   const r1Loss = rateLabel(firstRate)

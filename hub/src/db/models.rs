@@ -1170,8 +1170,8 @@ impl<'a> StrictCursor<'a> {
 
 #[derive(Default, Serialize)]
 pub(super) struct PushStats {
-    count: usize,
-    failures: usize,
+    pub count: usize,
+    pub failures: usize,
     pub truncated: bool,
     latest_ms: Option<i64>,
     pub avg_ms: Option<f64>,
