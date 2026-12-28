@@ -209,6 +209,42 @@ it("distinguishes partial probe errors from late checks and ignores server UI fl
   expect(() => normalizeFocusProbes({ "1": probe, "bad id": probe })).toThrow()
 })
 
+it("keeps other links live when just one response history is damaged", async () => {
+  const { pending, stop, onChecks } = monitor()
+  const broken = { ...push, id: 8, samples: [null], last_msg: "old response", last_ping_ms: 15 }
+  pending[0](probes)
+  pending[1]({ checks: [{ ...push, refreshState: "waiting" }, broken] })
+  await vi.advanceTimersByTimeAsync(60000)
+  const feed = updateChecks({ rows: [], failed: false }, onChecks.mock.calls[0][0], 1000)
+  expect(feed).toMatchObject({ failed: false, partial: 1 })
+  expect(latestPushReading(feed.rows[0]).text).toBe("18 ms")
+  expect(feed.rows[1]).toMatchObject({ id: 8, node_id: 1, last_msg: "", last_ping_ms: null, samples: [], fail_rate_1h: null })
+  expect(latestPushReading(feed.rows[1], { ...push, id: 8 }).text).toBe("更新失败")
+  const waiting = updateChecks(feed, "resume", 65000)
+  expect(waiting.rows.map(row => row.refreshState)).toEqual(["waiting", "failed"])
+  expect(stripNotice(false, false, false, false, 2, 1)).toMatch(/1 条链路.*2 个节点/)
+  expect(updateChecks(feed, "denied")).toEqual({ rows: [], failed: true })
+  pending[2](probes)
+  pending[3]({ checks: [push, { ...push, id: 8 }] })
+  await vi.advanceTimersByTimeAsync(1)
+  const fresh = updateChecks(waiting, onChecks.mock.calls[1][0])
+  expect(fresh.partial).toBeUndefined()
+  expect(fresh.rows[1].refreshState).toBeUndefined()
+  stop()
+})
+
+it("rejects ambiguous routing even when other links have valid samples", async () => {
+  const { pending, stop, onChecks } = monitor()
+  for (const patch of [{ id: 7 }, { node_id: "2" }, { node_id: 2.5 }, { node_id: 2 ** 54 }]) {
+    const i = pending.length - 2
+    pending[i](probes)
+    pending[i + 1]({ checks: [push, { ...push, id: 8, ...patch }] })
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(onChecks).toHaveBeenLastCalledWith(null)
+  }
+  stop()
+})
+
 it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
   const missed = { ...push, refreshState: "failed" as const }
   expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })

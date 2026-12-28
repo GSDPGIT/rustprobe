@@ -22,8 +22,11 @@ function updateFeed<T extends object>(previous: Feed<T>, event: Update<T>, empty
 }
 
 export function updateChecks(previous: Feed<PublicPushCheck[]>, event: Update<PublicPushCheck[]>, now = Date.now()) {
-  return updateFeed(previous, event, [], (items, refreshState) =>
-    items.map(row => ({ ...row, refreshState, fail_rate_1h: null })), now)
+  const next = updateFeed(previous, event, [], (items, refreshState) =>
+    items.map(row => row.refreshState === "failed" ? row : { ...row, refreshState, fail_rate_1h: null }), now)
+  if (next === previous || next.failed) return next
+  const partial = next.rows.reduce((n, row) => n + Number(row.refreshState === "failed"), 0)
+  return partial ? { ...next, partial } : next
 }
 
 export function updateProbes(previous: Feed<FocusProbesMap>, event: Update<FocusProbesMap>, now = Date.now()) {
@@ -42,13 +45,14 @@ export function updateProbes(previous: Feed<FocusProbesMap>, event: Update<Focus
   return partial ? { ...next, partial } : next
 }
 
-export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: boolean, partial = 0) {
-  const warning = feedWarning(checks, probes, en, ja)
-  if (!partial || probes) return warning
-  const detail = en ? `Some probe readings are unavailable on ${partial} ${partial === 1 ? "node" : "nodes"}.`
+export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: boolean, partial = 0, links = 0) {
+  const messages = [feedWarning(checks, probes, en, ja)]
+  if (links && !checks) messages.push(en ? `Readings unavailable for ${links} ${links === 1 ? "link" : "links"}.`
+    : ja ? `${links} 件のリンクの測定値を取得できません。` : `${links} 条链路的采样数据无法读取。`)
+  if (partial && !probes) messages.push(en ? `Some probe readings are unavailable on ${partial} ${partial === 1 ? "node" : "nodes"}.`
     : ja ? `${partial} 台のノードで一部のプローブ値を取得できません。`
-    : `${partial} 个节点的部分探测数据无法读取。`
-  return warning ? warning + " " + detail : detail
+    : `${partial} 个节点的部分探测数据无法读取。`)
+  return messages.filter(Boolean).join(" ")
 }
 
 function feedWarning(checks: boolean, probes: boolean, en: boolean, ja: boolean) {

@@ -254,15 +254,25 @@ function normalizePin(row: FocusProbeItem) {
 function readPublicChecks(raw: unknown) {
   const checks = unwrapArray<PublicPushCheck>(raw, "checks", "items")
   const ids = new Set<number>()
-  return checks.map(row => {
+  let invalid = 0
+  const rows = checks.map((row): PublicPushCheck => {
+    // Only isolate broken samples after verifying identity and routing.
     if (!Number.isSafeInteger(row?.id) || row.id <= 0 || ids.has(row.id) ||
+        (row.node_id != null && (!Number.isSafeInteger(row.node_id) || row.node_id < 0)) ||
         typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string" ||
         typeof row.last_status !== "string" || !Number.isFinite(row.last_push_at)) throw new Error("链路采样无效")
     ids.add(row.id)
-    if (row.samples == null) return row
-    const samples = orderedPushSamples(row.samples)
-    return samples === row.samples ? row : { ...row, samples }
+    try {
+      const samples = row.samples == null ? [] : orderedPushSamples(row.samples)
+      return samples === row.samples && row.refreshState === undefined ? row : { ...row, samples, refreshState: undefined }
+    } catch {
+      invalid++
+      return { ...row, samples: [], refreshState: "failed", last_push_at: 0, last_ping_ms: null, last_msg: "",
+        fail_rate_1h: null, avg_ms_1h: null, p99_ms_1h: null }
+    }
   })
+  if (invalid && invalid === rows.length) throw new Error("链路采样无效")
+  return rows
 }
 
 // A transient failure can retain a timeline, an explicit refusal cannot.
