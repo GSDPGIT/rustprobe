@@ -354,11 +354,13 @@ input_models! {
         auth: String,
     }
     pub(crate) SubscribeBody {
+        page_id: Option<i64>,
         scope: String => (default = "default_admin_scope"),
         endpoint: String,
         keys: SubscribeKeys,
     }
     pub(crate) SubscriptionRequest {
+        page_id: Option<i64>,
         scope: String,
         endpoint: String,
         auth: String,
@@ -380,15 +382,19 @@ fn status_push_scope(scope: &str) -> String {
 }
 
 fn subscription_scope(
-    app: &Shared, scope: &str, headers: &HeaderMap, denied: &'static str,
-) -> Result<Option<String>, Response> {
+    app: &Shared, scope: &str, expected: Option<i64>, headers: &HeaderMap, denied: &'static str,
+) -> Result<(Option<String>, Option<i64>), Response> {
     if scope == "admin" {
         let session = auth::current_session(headers).filter(|_| auth::authed(app, headers));
-        return session.map(Some).ok_or_else(|| answer(StatusCode::FORBIDDEN, denied));
+        return session.map(|s| (Some(s), None)).ok_or_else(|| answer(StatusCode::FORBIDDEN, denied));
     }
     let missing = || answer(StatusCode::NOT_FOUND, "状态页不存在");
     let page = scope.strip_prefix("status:").filter(|slug| (1..=48).contains(&slug.len())).ok_or_else(missing)?;
-    app.db.status_page_by_slug(page).map_err(err)?.map(|_| None).ok_or_else(missing)
+    let current = app.db.status_page_by_slug(page).map_err(err)?.ok_or_else(missing)?;
+    if expected.is_some_and(|id| id != current.id) {
+        return Err(answer(StatusCode::CONFLICT, "状态页已变化，请刷新后重试"));
+    }
+    Ok((None, Some(current.id)))
 }
 
 pub async fn subscribe(
@@ -397,7 +403,7 @@ pub async fn subscribe(
 ) -> ApiResult {
     let Json(b) = body.map_err(|err| answer(StatusCode::BAD_REQUEST, err.body_text()))?;
     let scope = status_push_scope(&b.scope);
-    let session = subscription_scope(&app, &scope, &headers, "订阅管理端告警需要管理员权限")?;
+    let (session, page_id) = subscription_scope(&app, &scope, b.page_id, &headers, "订阅管理端告警需要管理员权限")?;
     let public_source = session.is_none().then(|| auth::client_ip(&app, &headers, peer.ip()));
     if let Some(ip) = public_source {
         static PUBLIC_SUBS: OnceLock<auth::Throttle> = OnceLock::new();
@@ -420,7 +426,7 @@ pub async fn subscribe(
     }
     let p256dh = B64_URL.encode(ua_pub);
     let auth = B64_URL.encode(auth_sec);
-    let claim = PushClaim { scope: &scope, endpoint, auth: &auth, session: session.as_deref() };
+    let claim = PushClaim { scope: &scope, page_id, endpoint, auth: &auth, session: session.as_deref() };
     app.db.register_push(claim, &p256dh, public_source).map(reply::record).map_err(crate::api::fail)
 }
 
@@ -429,7 +435,7 @@ pub async fn subscription(
     Json(req): Json<SubscriptionRequest>,
 ) -> ApiResult {
     let scope = status_push_scope(&req.scope);
-    let session = subscription_scope(&app, &scope, &headers, "管理端告警需要管理员权限")?;
+    let (session, page_id) = subscription_scope(&app, &scope, req.page_id, &headers, "管理端告警需要管理员权限")?;
     if req.endpoint.len() > 1024 {
         return Err(answer(StatusCode::BAD_REQUEST, "订阅地址过长"));
     }
@@ -437,7 +443,7 @@ pub async fn subscription(
         Ok(bytes) if bytes.len() == 16 => B64_URL.encode(bytes),
         _ => return Err(answer(StatusCode::BAD_REQUEST, "订阅认证值无效")),
     };
-    let claim = PushClaim { scope: &scope, endpoint: &req.endpoint, auth: &auth, session: session.as_deref() };
+    let claim = PushClaim { scope: &scope, page_id, endpoint: &req.endpoint, auth: &auth, session: session.as_deref() };
     Ok(reply::field("active", app.db.push_subscription(claim, req.cancel)))
 }
 

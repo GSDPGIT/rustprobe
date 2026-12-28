@@ -15,9 +15,15 @@ use super::schema::next_id;
 /// registration, status reads and cancellation.
 pub(crate) struct PushClaim<'a> {
     pub scope: &'a str,
+    pub page_id: Option<i64>,
     pub endpoint: &'a str,
     pub auth: &'a str,
     pub session: Option<&'a str>,
+}
+
+fn check_page(conn: &Connection, slug: &str, expected: Option<i64>) -> Result<()> {
+    let actual: Option<i64> = read_optional(conn, "SELECT id FROM status_page WHERE slug = ?1", [slug], |row| row.get(0))?;
+    validate!(actual.is_some() && (expected.is_none() || actual == expected), "状态页已变化，请刷新后重试")
 }
 
 impl PushClaim<'_> {
@@ -193,10 +199,7 @@ impl Db {
             if input.page_slug.is_empty() {
                 require!(input.page_id.is_none(), "全局公告不能指定状态页编号");
             } else {
-                let owner: Option<i64> = read_optional(&tx, "SELECT id FROM status_page WHERE slug = ?1",
-                    [&input.page_slug], |row| row.get(0))?;
-                require!(owner.is_some() && (input.page_id.is_none() || input.page_id == owner),
-                    "目标状态页已变化，请刷新并重新选择展示范围");
+                check_page(&tx, &input.page_slug, input.page_id)?;
             }
             let id = if let Some(id) = target {
                 let Some(previous) = read_optional(&tx, "SELECT page_slug FROM incident WHERE id = ?1",
@@ -260,17 +263,19 @@ impl Db {
     pub(crate) fn create_status_subscriber_from_client(
         &self,
         page_slug: &str,
+        page_id: Option<i64>,
         kind: &str,
         target: &str,
         source: IpAddr,
     ) -> Result<i64> {
         let digest = self.hmac_source_bucket("status-subscriber-source-v1", source);
-        self.insert_status_subscriber(page_slug, kind, target, &digest)
+        self.insert_status_subscriber(page_slug, page_id, kind, target, &digest)
     }
 
     fn insert_status_subscriber(
         &self,
         page_slug: &str,
+        page_id: Option<i64>,
         kind: &str,
         target: &str,
         source_hash: &str,
@@ -278,6 +283,7 @@ impl Db {
         let sealed = self.keyring.seal(target)?;
         let mask = mask_subscriber_target(target);
         self.with_tx(TransactionBehavior::Deferred, |tx| {
+            if !page_slug.is_empty() { check_page(&tx, page_slug, page_id)?; }
             let sql = "SELECT id, target_enc, source_hash FROM status_subscriber WHERE page_slug = ?1 AND kind = ?2";
             let found = first_match(&tx, sql, (page_slug, kind), |row| {
                 let plain = self.keyring.open(row.get_ref(1)?.as_str()?);
@@ -330,7 +336,7 @@ impl Db {
     pub(crate) fn register_push(
         &self, claim: PushClaim<'_>, p256dh: &str, source: Option<IpAddr>,
     ) -> Result<i64> {
-        let PushClaim { scope, endpoint, auth, session } = claim;
+        let PushClaim { scope, endpoint, auth, session, page_id } = claim;
         let digest = source.map(|ip| self.hmac_source_bucket("webpush-subscription-source-v1", ip));
         let source_hash = digest.as_deref().unwrap_or_default();
         let p256dh_enc = self.keyring.seal(p256dh)?;
@@ -350,8 +356,7 @@ impl Db {
                 }
                 page => {
                     let Some(slug) = page.strip_prefix("status:") else { refuse!("状态页不存在") };
-                    let exists: bool = scalar(tx, "SELECT EXISTS(SELECT 1 FROM status_page WHERE slug = ?1)", [slug])?;
-                    require!(exists, "状态页不存在");
+                    check_page(tx, slug, page_id)?;
                 }
             }
 
@@ -430,6 +435,7 @@ impl Db {
     // On cancellation, the lookup and deletion must use the same writer.
     pub(crate) fn push_subscription(&self, claim: PushClaim<'_>, cancel: bool) -> Result<bool> {
         let owned = |conn: &Connection| {
+            if let Some(slug) = claim.scope.strip_prefix("status:") { check_page(conn, slug, claim.page_id)?; }
             claim.lookup(self, conn, false).map(|entry| entry.and_then(|(id, matched)| matched.then_some(id)))
         };
         if !cancel {
@@ -501,11 +507,32 @@ storage_case!(stale_page_choices_cannot_publish_incidents, |db| {
 });
 
 #[cfg(test)]
+storage_case!(registration_cannot_revive_a_removed_page, |db| {
+    let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..Default::default() };
+    let id = db.create_status_page(&page)?;
+    db.delete_status_page(id)?;
+    let saved = db.insert_status_subscriber("edge", Some(id), "webhook", "https://hooks.invalid/a", "");
+    assert!(saved.is_err());
+    assert!(db.status_subscribers(None)?.is_empty());
+    let replacement = db.create_status_page(&page)?;
+    assert!(db.insert_status_subscriber("edge", Some(id), "webhook", "https://hooks.invalid/a", "").is_err());
+    db.insert_status_subscriber("edge", Some(replacement), "webhook", "https://hooks.invalid/a", "")?;
+    let claim = |page_id| PushClaim {
+        page_id: Some(page_id), scope: "status:edge", endpoint: "https://push.invalid/live", auth: "proof", session: None,
+    };
+    assert!(db.register_push(claim(id), "key", None).is_err());
+    db.register_push(claim(replacement), "key", None)?;
+    assert!(db.push_subscription(claim(id), false).is_err());
+    assert!(db.push_subscription(claim(id), true).is_err());
+    assert!(db.push_subscription(claim(replacement), false)?);
+});
+
+#[cfg(test)]
 storage_case!(queued_incident_keeps_its_publication_audience, |db| {
     db.create_status_page(&StatusPageInput { slug: "east".into(), title: "East".into(), ..Default::default() })?;
-    let hook = |path| db.insert_status_subscriber("east", "webhook", &format!("https://example.invalid/{path}"), "");
+    let hook = |path| db.insert_status_subscriber("east", None, "webhook", &format!("https://example.invalid/{path}"), "");
     let push = |path| db.register_push(PushClaim {
-        scope: "status:east", endpoint: &format!("https://push.invalid/{path}"), auth: "proof", session: None,
+        page_id: None, scope: "status:east", endpoint: &format!("https://push.invalid/{path}"), auth: "proof", session: None,
     }, "key", None);
     let first = (hook("original")?, push("original")?);
     let event = IncidentInput { title: "Notice".into(), page_slug: "east".into(), ..Default::default() };
@@ -530,7 +557,7 @@ storage_case!(replacement_page_cannot_receive_a_pending_push, |db| {
     let page = StatusPageInput { slug: "east".into(), title: "East".into(), ..Default::default() };
     let original = db.create_status_page(&page)?;
     let watch = || db.register_push(PushClaim {
-        scope: "status:east", endpoint: "https://push.invalid/demo", auth: "proof", session: None,
+        page_id: None, scope: "status:east", endpoint: "https://push.invalid/demo", auth: "proof", session: None,
     }, "key", None);
     let initial = watch()?;
     let event = IncidentInput { title: "Notice".into(), page_slug: "east".into(), ..Default::default() };
@@ -549,9 +576,9 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
         ..StatusPageInput::default()
     };
     let sp_id = db.create_status_page(&page("vip", "VIP"))?;
-    db.insert_status_subscriber("vip", "webhook", "https://hooks.example.com/a", "").unwrap();
+    db.insert_status_subscriber("vip", None, "webhook", "https://hooks.example.com/a", "").unwrap();
     let claim = |auth| PushClaim {
-        scope: "status:vip", endpoint: "https://push.example.com/1", auth, session: None,
+        page_id: None, scope: "status:vip", endpoint: "https://push.example.com/1", auth, session: None,
     };
     let wp_id = db.register_push(claim("auth-secret"), "p256", None).unwrap();
     assert!(!db.push_subscription(claim("wrong"), true).unwrap());
@@ -569,7 +596,7 @@ storage_case!(push_rotation_retires_queued_delivery_and_late_expiration, |db| {
         slug: "east".into(), title: "East".into(), ..Default::default()
     })?;
     let claim = || PushClaim {
-        scope: "status:east", endpoint: "https://push.example.com/test", auth: "proof", session: None,
+        page_id: None, scope: "status:east", endpoint: "https://push.example.com/test", auth: "proof", session: None,
     };
     let first = db.register_push(claim(), "original", None)?;
     assert_eq!(first, db.register_push(claim(), "original", None)?);
@@ -590,7 +617,7 @@ storage_case!(restored_push_target_is_not_the_previous_delivery_or_expiration, |
         slug: "west".into(), title: "West".into(), ..Default::default()
     })?;
     let id = db.register_push(PushClaim {
-        scope: "status:west", endpoint: "https://push.example.com/west", auth: "proof", session: None,
+        page_id: None, scope: "status:west", endpoint: "https://push.example.com/west", auth: "proof", session: None,
     }, "initial", None)?;
     let queued = db.restore_epoch();
     let restored = db.bump_restore_epoch();

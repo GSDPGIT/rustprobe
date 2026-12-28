@@ -369,6 +369,22 @@ scenarios! {
             assert_eq!(removed["removed"], json!([id]));
         }
 
+        delayed_webhook_cannot_join_a_replacement_page {
+            let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..Default::default() };
+            let old = app.db.create_status_page(&page)?;
+            app.db.delete_status_page(old)?;
+            app.db.create_status_page(&page)?;
+            let peer = ConnectInfo(SocketAddr::from(([192, 0, 2, 12], 40000)));
+            let request = serde_json::from_value(json!({
+                "target": "https://hooks.example.com/queued", "page_id": old
+            }))?;
+            let response = subscribe_status_page(
+                (State(app.clone()), peer, HeaderMap::new()), Path("edge".into()), Ok(Json(request)),
+            ).await.into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(app.db.status_subscribers(None)?.is_empty());
+        }
+
         status_subscriptions_dedup_and_badges_escape_xml {
             let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..StatusPageInput::default() };
             app.db.create_status_page(&page)?;
@@ -377,7 +393,7 @@ scenarios! {
                 subscribe_status_page(
                     (State(app.clone()), peer, HeaderMap::new()),
                     Path("edge".into()),
-                    Ok(Json(StatusSubscribeBody { kind: "webhook".into(), target: target.into() })),
+                    Ok(Json(StatusSubscribeBody { kind: "webhook".into(), target: target.into(), page_id: None })),
                 )
             };
             let subscribe = || call("https://hooks.example.com/a");

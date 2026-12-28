@@ -313,6 +313,7 @@ pub async fn admin_save_incident(
 
 input_models! {
     pub(crate) StatusSubscribeBody {
+        page_id: Option<i64>,
         kind: String => (default),
         target: String,
     }
@@ -341,8 +342,11 @@ pub async fn subscribe_status_page(
     Path(raw_slug): Path<String>,
     body: super::BodyResult<StatusSubscribeBody>,
 ) -> ApiResult {
-    let slug = published_page(&app, &raw_slug)?.slug;
+    let page = published_page(&app, &raw_slug)?;
     let raw = reply::input(body, "订阅参数格式不对").map_err(with_public_cors)?;
+    if raw.page_id.is_some_and(|id| id != page.id) {
+        return Err(with_public_cors(answer(StatusCode::CONFLICT, "状态页已变化，请刷新后再订阅")));
+    }
     let kind_norm = raw.kind.trim().to_ascii_lowercase();
     let kind = if kind_norm.is_empty() { "webhook" } else { kind_norm.as_str() };
     if kind != "webhook" {
@@ -356,7 +360,7 @@ pub async fn subscribe_status_page(
         return Err(with_public_cors(answer(StatusCode::TOO_MANY_REQUESTS, "订阅次数过多，请稍后再试")));
     }
     let ip = client_ip(&app, &headers, peer.ip());
-    let saved = app.db.create_status_subscriber_from_client(&slug, kind, target, ip);
+    let saved = app.db.create_status_subscriber_from_client(&page.slug, Some(page.id), kind, target, ip);
     Ok(with_public_cors(super::saved(saved.map_err(public_failure)?)))
 }
 

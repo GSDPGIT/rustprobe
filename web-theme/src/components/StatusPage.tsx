@@ -1,6 +1,6 @@
 import { matrixRow, Refresh } from "./MatrixCells"
 import { type ThemePref } from "./shell/appearance"
-import { lazyWidget, useOnMount, usePolling, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { lazyWidget, useOnMount, usePolling, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { isValidWallpaperUrl } from "@/lib/appearanceSchema"
 import { download, reportContext, fitText, FONT_SANS as sans, posterText, traceRounded } from "@/lib/canvasReport"
 import { Box, Surface, Skeleton, Inline, Action, FlexItem, Flow, MatrixTable, Stack, Tiles, sectionStack, stack } from "@/components/Layout"
@@ -191,18 +191,22 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   const { t } = useI18n()
   const [logoFailed, setLogoFailed] = useState(false)
   const [exportedKind, setExportedKind] = useState<"png" | "csv" | "">("")
-  const [subOpen, setSubOpen] = useState(false)
+  const [subscription, setSubscription] = useState<StatusPageData["page"] | null>(null)
   const [SubModal, warmSubscription] = useSubscription()
 
-  const openSubscribe = useCallback(() => {
-    setSubOpen(true)
-    warmSubscription()
-  }, [warmSubscription])
   const [{ data, err, loading, lastSuccess }, fetchStatus] = usePolling(15_000, async () => {
     const response = await api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
     const nodes = safeNodes(response.nodes ?? []).sort(displayOrder)
     return { ...response, nodes }
   }, [slug], { singleFlight: true, reset: () => setLogoFailed(false) })
+  const canonicalSlug = slug.trim().toLowerCase()
+  const canSubscribe = data?.page.slug === canonicalSlug && Number.isSafeInteger(data.page.id) && data.page.id > 0 && !err
+  useEffect(() => { setSubscription(null) }, [canonicalSlug])
+  function openSubscribe() {
+    if (!canSubscribe || !data) return
+    setSubscription(data.page)
+    warmSubscription()
+  }
   useEffect(() => { if (data?.page?.title) document.title = `${data.page.title} · 服务状态` }, [data?.page?.title])
 
   const report = useMemo(() => statusSnapshot(data), [data])
@@ -258,7 +262,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                 </Action>
               </Flow>
             )}
-            <Action layout="label" onClick={openSubscribe} className="border border-brand/30 bg-brand/10 px-2.5 py-1.5 text-xs font-semibold text-brand shadow-2xs transition-colors hover:bg-brand/16">
+            <Action layout="label" disabled={!canSubscribe} onClick={openSubscribe} className="border border-brand/30 bg-brand/10 px-2.5 py-1.5 text-xs font-semibold text-brand shadow-2xs transition-colors hover:bg-brand/16 disabled:opacity-50">
               <IconBell className="size-3.5" /><span>{t("spSubscribe")}</span>
             </Action>
             <a href={rssUrl} target="_blank" rel="noopener noreferrer" title={t("spRssTitle")}
@@ -434,7 +438,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             <footer className="pt-2 text-center text-[11px] text-muted-foreground">Powered by RustProbe · © 2026 GSDP</footer>
           </>
         )}</main>
-      {subOpen && SubModal && <SubModal key={slug} slug={slug} pageTitle={data?.page.title || slug} rssUrl={rssUrl} onClose={() => setSubOpen(false)} />}
+      {subscription?.slug === canonicalSlug && SubModal && <SubModal key={subscription.id} slug={subscription.slug} pageId={subscription.id} pageTitle={subscription.title || slug} rssUrl={rssUrl} onClose={() => setSubscription(null)} />}
     </Box>
   )
   return page

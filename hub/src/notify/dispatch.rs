@@ -541,7 +541,7 @@ scenarios!(@group paused {
         let app = App::isolated();
         let endpoint = "https://example.invalid/notifications";
         let ip: IpAddr = "192.0.2.2".parse()?;
-        let register = || app.db.create_status_subscriber_from_client("", "webhook", endpoint, ip);
+        let register = || app.db.create_status_subscriber_from_client("", None, "webhook", endpoint, ip);
         let original = register()?;
         let epoch = app.db.restore_epoch();
         let slots = Semaphore::new(0);

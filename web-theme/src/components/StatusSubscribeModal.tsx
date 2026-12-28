@@ -5,7 +5,7 @@ import { api, apiPost } from "@/lib/fleetClient"
 import { IconBell, IconCheck, IconCopy, IconRss, IconX } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 
-export type StatusSubscribeModalProps = { slug: string; pageTitle: string; rssUrl: string; onClose: () => void }
+export type StatusSubscribeModalProps = { slug: string; pageId: number; pageTitle: string; rssUrl: string; onClose: () => void }
 
 function decodeVapidKey(b64Url: string): Uint8Array<ArrayBuffer> {
   const padded = (b64Url + "=".repeat((4 - (b64Url.length % 4)) % 4)).replace(/-/g, "+").replace(/_/g, "/")
@@ -16,11 +16,12 @@ function decodeVapidKey(b64Url: string): Uint8Array<ArrayBuffer> {
 
 const TABS = [["webhook", "Webhook"], ["webpush", "浏览器推送"], ["rss", "RSS 2.0"]] as const
 
-export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose }: StatusSubscribeModalProps) {
+export default function StatusSubscribeModal({ slug, pageId, pageTitle, rssUrl, onClose }: StatusSubscribeModalProps) {
   const [tab, setTab] = useState<"webhook" | "webpush" | "rss">("webhook"), [webhookUrl, setWebhookUrl] = useState("")
   const [busy, setBusy] = useState(false), [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [copied, setCopied] = useState(false), [device, setDevice] = useState<PushState>("checking")
   const scope = `status:${slug}`
+  const post = (path: string, body: unknown) => apiPost(path, Object.assign({}, body, { page_id: pageId }))
   const operationRef = useRef(false), revisionRef = useRef(0)
   const fullRssUrl = `${location.origin}${rssUrl}`
   const pushSupported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window
@@ -32,7 +33,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
     setDevice("checking")
     setMsg(null)
     try {
-      const current = await readPushSubscription(scope, apiPost)
+      const current = await readPushSubscription(scope, post)
       if (request === revisionRef.current) setDevice(current)
     } catch {
       if (request !== revisionRef.current) return
@@ -45,7 +46,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
     if (!pushSupported || tab !== "webpush") return
     void refreshDevice()
     return () => { revisionRef.current++ }
-  }, [pushSupported, slug, tab])
+  }, [pushSupported, slug, pageId, tab])
 
   function changeTab(next: typeof tab) {
     if (operationRef.current || next === tab) return
@@ -63,7 +64,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
     operationRef.current = true
     setBusy(true); setMsg(null)
     try {
-      checkedRegistration(await apiPost(`/status-pages/${encodeURIComponent(slug)}/subscribe`, { kind: "webhook", target }))
+      checkedRegistration(await post(`/status-pages/${encodeURIComponent(slug)}/subscribe`, { kind: "webhook", target }))
       setMsg({ ok: true, text: "已订阅提交的 Webhook 地址。状态页发布或更新故障事件时将自动推送。" })
       setWebhookUrl(value => value.trim() === target ? "" : value)
     } catch (err) { setMsg({ ok: false, text: (err as Error | null)?.message || "订阅失败，请稍后再试" }) }
@@ -79,7 +80,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
     setBusy(true); setMsg(null)
     try {
       if (device) {
-        await cancelPushSubscription(scope, device, apiPost)
+        await cancelPushSubscription(scope, device, post)
         setDevice(false)
         setMsg({ ok: true, text: "已取消此状态页推送。" })
         return
@@ -93,7 +94,7 @@ export default function StatusSubscribeModal({ slug, pageTitle, rssUrl, onClose 
       const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeVapidKey(pubKey) }))
       const { p256dh, auth } = sub.toJSON().keys ?? {}
       if (!sub.endpoint || !p256dh || !auth) throw new Error("当前设备订阅信息不完整，请重新检查订阅")
-      checkedRegistration(await apiPost("/webpush/subscribe", { scope, endpoint: sub.endpoint, keys: { p256dh, auth } }))
+      checkedRegistration(await post("/webpush/subscribe", { scope, endpoint: sub.endpoint, keys: { p256dh, auth } }))
       setDevice({ endpoint: sub.endpoint, auth })
       setMsg({ ok: true, text: "浏览器锁屏推送已成功开启！发生服务事件时将第一时间提醒。" })
     } catch (err) {

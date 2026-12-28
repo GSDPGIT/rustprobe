@@ -51,7 +51,7 @@ function render() {
       if (props.children) visit(props.children)
     }
   }
-  visit(StatusSubscribeModal({ slug: "east", pageTitle: "East", rssUrl: "/rss", onClose() {} }))
+  visit(StatusSubscribeModal({ slug: "east", pageId: 7, pageTitle: "East", rssUrl: "/rss", onClose() {} }))
   const button = (label: string) => children.find(c => c.onClick && toChildArray(c.children).includes(label))
   return { button, status: children.find(c => c.role === "status")?.children,
     input: children.find(c => c.onInput), form: children.find(c => c.onSubmit) }
@@ -129,6 +129,7 @@ it("preserves edited webhook text while an earlier submission finishes", async (
   const submit = render().form!.onSubmit!(new Event("submit"))
   render().input!.onInput!({ target: { value: "https://example.invalid/b" } })
   await submit
+  expect(post.mock.calls[0][1].page_id).toBe(7)
   expect(render().input!.value).toBe("https://example.invalid/b")
 })
 
@@ -161,7 +162,10 @@ it("enables and cancels only the selected page on the current device", async () 
   await tick()
   render().button("取消此状态页推送")!.onClick!()
   await tick()
+  expect(post.mock.calls[0][1].page_id).toBe(7)
+  expect(post.mock.calls[1][1].page_id).toBe(7)
   expect(post.mock.calls[2]).toEqual(["/webpush/subscription", {
+    page_id: 7,
     scope: "status:east", endpoint: "https://example.invalid/device", auth: "proof", cancel: true,
   }])
   expect(render().button("开启当前设备浏览器推送")).toBeDefined()
