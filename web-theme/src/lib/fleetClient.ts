@@ -42,8 +42,8 @@ export interface PushCheckSample { ts: number; ok: boolean; ping_ms: number | nu
 export interface PublicPushCheck {
   refreshState?: "waiting" | "failed"
   id: number; name: string; group_name: string; node_id: number | null; chain: string
-  interval_secs: number; grace_secs: number; last_push_at: number; last_status: string
-  last_ping_ms: number | null; last_msg: string; stale: boolean; alert_after: number
+  interval_secs: number | null; grace_secs: number | null; last_push_at: number; last_status: string
+  last_ping_ms: number | null; last_msg: string; stale: boolean; alert_after: number | null
   fail_rate_1h: number | null; avg_ms_1h: number | null; p99_ms_1h: number | null; samples: PushCheckSample[]
 }
 export interface MatrixTask { id: number; name: string; kind: "tcp" | "http" | "icmp"; cert_days: number | null; last_status: number | null; last_jitter?: number | null }
@@ -251,6 +251,9 @@ function normalizePin(row: FocusProbeItem) {
     ? row : { ...row, bars, latest_ms, fail_rate, refreshState: undefined }
 }
 
+const checkSetting = (value: number | null, min: number) =>
+  value !== null && Number.isSafeInteger(value) && value >= min ? value : null
+
 function readPublicChecks(raw: unknown) {
   const checks = unwrapArray<PublicPushCheck>(raw, "checks", "items")
   const ids = new Set<number>()
@@ -261,13 +264,22 @@ function readPublicChecks(raw: unknown) {
         (row.node_id != null && (!Number.isSafeInteger(row.node_id) || row.node_id < 0)) ||
         typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string") throw new Error("链路采样无效")
     ids.add(row.id)
+    // Tooltips can still open for a failed reading. Do not coerce arbitrary
+    // JSON into text or substitute a guessed alert policy for missing data.
+    const check = { ...row,
+      chain: typeof row.chain === "string" ? row.chain : "",
+      last_msg: typeof row.last_msg === "string" ? row.last_msg : "",
+      interval_secs: checkSetting(row.interval_secs, 1),
+      grace_secs: checkSetting(row.grace_secs, 0),
+      alert_after: checkSetting(row.alert_after, 1),
+    }
     try {
-      const state = readPushState(row)
+      const state = readPushState(check)
       const samples = row.samples == null ? [] : orderedPushSamples(row.samples)
       return samples === row.samples ? state : { ...state, samples }
     } catch {
       invalid++
-      return { ...row, samples: [], refreshState: "failed", last_status: "unknown", stale: false,
+      return { ...check, samples: [], refreshState: "failed", last_status: "unknown", stale: false,
         last_push_at: 0, last_ping_ms: null, last_msg: "",
         fail_rate_1h: null, avg_ms_1h: null, p99_ms_1h: null }
     }

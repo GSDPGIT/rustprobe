@@ -71,7 +71,7 @@ function E2EPanel({ checks, hours, refreshSeq, checkId, onCheckChange }: { check
       {history.stats?.failures != null && <span>· 失败 {history.stats.failures} 次</span>}
       {reduced && <span>· 图表{history.chartCount != null && history.chartCount < summary.count
         ? `仅覆盖最近 ${history.chartCount} 次采样，` : ""}简化为 {samples.length} 个点</span>}
-      <span>· 每 {target.interval_secs}s</span>
+      {target.interval_secs != null && <span>· 每 {target.interval_secs}s</span>}
       <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
     </Flow>,
     loading ? <EmptyPanel size="small">正在同步端到端历史…</EmptyPanel>

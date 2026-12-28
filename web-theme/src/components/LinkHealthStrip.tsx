@@ -119,8 +119,9 @@ export function LinkHealthStrip({
                   {m.chain && <div className="mt-1 rounded-md bg-muted/60 px-2 py-1 text-[10.5px] leading-snug text-foreground/90">{m.chain}</div>}
                   {m.last_msg && <div className="mt-1 truncate text-[10.5px] text-muted-foreground">{isEn ? `Reply: ${m.last_msg}` : isJa ? `応答：${m.last_msg}` : `返回：${m.last_msg}`}</div>}
                   <Flow wrap split gap={1} className="tnum mt-1.5 border-t border-border/60 pt-1.5 text-[10px] text-muted-foreground">
-                    <span>{isEn ? `Every ${m.interval_secs}s · Grace ${m.grace_secs}s` : isJa ? `間隔 ${m.interval_secs}s · 猶予 ${m.grace_secs}s` : `周期 ${m.interval_secs}s · 宽限 ${m.grace_secs}s`}</span>
-                    <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>
+                    {m.interval_secs != null && <span>{isEn ? "Every" : isJa ? "間隔" : "周期"} {m.interval_secs}s</span>}
+                    {m.grace_secs != null && <span>{isEn ? "Grace" : isJa ? "猶予" : "宽限"} {m.grace_secs}s</span>}
+                    {m.alert_after != null && <span>{isEn ? `Alert after ${m.alert_after}x` : isJa ? `連続 ${m.alert_after} 回失敗で通知` : `连续失败 ${m.alert_after} 次告警`}</span>}
                   </Flow>
                 </Box>
               )}

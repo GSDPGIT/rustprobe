@@ -91,6 +91,21 @@ it("does not silently choose between contradictory samples or reinterpret server
   expect(() => parsePushHistory({ ...data, samples: [first, first] }, 3, 168)).toThrow()
 })
 
+it("keeps original readings and removes non-text hover messages without mutating the input", () => {
+  const good = { ...point, ts: 5000, msg: "timeout" }
+  const clean = [good]
+  expect(parsePushHistory(clean, 3, 1).samples).toBe(clean)
+  for (const msg of [null, 0, ["other"], { toString: null }]) {
+    const old = { ...point, msg }
+    const parsed = parsePushHistory({ ...data, samples: [old] }, 3, 168)
+    expect(parsed.samples).toEqual([point])
+    expect(parsed.stats).toBe(stats)
+    expect(old.msg).toBe(msg)
+    expect(parsePushHistory([good, old], 3, 1).samples).toEqual([point, good])
+    expect(() => parsePushHistory([old, point], 3, 1)).toThrow()
+  }
+})
+
 it("summarizes a long bare series without passing one argument per sample", () => {
   const raw = Array.from({ length: 180000 }, (_, i) =>
     ({ ...point, ts: 1770000000 + i, ok: true, ping_ms: i % 100 }))

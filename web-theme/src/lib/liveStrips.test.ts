@@ -233,6 +233,27 @@ it("keeps other links live when just one response history is damaged", async () 
   stop()
 })
 
+it("keeps broken optional text and settings out of link tooltips, including failed slots", async () => {
+  const { pending, stop, onChecks } = monitor()
+  const badText = { toString: null }
+  const bad = { ...push, chain: ["wrong"], last_msg: badText, interval_secs: badText, grace_secs: -1, alert_after: 1.5 }
+  const sample = { ts: push.last_push_at, ok: true, ping_ms: 18, msg: ["wrong"] }
+  const good = { ...push, id: 9, grace_secs: 0, last_msg: "fine", chain: "A → B" }
+  pending[0](probes)
+  pending[1]({ checks: [{ ...bad, samples: [sample] }, { ...bad, id: 8, samples: [null] }, good] })
+  await vi.advanceTimersByTimeAsync(1)
+  const feed = updateChecks({ rows: [], failed: false }, onChecks.mock.calls[0][0])
+  stop()
+  expect(feed.partial).toBe(1)
+  for (const row of feed.rows.slice(0, 2)) {
+    expect(() => String(row.last_msg)).not.toThrow()
+    expect(row).toMatchObject({ chain: "", last_msg: "", interval_secs: null, grace_secs: null, alert_after: null })
+  }
+  expect(pushReading(feed.rows[0], false, false).text).toBe("18 ms")
+  expect(feed.rows[0].samples).toEqual([{ ...sample, msg: "" }])
+  expect(feed.rows[2]).toEqual(good)
+})
+
 it("rejects ambiguous routing even when other links have valid samples", async () => {
   const { pending, stop, onChecks } = monitor()
   for (const patch of [{ id: 7 }, { node_id: "2" }, { node_id: 2.5 }, { node_id: 2 ** 54 }]) {

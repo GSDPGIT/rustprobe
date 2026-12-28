@@ -35,7 +35,10 @@ export interface PushHistory {
 
 // The server's chart count and statistics refer to the original series.
 export function orderedPushSamples(input: PushCheckSample[], counted = false) {
-  return orderedTelemetry(input, "端到端", (a, b) => !counted && a.ping_ms === b.ping_ms && a.msg === b.msg)
+  const rows = orderedTelemetry(input, "端到端", (a, b) => !counted && a.ping_ms === b.ping_ms && a.msg === b.msg)
+  // Preserve the original conflict check before dropping malformed tooltip text.
+  if (rows.every(row => typeof row.msg === "string")) return rows
+  return rows.map(row => typeof row.msg === "string" ? row : { ...row, msg: "" })
 }
 
 // Older hubs can return a bare series. Never substitute the one-hour card
