@@ -1,3 +1,4 @@
+import { validLatency } from "@/lib/telemetryBars"
 import { useHoverKey, useMemo, useState } from "@/lib/lifetime"
 import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack, actionButton } from "@/components/Layout"
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
@@ -357,7 +358,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
   const { zoomRange, setZoomRange } = view
 
   const allRows = useMemo(() =>
-    samples.map((s) => ({ ...s, ts: s.ts > 0 && s.ts < 1e12 ? s.ts * 1000 : s.ts, val: s.ok && s.ping_ms !== null && Number.isFinite(s.ping_ms) ? s.ping_ms : null })).sort((a, b) => a.ts - b.ts),
+    samples.map((s) => ({ ...s, ts: s.ts > 0 && s.ts < 1e12 ? s.ts * 1000 : s.ts, val: s.ok && validLatency(s.ping_ms) ? s.ping_ms : null })).sort((a, b) => a.ts - b.ts),
     [samples],
   )
   const gapLimit = useMemo(() => gapThreshold(allRows), [allRows])
@@ -378,7 +379,7 @@ export function E2EChart({ samples, hours, name, color = "oklch(0.60 0.20 255)" 
     <Flow wrap split className="text-[11px] text-muted-foreground">
       <Flow wrap className="tnum">
         {timeCaption(rows.length, minTs, maxTs, zoomRange, setZoomRange, "push",
-          failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示请求失败 ({failedXs.length})</span></span>
+          failedXs.length > 0 && <span className="inline-flex items-center gap-1 text-danger"><span>× 红色标记表示含失败请求的采样点 ({failedXs.length})</span></span>
         )}
       </Flow>
       <Flow gap={1.5}>

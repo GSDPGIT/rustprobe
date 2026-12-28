@@ -1,0 +1,51 @@
+import { expect, it } from "vitest"
+import { parsePushHistory, latestPushReading, pushFailureLabel } from "./pushHistory"
+import { summarizePushSamples } from "./plotScales"
+
+const live = { id: 3, last_push_at: 5000, last_status: "ok", last_ping_ms: 0, stale: false }
+const point = { ts: 4999, ok: false, ping_ms: null, msg: "" }
+const stats = {
+  count: 60000, failures: 1, fail_rate: 0, truncated: true,
+  avg_ms: 12, min_ms: 0, max_ms: 270, p99_ms: 35, latest_ms: 0,
+}
+const data = { check: live, samples: [point], hours: 168, stats }
+
+it("preserves the returned window and keeps the last failed bucket out of the latest response", () => {
+  const parsed = parsePushHistory(data, 3, 720)
+  expect(parsed.hours).toBe(168)
+  expect(parsed.stats?.truncated).toBe(true)
+  const summary = summarizePushSamples(parsed.samples, live, parsed.stats)
+  expect(summary).toMatchObject({ count: 60000, latest: 0, avg: 12, min: 0, max: 270, p99: 35 })
+  expect(pushFailureLabel(summary.failRate)).toBe("<0.01%")
+  expect(pushFailureLabel(100 - summary.failRate!)).toBe(">99.99%")
+  expect(pushFailureLabel(0)).toBe("0.00%")
+  expect(pushFailureLabel(100)).toBe("100.00%")
+  expect(pushFailureLabel(null)).toBe("—")
+})
+
+it("prefers newer checks and expiry over stale chart responses", () => {
+  const failed = { ...live, last_status: "fail", last_push_at: 5010, last_ping_ms: 11 }
+  expect(latestPushReading(live, failed).tone).toBe("fail")
+  expect(latestPushReading(failed, live).tone).toBe("fail")
+  expect(latestPushReading(live, { ...live, stale: true }).text).toBe("已过期")
+  expect(latestPushReading({ ...live, stale: true }, live).text).toBe("已过期")
+  expect(latestPushReading(live, { ...failed, id: 4 }).text).toBe("0 ms")
+})
+
+it("rejects mismatched links and invalid window statistics", () => {
+  for (const change of [{ check: { ...live, id: 9 } }, { hours: 999 }, { samples: [null] },
+    { stats: { ...stats, count: 0 } }, { stats: { ...stats, min_ms: -2 } },
+    { stats: { ...stats, failures: stats.count + 1 } }]) {
+    expect(() => parsePushHistory({ ...data, ...change }, 3, 168)).toThrow()
+  }
+  expect(() => parsePushHistory({}, 3, 1)).toThrow()
+})
+
+it("keeps legacy arrays, nested history and old rounded stats readable", () => {
+  for (const value of [[point], { history: [point] }]) {
+    const response = parsePushHistory(value, 3, 24)
+    expect(summarizePushSamples(response.samples, live).failRate).toBe(100)
+  }
+  const old = parsePushHistory({ ...data, stats: { ...stats, failures: undefined, fail_rate: 12.5 } }, 3, 168)
+  expect(summarizePushSamples(old.samples, live, old.stats).failRate).toBe(12.5)
+})

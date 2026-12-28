@@ -1,3 +1,4 @@
+import { parsePushHistory, type PushHistory } from "./pushHistory"
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
 import { disposeTogether, whileVisible } from "../../../web-shared/viewport.ts"
@@ -235,13 +236,13 @@ export const fetchPublicPushChecks = () => stripSnapshot(
   rows => !rows.length, demo.buildDemoPublicPushChecks,
 )
 
-export async function fetchPushCheckHistory(id: number, hours: number): Promise<PushCheckSample[]> {
+export async function fetchPushCheckHistory(id: number, hours: number): Promise<PushHistory> {
   try {
     const raw = await api<unknown>(`/push-checks/${id}/history?hours=${hours}`)
-    const rows = unwrapArray<PushCheckSample>(raw, "samples", "history")
-    return !rows.length && demo.isDemoShowcaseHost() ? demo.buildDemoPushCheckHistory(id, hours) : rows
+    const history = parsePushHistory(raw, id, hours)
+    return !history.samples.length && demo.isDemoShowcaseHost() ? { samples: demo.buildDemoPushCheckHistory(id, hours), hours } : history
   } catch (error) {
-    if (demo.isDemoShowcaseHost()) return demo.buildDemoPushCheckHistory(id, hours)
+    if (demo.isDemoShowcaseHost()) return { samples: demo.buildDemoPushCheckHistory(id, hours), hours }
     throw error
   }
 }

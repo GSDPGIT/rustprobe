@@ -1,3 +1,5 @@
+import type { PushWindowStats } from "./pushHistory"
+import { validLatency } from "./telemetryBars"
 import type { MetricPoint, PublicPushCheck, PushCheckSample } from "@/lib/fleetClient"
 import { bytes } from "@/lib/readings"
 
@@ -223,22 +225,33 @@ export const percentile = (nums: number[], quantile: number) => ranked(nums.slic
 
 // The live strip and its one-hour aggregates do not describe the selected
 // history window. Only the latest response can fall back to the live check.
-export function summarizePushSamples(rows: PushCheckSample[] | null, target: Pick<PublicPushCheck, "last_ping_ms"> | null) {
+export function summarizePushSamples(rows: PushCheckSample[] | null, target: Pick<PublicPushCheck, "last_ping_ms"> | null, stats?: PushWindowStats) {
   const samples = rows ?? []
+  const last = samples.at(-1)
+  const lastValue = last && !stats ? (last.ok ? last.ping_ms : null) : target?.last_ping_ms
+  const latest = validLatency(lastValue) ? lastValue : null
+  if (stats) {
+    const { count, failures } = stats
+    const failedCount = failures ?? (count === samples.length ? samples.filter(s => !s.ok).length : null)
+    const rate = !count ? null : failedCount === null ? stats.fail_rate : failedCount / count * 100
+    return {
+      samples, count, latest, failRate: rate,
+      avg: stats.avg_ms, p99: stats.p99_ms, min: stats.min_ms, max: stats.max_ms,
+    }
+  }
   const okMs: number[] = []
   let fails = 0
   for (const s of samples) {
     if (!s.ok) fails++
-    else if (s.ping_ms !== null && Number.isFinite(s.ping_ms)) okMs.push(s.ping_ms)
+    else if (validLatency(s.ping_ms)) okMs.push(s.ping_ms)
   }
-  const last = samples.at(-1)
   return {
     samples, count: samples.length,
     failRate: samples.length ? (fails / samples.length) * 100 : null,
     avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : null,
     p99: percentile(okMs, 0.99),
     min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
-    latest: last ? (last.ok ? last.ping_ms : null) : (target?.last_ping_ms ?? null),
+    latest,
   }
 }
 

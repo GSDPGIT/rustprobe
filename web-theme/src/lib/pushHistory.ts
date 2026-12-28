@@ -1,0 +1,72 @@
+import type { PublicPushCheck, PushCheckSample } from "./fleetClient"
+import { pushReading, telemetryPercent, validLatency } from "./telemetryBars"
+
+export interface PushWindowStats {
+  count: number
+  failures?: number
+  truncated?: boolean
+  fail_rate: number
+  avg_ms: number | null
+  p99_ms: number | null
+  min_ms: number | null
+  max_ms: number | null
+  latest_ms: number | null
+}
+
+type Check = Pick<PublicPushCheck, "id" | "last_push_at" | "last_status" | "stale" | "last_ping_ms">
+export interface PushHistory {
+  samples: PushCheckSample[]
+  hours: number
+  stats?: PushWindowStats
+  check?: Check
+}
+
+// Older hubs can return a bare series. Never substitute the one-hour card
+// statistics for a different window or count failure-biased plot buckets.
+export function parsePushHistory(raw: unknown, id: number, requested: number): PushHistory {
+  const payload = raw as Partial<PushHistory> & { history?: PushCheckSample[] }
+  const samples: PushCheckSample[] = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history ?? []
+  if (!Array.isArray(samples) || (!Array.isArray(raw) && !Array.isArray(payload?.samples) && !Array.isArray(payload?.history)) ||
+      samples.some(row => !row || !Number.isFinite(row.ts) || typeof row.ok !== "boolean")) {
+    throw new Error("缺少有效的端到端采样列表")
+  }
+  const hours = payload.hours ?? requested
+  if (!Number.isInteger(hours) || hours <= 0 || hours > requested) throw new Error("端到端采样时间范围不符")
+  const { check, stats } = payload
+  if (check && (check.id !== id || !Number.isFinite(check.last_push_at) || typeof check.last_status !== "string")) {
+    throw new Error("端到端监控对象与所选链路不符")
+  }
+  if (stats) {
+    const { count, failures, fail_rate, min_ms, max_ms, avg_ms, p99_ms } = stats
+    if (!Number.isSafeInteger(count) || count < samples.length || (count > 0) !== (samples.length > 0) ||
+        (failures !== undefined && (!Number.isSafeInteger(failures) || failures < 0 || failures > count)) ||
+        (stats.truncated !== undefined && typeof stats.truncated !== "boolean") || telemetryPercent(fail_rate) === null ||
+        [min_ms, max_ms, avg_ms, p99_ms].some(v => v !== null && !validLatency(v)) ||
+        (min_ms !== null && max_ms !== null && min_ms > max_ms)) {
+      throw new Error("端到端统计不完整，请重新读取")
+    }
+  }
+  return { samples, hours, check, stats }
+}
+
+// The plot's final bucket may be a failure that precedes the latest success.
+// Prefer the newest original heartbeat, including expiry without a new ping.
+export function latestPushReading(live: Check, history?: Check) {
+  const newer = history && history.id === live.id && (
+    history.last_push_at > live.last_push_at ||
+    (history.last_push_at === live.last_push_at && (history.stale || history.last_status === "down"))
+  )
+  const source = newer ? history : live
+  const result = pushReading(source, false, false)
+  if (result.tone === "ok" && validLatency(source.last_ping_ms) && source.last_ping_ms >= 200) {
+    return { ...result, tone: "warn" as const }
+  }
+  return result
+}
+
+export function pushFailureLabel(rate: number | null) {
+  if (rate === null) return "—"
+  if (rate > 0 && rate < 0.01) return "<0.01%"
+  if (rate < 100 && rate > 99.99) return ">99.99%"
+  return rate.toFixed(2) + "%"
+}

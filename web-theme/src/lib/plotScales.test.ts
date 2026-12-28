@@ -125,3 +125,28 @@ it("does not borrow one-hour response times when every selected check failed", (
     count: 2, failRate: 50, avg: 0, p99: 0, min: 0, max: 0, latest: 0,
   })
 })
+
+const compressedStats = {
+  count: 60_000, failures: 1, truncated: true, fail_rate: 0,
+  min_ms: 0, max_ms: 954, avg_ms: 23.6, p99_ms: 76, latest_ms: 48,
+}
+
+it("uses actual observations instead of treating failure-biased chart buckets as raw checks", () => {
+  const chart = Array.from({ length: 715 }, (_, i) => ({
+    ts: i + 1, ok: i !== 714, ping_ms: i === 714 ? null : 22, msg: "",
+  }))
+  const result = summarizePushSamples(chart, liveCheck, compressedStats)
+  expect(result).toMatchObject({ count: 60_000, avg: 23.6, p99: 76, min: 0, max: 954 })
+  expect(result.failRate).toBeCloseTo(100 / 60_000, 7)
+  expect(result.samples).toHaveLength(715)
+})
+
+it("does not invent loss for an empty window or include negative latency in legacy summaries", () => {
+  const rows = [0, 20, -1].map((ping_ms, ts) => ({ ts, ok: true, ping_ms, msg: "" }))
+  expect(summarizePushSamples(rows, liveCheck)).toMatchObject({
+    min: 0, max: 20, p99: 20, avg: 10, latest: null, count: 3, failRate: 0,
+  })
+  expect(summarizePushSamples([], liveCheck, {
+    count: 0, failures: 0, fail_rate: 0, truncated: false, latest_ms: null, avg_ms: null, p99_ms: null, min_ms: null, max_ms: null,
+  })).toMatchObject({ count: 0, avg: null, failRate: null })
+})

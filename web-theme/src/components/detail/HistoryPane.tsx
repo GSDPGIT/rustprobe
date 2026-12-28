@@ -1,3 +1,4 @@
+import { latestPushReading, pushFailureLabel } from "@/lib/pushHistory"
 import { useTimeRange } from "@/components/TimeRange"
 import { useSeries, useMemo, useState } from "@/lib/lifetime"
 import { Box, EmptyPanel, Skeleton, Action, Flow, Stack, Tiles, flow, sectionStack, stack } from "@/components/Layout"
@@ -38,15 +39,16 @@ function E2EPanel({ checks, hours, refreshSeq, checkId, onCheckChange }: { check
   const [defaultId] = useState(() => checks[0]?.id ?? null)
   const target = useMemo(() => selectPushTarget(checks, checkId ?? defaultId), [checks, checkId, defaultId])
   const key = target ? `${target.id}:${hours}:${refreshSeq}` : ""
-  const { data: rows, loading, err } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
-  const summary = useMemo(() => summarizePushSamples(rows, target), [rows, target])
+  const { data: history, loading, err } = useSeries(key, () => fetchPushCheckHistory(target!.id, hours), !!target)
+  const summary = useMemo(() => summarizePushSamples(history?.samples ?? null, target, history?.stats), [history, target])
   const { samples, failRate } = summary
 
   if (!target) return null
-  const pending = !target.stale && target.last_status === "pending" && !target.last_push_at
-  const failed = target.last_status === "fail" || target.last_status === "down"
-  const latestTone = pending ? "text-warn" : target.stale || failed ? "text-danger" : summary.latest === null || summary.latest < 200 ? "text-online" : "text-warn"
-  const latestText = target.stale ? "已过期" : pending ? "等待上报" : failed ? "失败/超时" : summary.latest !== null ? `${Math.round(summary.latest)} ms` : "正常"
+  const latest = latestPushReading(target, history?.check)
+  const latestTone = latest.tone === "fail" ? "text-danger" : latest.tone === "warn" ? "text-warn" : "text-online"
+  const actualHours = history?.hours ?? hours
+  const reduced = samples.length < summary.count
+  const approximate = reduced && history?.stats?.failures === undefined
   const failTone = failRate === null ? "text-muted-foreground" : failRate <= 0 ? "text-online" : failRate < 5 ? "text-warn" : "text-danger"
 
   return stack({ space: 3.5, className: "surface p-4" },
@@ -58,18 +60,22 @@ function E2EPanel({ checks, hours, refreshSeq, checkId, onCheckChange }: { check
       {checks.length > 1 && tabs(checks.map(c => ({ key: c.id, label: c.name })), target.id, onCheckChange, true)}
     </Flow>,
     <Tiles gap={2.5} className="tnum sm:grid-cols-4">
-      <E2EKpiTile label="最新响应" value={latestText} valueClass={latestTone} />
-      <E2EKpiTile label="请求失败率" value={failRate === null ? "—" : `${failRate.toFixed(2)}%`} valueClass={failTone} />
+      <E2EKpiTile label="最新响应" value={latest.text} valueClass={latestTone} />
+      <E2EKpiTile label="请求失败率" value={(approximate ? "≈" : "") + pushFailureLabel(failRate)} valueClass={failTone} />
       <E2EKpiTile label="平均响应" value={fmtMs(summary.avg)} />
       <E2EKpiTile label="P99 响应" value={fmtMs(summary.p99)} />
     </Tiles>,
-    rows && <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
-      <span>实际采样 {summary.count} 个</span><span>· 每 {target.interval_secs}s</span>
+    history && <Flow wrap gap={0} className="tnum gap-x-2.5 gap-y-1 rounded-lg bg-muted/35 px-3 py-1.5 text-[11px] text-muted-foreground">
+      {actualHours !== hours && <span className="text-warn">本链路仅返回最近 {actualHours} 小时</span>}
+      <span className={history.stats?.truncated ? "text-warn" : undefined}>{history.stats?.truncated ? "仅统计最近" : "实际采样"} {summary.count} 个</span>
+      {history.stats?.failures != null && <span>· 失败 {history.stats.failures} 次</span>}
+      {reduced && <span>· 图表简化为 {samples.length} 个点</span>}
+      <span>· 每 {target.interval_secs}s</span>
       <span>· 最小 {fmtMs(summary.min)} / 最大 {fmtMs(summary.max)}</span>
     </Flow>,
     loading ? <EmptyPanel size="small">正在同步端到端历史…</EmptyPanel>
       : err ? <EmptyPanel size="small" error>读取端到端历史失败：{err}</EmptyPanel>
-      : <E2EChart samples={samples} hours={hours} name={target.name} />,
+      : <E2EChart samples={samples} hours={actualHours} name={target.name} />,
   )
 }
 
