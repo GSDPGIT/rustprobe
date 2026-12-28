@@ -785,7 +785,7 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     tokio::spawn(async move {
         while let Some((title, event)) = queue.recv().await {
             if !event.current(&push_hub) { continue; }
-            let _ = crate::webpush::broadcast_scope(&push_hub, "admin", &title, &event.message, "/admin").await;
+            let _ = crate::webpush::broadcast_scope(&push_hub, event.epoch, "admin", &title, &event.message, "/admin").await;
         }
     });
 
@@ -816,6 +816,7 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
 
 pub fn fanout_incident(
     app: Shared,
+    epoch: u64,
     page_slug: String,
     title: String,
     status: String,
@@ -827,6 +828,7 @@ pub fn fanout_incident(
     const REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
     tokio::spawn(async move {
+        if epoch != app.db.restore_epoch() { return; }
         let filter = (!page_slug.is_empty()).then_some(page_slug.as_str());
         if let (Ok(subs), Ok(client)) = (app.db.status_subscribers(filter), crate::egress::public_client()) {
             let payload = Bytes::from(json!({
@@ -848,9 +850,12 @@ pub fn fanout_incident(
                 if tasks.len() == MAX_CONCURRENT {
                     tasks.join_next().await;
                 }
+                if app.db.restore_epoch() != epoch { return; }
                 let req = client.post(url).header(CONTENT_TYPE, "application/json").body(payload.clone());
+                let hub = app.clone();
                 tasks.spawn(async move {
                     let Ok(_permit) = FANOUT_HTTP.acquire().await else { return };
+                    if hub.db.restore_epoch() != epoch { return; }
                     let _ = tokio::time::timeout(REQ_TIMEOUT, req.send()).await;
                 });
             }
@@ -861,7 +866,7 @@ pub fn fanout_incident(
             let text = if body.is_empty() { &title } else { &body };
             let summary = format!("[{status}] {text}");
             let scope = format!("status:{page_slug}");
-            let _ = crate::webpush::broadcast_scope(&app, &scope, &title, &summary, &link).await;
+            let _ = crate::webpush::broadcast_scope(&app, epoch, &scope, &title, &summary, &link).await;
         }
     });
 }

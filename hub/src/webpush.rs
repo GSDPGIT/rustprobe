@@ -203,20 +203,19 @@ pub fn encrypt_rfc8291_aes128gcm(
 
 async fn send_single_webpush(
     app: &Shared,
-    pkcs8_der: &[u8],
-    subject: &str,
+    msg: &Dispatch,
     sub: &WebPushSubRow,
-    payload_bytes: &[u8],
 ) -> Result<()> {
-    if !app.db.webpush_delivery_allowed(sub.id)? {
+    if !app.db.webpush_delivery_allowed(sub.id, msg.epoch)? {
         bail!("Web Push subscription was revoked");
     }
     let endpoint = crate::egress::public_https_url(&sub.endpoint)
         .ok_or_else(|| anyhow!("rejected non-public Web Push endpoint"))?;
     let ua_pub = decode_b64_flexible(&sub.p256dh)?;
     let auth_sec = decode_b64_flexible(&sub.auth)?;
-    let body = encrypt_rfc8291_aes128gcm(&ua_pub, &auth_sec, payload_bytes)?;
-    let auth_hdr = build_vapid_authorization(pkcs8_der, &sub.endpoint, subject, crate::unix_now())?;
+    let body = encrypt_rfc8291_aes128gcm(&ua_pub, &auth_sec, msg.payload.as_bytes())?;
+    let auth_hdr = build_vapid_authorization(&msg.key, &sub.endpoint, &msg.from, crate::unix_now())?;
+    if app.db.restore_epoch() != msg.epoch { bail!("Web Push superseded by restore"); }
 
     let resp = tokio::time::timeout(
         WEBPUSH_TIMEOUT,
@@ -233,10 +232,11 @@ async fn send_single_webpush(
     .await
     .map_err(|_| anyhow!("Web Push HTTP timeout"))??;
 
+    if app.db.restore_epoch() != msg.epoch { bail!("Web Push superseded by restore"); }
     match resp.status().as_u16() {
         200..=299 => Ok(()),
         code @ (404 | 410) => {
-            let _ = app.db.delete_webpush_sub(sub.id);
+            app.db.expire_webpush_sub(sub.id, msg.epoch)?;
             bail!("subscription expired (HTTP {code})");
         }
         code => bail!("push service returned HTTP {code}"),
@@ -245,6 +245,7 @@ async fn send_single_webpush(
 
 // Fan-out jobs share the immutable key, sender and encoded payload.
 struct Dispatch {
+    epoch: u64,
     key: Vec<u8>,
     from: String,
     payload: String,
@@ -252,8 +253,10 @@ struct Dispatch {
 
 /// Fans out a Web Push notification to all subscribers of `scope` (`"admin"` or
 /// a status page `<slug>`).
-pub async fn broadcast_scope(app: &Shared, scope: &str, title: &str, body: &str, url: &str) -> usize {
+pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str, body: &str, url: &str) -> usize {
+    if app.db.restore_epoch() != epoch { return 0; }
     let Some(subs) = app.db.webpush_subs(scope).ok().filter(|rows| !rows.is_empty()) else { return 0 };
+    if app.db.restore_epoch() != epoch { return 0; }
     let Ok((key, _)) = ensure_vapid_keys(&app.db) else { return 0 };
     let from = app.db.get("site_url").unwrap_or_default();
     let url = if url.is_empty() { "/" } else { url };
@@ -265,24 +268,25 @@ pub async fn broadcast_scope(app: &Shared, scope: &str, title: &str, body: &str,
 
     const FANOUT_PARALLELISM: usize = 8;
     static DELIVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let message = Arc::new(Dispatch { key, from, payload });
+    let message = Arc::new(Dispatch { epoch, key, from, payload });
     let mut sent = 0;
     let mut jobs = tokio::task::JoinSet::new();
     for sub in subs {
         if jobs.len() == FANOUT_PARALLELISM {
             sent += usize::from(matches!(jobs.join_next().await, Some(Ok(true))));
         }
+        if app.db.restore_epoch() != epoch { return 0; }
         let app = app.clone();
         let msg = message.clone();
         jobs.spawn(async move {
             let Ok(_permit) = DELIVERY.acquire().await else { return false };
-            send_single_webpush(&app, &msg.key, &msg.from, &sub, msg.payload.as_bytes()).await.is_ok()
+            send_single_webpush(&app, &msg, &sub).await.is_ok()
         });
     }
     while let Some(result) = jobs.join_next().await {
         sent += usize::from(matches!(result, Ok(true)));
     }
-    sent
+    if app.db.restore_epoch() == epoch { sent } else { 0 }
 }
 
 // ---- HTTP Handlers ----
@@ -385,6 +389,7 @@ pub async fn subscription(
 }
 
 pub async fn test_webpush(Admin(app): Admin) -> Response {
+    let epoch = app.db.restore_epoch();
     let subs = match app.db.webpush_subs("admin") {
         Ok(s) => s,
         Err(e) => return err(e),
@@ -394,12 +399,16 @@ pub async fn test_webpush(Admin(app): Admin) -> Response {
     }
     let sent = broadcast_scope(
         &app,
+        epoch,
         "admin",
         "RustProbe Web Push 测试",
         "浏览器原生 VAPID 锁屏推送通道已连通！",
         "/admin",
     )
     .await;
+    if epoch != app.db.restore_epoch() {
+        return answer(StatusCode::CONFLICT, "数据库已恢复，请重新检查订阅设备");
+    }
     if sent == 0 {
         return answer(StatusCode::BAD_GATEWAY, "推送投递未成功，订阅可能已过期");
     }

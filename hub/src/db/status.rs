@@ -340,8 +340,10 @@ impl Db {
         })
     }
 
-    pub(crate) fn webpush_delivery_allowed(&self, id: i64) -> Result<bool> {
-        scalar(&self.reader(),
+    pub(crate) fn webpush_delivery_allowed(&self, id: i64, epoch: u64) -> Result<bool> {
+        let conn = self.reader();
+        if self.restore_epoch() != epoch { return Ok(false); }
+        scalar(&conn,
             "SELECT EXISTS(
                SELECT 1 FROM webpush_subscription w WHERE w.id = ?1 AND (
                    (w.scope LIKE 'status:%' AND EXISTS (SELECT 1 FROM status_page WHERE slug = substr(w.scope, 8)))
@@ -371,7 +373,12 @@ impl Db {
         })
     }
 
-    delete_by_id!(delete_webpush_sub, webpush_subscription);
+    // The response may arrive after a restore has reused this numeric ID.
+    pub(crate) fn expire_webpush_sub(&self, id: i64, epoch: u64) -> Result<bool> {
+        let conn = self.conn();
+        if self.restore_epoch() != epoch { return Ok(false); }
+        apply_changed(&conn, "DELETE FROM webpush_subscription WHERE id = ?1", [id])
+    }
 }
 
 #[cfg(test)]
@@ -389,11 +396,11 @@ storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
     let wp_id = db.register_push(claim("auth-secret"), "p256", None).unwrap();
     assert!(!db.push_subscription(claim("wrong"), true).unwrap());
     assert!(db.push_subscription(claim("auth-secret"), false).unwrap());
-    assert!(db.webpush_delivery_allowed(wp_id).unwrap());
+    assert!(db.webpush_delivery_allowed(wp_id, db.restore_epoch()).unwrap());
 
     db.update_status_page(sp_id, &page("vip2", "VIP2"))?;
     assert!(db.status_subscribers(Some("vip")).unwrap().is_empty());
-    assert!(!db.webpush_delivery_allowed(wp_id).unwrap());
+    assert!(!db.webpush_delivery_allowed(wp_id, db.restore_epoch()).unwrap());
 });
 
 #[cfg(test)]
@@ -407,11 +414,31 @@ storage_case!(push_rotation_retires_queued_delivery_and_late_expiration, |db| {
     let first = db.register_push(claim(), "original", None)?;
     assert_eq!(first, db.register_push(claim(), "original", None)?);
     let second = db.register_push(claim(), "rotated", None)?;
-    let allowed = db.webpush_delivery_allowed(first)?;
-    db.delete_webpush_sub(first)?;
+    let epoch = db.restore_epoch();
+    let allowed = db.webpush_delivery_allowed(first, epoch)?;
+    assert!(!db.expire_webpush_sub(first, epoch)?);
     assert_eq!((allowed, db.webpush_subs("status:east")?.len()), (false, 1));
-    assert!(db.webpush_delivery_allowed(second)?);
+    assert!(db.webpush_delivery_allowed(second, epoch)?);
     assert_eq!(db.webpush_subs("status:east")?[0].p256dh, "rotated");
-    db.delete_webpush_sub(second)?;
+    assert!(db.expire_webpush_sub(second, epoch)?);
     assert!(db.webpush_subs("status:east")?.is_empty());
+});
+
+#[cfg(test)]
+storage_case!(restored_push_target_is_not_the_previous_delivery_or_expiration, |db| {
+    db.create_status_page(&StatusPageInput {
+        slug: "west".into(), title: "West".into(), ..Default::default()
+    })?;
+    let id = db.register_push(PushClaim {
+        scope: "status:west", endpoint: "https://push.example.com/west", auth: "proof", session: None,
+    }, "initial", None)?;
+    let queued = db.restore_epoch();
+    let restored = db.bump_restore_epoch();
+    assert_ne!(queued, restored);
+    let allowed = db.webpush_delivery_allowed(id, queued)?;
+    assert!(!db.expire_webpush_sub(id, queued)?);
+    assert_eq!((allowed, db.webpush_subs("status:west")?.len()), (false, 1));
+    assert!(db.webpush_delivery_allowed(id, restored)?);
+    assert!(db.expire_webpush_sub(id, restored)?);
+    assert!(db.webpush_subs("status:west")?.is_empty());
 });

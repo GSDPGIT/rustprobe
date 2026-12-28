@@ -240,7 +240,7 @@ macro_rules! publication {
      list $list:ident => $query:ident,
      delete $delete:ident => $remove:ident,
      save $save:ident($body:ty) => $validate:ident, $create:ident, $update:ident
-     $(, after |$app:ident, $event:ident| $notify:expr)?) => {
+     $(, after |$app:ident, $event:ident, $epoch:ident| $notify:expr)?) => {
         pub async fn $list(Admin(app): Admin) -> Response {
             reply::field($key, app.db.$query())
         }
@@ -255,6 +255,7 @@ macro_rules! publication {
         ) -> ApiResult {
             let payload = reply::input(request, concat!($label, "参数格式不对"))?;
             let input = $validate(payload).map_err(bad)?;
+            $(let $epoch = app.db.restore_epoch();)?
             let id = match target {
                 Some(Path(id)) => {
                     let saved = app.db.$update(id, &input).map_err(fail)?;
@@ -322,8 +323,8 @@ publication! {
     list admin_list_incidents => incidents,
     delete admin_delete_incident => delete_incident,
     save admin_save_incident(IncidentInput) => validate_incident, create_incident, update_incident,
-    after |app, event| crate::notify::fanout_incident(
-        app, event.page_slug, event.title, event.status, event.severity, event.body,
+    after |app, event, epoch| crate::notify::fanout_incident(
+        app, epoch, event.page_slug, event.title, event.status, event.severity, event.body,
     )
 }
 
