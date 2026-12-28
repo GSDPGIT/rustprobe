@@ -59,6 +59,34 @@ it("rejects mismatched links and invalid window statistics", () => {
   expect(() => parsePushHistory({}, 3, 1)).toThrow()
 })
 
+it("orders and deduplicates repeated legacy rows in either epoch unit before summarizing", () => {
+  const first = { ...point, ts: 1770000000 }
+  const last = { ...first, ts: 1770000000001, ok: true, ping_ms: 0 }
+  const raw = [last, { ...first, ts: first.ts * 1000 }, first]
+  const { samples } = parsePushHistory(raw, 3, 1)
+  expect(samples).toHaveLength(2)
+  expect(summarizePushSamples(samples, null)).toMatchObject({ latest: 0, count: 2, failRate: 50 })
+  expect(raw).toHaveLength(3)
+  expect(raw[0]).toBe(last)
+})
+
+it("does not silently choose between contradictory samples or reinterpret server counts", () => {
+  const first = { ...point, ts: 1770000000, ok: true, ping_ms: 4 }
+  for (const change of [{ ok: false }, { ping_ms: 5 }, { msg: "different" }]) {
+    expect(() => parsePushHistory([first, { ...first, ts: first.ts * 1000, ...change }], 3, 1)).toThrow()
+  }
+  expect(() => parsePushHistory({ ...data, samples: [first, first] }, 3, 168)).toThrow()
+})
+
+it("summarizes a long bare series without passing one argument per sample", () => {
+  const raw = Array.from({ length: 180000 }, (_, i) =>
+    ({ ...point, ts: 1770000000 + i, ok: true, ping_ms: i % 100 }))
+  const { samples } = parsePushHistory(raw, 3, 168)
+  expect(summarizePushSamples(samples, null)).toMatchObject({
+    count: 180000, avg: 49.5, min: 0, max: 99, p99: 98, latest: 99, failRate: 0,
+  })
+})
+
 it("keeps legacy arrays, nested history and old rounded stats readable", () => {
   for (const value of [[point], { history: [point] }]) {
     const response = parsePushHistory(value, 3, 24)

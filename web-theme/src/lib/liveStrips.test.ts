@@ -113,6 +113,23 @@ it("does not replay requests until the next tick or mistake a broken response fo
   stop()
 })
 
+it("keeps card samples in the same order as history and refuses conflicts at one instant", async () => {
+  const { pending, stop, onChecks } = monitor()
+  const first = { ts: 1770000000, ok: false, ping_ms: null, msg: "" }
+  const last = { ...first, ts: 1770000000001, ok: true, ping_ms: 3 }
+  const raw = [last, first, first]
+  pending[0](probes)
+  pending[1]({ checks: [{ ...push, samples: raw }] })
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(onChecks.mock.calls[0][0][0].samples).toEqual([first, last])
+  expect(raw).toEqual([last, first, first])
+  pending[2](probes)
+  pending[3]({ checks: [{ ...push, samples: [first, { ...last, ts: first.ts * 1000 }] }] })
+  await vi.advanceTimersByTimeAsync(1)
+  expect(onChecks).toHaveBeenLastCalledWith(null)
+  stop()
+})
+
 it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
   const missed = { ...push, refreshState: "failed" as const }
   expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })

@@ -1,4 +1,4 @@
-import { parsePushHistory, type PushHistory } from "./pushHistory"
+import { orderedPushSamples, parsePushHistory, type PushHistory } from "./pushHistory"
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
 import { disposeTogether, whileVisible } from "../../../web-shared/viewport.ts"
@@ -226,14 +226,15 @@ function validStripSamples(samples: unknown) {
 function readPublicChecks(raw: unknown) {
   const checks = unwrapArray<PublicPushCheck>(raw, "checks", "items")
   const ids = new Set<number>()
-  for (const row of checks) {
+  return checks.map(row => {
     if (!Number.isSafeInteger(row?.id) || row.id <= 0 || ids.has(row.id) ||
         typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string" ||
-        typeof row.last_status !== "string" || !Number.isFinite(row.last_push_at) ||
-        (row.samples != null && !validStripSamples(row.samples))) throw new Error("链路采样无效")
+        typeof row.last_status !== "string" || !Number.isFinite(row.last_push_at)) throw new Error("链路采样无效")
     ids.add(row.id)
-  }
-  return checks
+    if (row.samples == null) return row
+    const samples = orderedPushSamples(row.samples)
+    return samples === row.samples ? row : { ...row, samples }
+  })
 }
 
 // A transient failure can retain a timeline, an explicit refusal cannot.

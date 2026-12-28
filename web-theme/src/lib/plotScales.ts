@@ -245,12 +245,14 @@ export function summarizePushSamples(rows: PushCheckSample[] | null, target: Pic
     if (!s.ok) fails++
     else if (validLatency(s.ping_ms)) okMs.push(s.ping_ms)
   }
+  // ranked sorts this private buffer. Read its endpoints instead of
+  // spreading an entire legacy history onto the JavaScript call stack.
+  const p99 = ranked(okMs, 0.99)
   return {
     samples, count: samples.length,
     failRate: samples.length ? (fails / samples.length) * 100 : null,
     avg: okMs.length ? okMs.reduce((a, b) => a + b, 0) / okMs.length : null,
-    p99: percentile(okMs, 0.99),
-    min: okMs.length ? Math.min(...okMs) : null, max: okMs.length ? Math.max(...okMs) : null,
+    p99, min: okMs[0] ?? null, max: okMs.at(-1) ?? null,
     latest,
   }
 }

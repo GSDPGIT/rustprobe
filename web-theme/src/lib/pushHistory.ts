@@ -22,15 +22,43 @@ export interface PushHistory {
   check?: Check
 }
 
+// The hub keys samples by (check_id, ts). Older clients may supply
+// milliseconds or concatenate overlapping pages. Keep the normal hot path
+// allocation-free, and never adjust the size of a server-counted series.
+export function orderedPushSamples(input: PushCheckSample[], counted = false) {
+  if (!Array.isArray(input)) throw new Error("缺少有效的端到端采样列表")
+  let previous = 0, ordered = true
+  for (const row of input) {
+    const at = pushTimeMs(row?.ts)
+    if (at === null || typeof row.ok !== "boolean") throw new Error("端到端采样时间或状态无效")
+    if (at <= previous) ordered = false
+    previous = at
+  }
+  if (ordered) return input
+  const time = (row: PushCheckSample) => pushTimeMs(row.ts)!
+  const sorted = input.slice().sort((a, b) => time(a) - time(b))
+  let n = 0
+  for (const row of sorted) {
+    const last = sorted[n - 1]
+    if (!last || time(last) !== time(row)) {
+      sorted[n++] = row
+      continue
+    }
+    if (counted || last.ok !== row.ok || last.ping_ms !== row.ping_ms || last.msg !== row.msg) {
+      throw new Error("端到端采样时间重复或结果冲突，请重新读取")
+    }
+  }
+  sorted.length = n
+  return sorted
+}
+
 // Older hubs can return a bare series. Never substitute the one-hour card
 // statistics for a different window or count failure-biased plot buckets.
 export function parsePushHistory(raw: unknown, id: number, requested: number): PushHistory {
   const payload = raw as Partial<PushHistory> & { history?: PushCheckSample[]; chart_count?: number }
-  const samples: PushCheckSample[] | undefined = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history
-  if (!Array.isArray(samples) ||
-      samples.some(row => !row || pushTimeMs(row.ts) === null || typeof row.ok !== "boolean")) {
-    throw new Error("缺少有效的端到端采样列表")
-  }
+  const input = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history
+  if (!input) throw new Error("缺少有效的端到端采样列表")
+  const samples = orderedPushSamples(input, payload.stats != null || payload.chart_count != null)
   const hours = payload.hours ?? requested
   if (!Number.isInteger(hours) || hours <= 0 || hours > requested) throw new Error("端到端采样时间范围不符")
   const { check, stats, chart_count: chartCount } = payload
