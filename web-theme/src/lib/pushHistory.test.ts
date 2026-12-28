@@ -32,6 +32,24 @@ it("prefers newer checks and expiry over stale chart responses", () => {
   expect(latestPushReading(live, { ...failed, id: 4 }).text).toBe("0 ms")
 })
 
+it("orders fresh, stale and failed responses by time even across second and millisecond feeds", () => {
+  const sec = 1770000000
+  const healthy = { ...live, last_push_at: sec }
+  const oldFailure = { ...live, last_push_at: sec * 1000 - 1, last_status: "fail" }
+  expect(latestPushReading(healthy, oldFailure).text).toBe("0 ms")
+  expect(latestPushReading(oldFailure, healthy).text).toBe("0 ms")
+  expect(latestPushReading({ ...healthy, last_push_at: sec * 1000 }, { ...healthy, stale: true }).text).toBe("已过期")
+  expect(latestPushReading(healthy, { ...oldFailure, last_push_at: sec * 1000 + 1 }).tone).toBe("fail")
+})
+
+it("keeps a never-reported check but refuses out-of-range chart timestamps", () => {
+  expect(parsePushHistory({ samples: [], check: { ...live, last_push_at: 0 } }, 3, 1).check?.last_push_at).toBe(0)
+  for (const ts of [-1, 1e24, Infinity]) {
+    expect(() => parsePushHistory([{ ...point, ts }], 3, 1)).toThrow()
+    expect(() => parsePushHistory({ samples: [], check: { ...live, last_push_at: ts } }, 3, 1)).toThrow()
+  }
+})
+
 it("rejects mismatched links and invalid window statistics", () => {
   for (const change of [{ check: { ...live, id: 9 } }, { hours: 999 }, { samples: [null] },
     { stats: { ...stats, count: 0 } }, { stats: { ...stats, min_ms: -2 } },

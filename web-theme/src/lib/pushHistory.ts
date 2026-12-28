@@ -1,5 +1,5 @@
 import type { PublicPushCheck, PushCheckSample } from "./fleetClient"
-import { pushReading, telemetryPercent, validLatency } from "./telemetryBars"
+import { pushReading, pushTimeMs, telemetryPercent, validLatency } from "./telemetryBars"
 
 export interface PushWindowStats {
   count: number
@@ -28,7 +28,7 @@ export function parsePushHistory(raw: unknown, id: number, requested: number): P
   const payload = raw as Partial<PushHistory> & { history?: PushCheckSample[]; chart_count?: number }
   const samples: PushCheckSample[] | undefined = Array.isArray(raw) ? raw : payload?.samples ?? payload?.history
   if (!Array.isArray(samples) ||
-      samples.some(row => !row || !Number.isFinite(row.ts) || typeof row.ok !== "boolean")) {
+      samples.some(row => !row || pushTimeMs(row.ts) === null || typeof row.ok !== "boolean")) {
     throw new Error("缺少有效的端到端采样列表")
   }
   const hours = payload.hours ?? requested
@@ -36,7 +36,8 @@ export function parsePushHistory(raw: unknown, id: number, requested: number): P
   const { check, stats, chart_count: chartCount } = payload
   if (chartCount !== undefined && (!Number.isSafeInteger(chartCount) || chartCount < samples.length ||
       !stats || chartCount > stats.count)) throw new Error("端到端图表覆盖数量不符")
-  if (check && (check.id !== id || !Number.isFinite(check.last_push_at) || typeof check.last_status !== "string")) {
+  if (check && (check.id !== id || (check.last_push_at !== 0 && pushTimeMs(check.last_push_at) === null) ||
+      typeof check.last_status !== "string")) {
     throw new Error("端到端监控对象与所选链路不符")
   }
   if (stats) {
@@ -62,9 +63,11 @@ export function latestPushReading(live: Check, history?: Check) {
   // A cached detail may have a later sample than the last dashboard poll,
   // yet both can predate a failed refresh or a suspended tab.
   if (live.refreshState) return pushReading(live, false, false)
-  const newer = history && history.id === live.id && (
-    history.last_push_at > live.last_push_at ||
-    (history.last_push_at === live.last_push_at && (history.stale || history.last_status === "down"))
+  const currentAt = pushTimeMs(live.last_push_at) ?? 0
+  const historyAt = history && history.last_push_at !== 0 ? pushTimeMs(history.last_push_at) : 0
+  const newer = history && history.id === live.id && historyAt !== null && (
+    historyAt > currentAt ||
+    (historyAt === currentAt && (history.stale || history.last_status === "down"))
   )
   const source = newer ? history : live
   const result = pushReading(source, false, false)
