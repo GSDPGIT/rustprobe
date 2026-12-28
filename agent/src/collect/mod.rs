@@ -62,6 +62,7 @@ pub use schema::{Capacities, PingResult};
 
 // Reserve a place in a bounded, stable sorted prefix. An equal key goes
 // after its peers, as it would in a stable sort followed by truncation.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool) -> Option<usize> {
     let rank = rows.partition_point(precedes);
     (rank < limit).then(|| {
@@ -70,8 +71,8 @@ fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool
     })
 }
 
-// Every eligible mount contributes to the totals. Keep the same stable
-// lexical prefix as sort + truncate, without retaining the entire table.
+// Every eligible mount contributes to the totals. Reserve the last visible
+// slot for the fullest mount outside the stable lexical prefix.
 #[derive(Debug, Clone, Default)]
 struct DiskInventory {
     totals_only: bool,
@@ -93,13 +94,31 @@ impl DiskInventory {
         let (capacity, occupied) = &mut self.bytes;
         *capacity = capacity.saturating_add(total);
         *occupied = occupied.saturating_add(used);
-        if !self.totals_only && total > Self::MIN_MOUNT_BYTES {
-            let precedes = |disk: &DiskMount| disk.mount.as_str() <= mount.as_ref();
-            if let Some(index) = prefix_slot(&mut self.visible, Self::MAX_DISK_MOUNTS, precedes) {
-                let disk = DiskMount { mount: mount.into(), fs: filesystem(), total, used };
-                self.visible.insert(index, disk);
+        if self.totals_only || total <= Self::MIN_MOUNT_BYTES { return; }
+        let rows = &mut self.visible;
+        let rank = rows.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
+        let last = Self::MAX_DISK_MOUNTS - 1;
+        if rows.len() == Self::MAX_DISK_MOUNTS {
+            let current = &rows[last];
+            // An insertion in the prefix moves its previous tail into
+            // contention. Compare fractions exactly, breaking ties by name.
+            let (name, capacity, occupied) = if rank < last {
+                let tail = &rows[last - 1];
+                (tail.mount.as_str(), tail.total, tail.used)
+            } else {
+                (mount.as_ref(), total, used)
+            };
+            let candidate = u128::from(occupied) * u128::from(current.total);
+            let incumbent = u128::from(current.used) * u128::from(capacity);
+            if candidate > incumbent || (candidate == incumbent && name < current.mount.as_str()) {
+                rows.pop();
+            } else if rank < last {
+                rows.remove(last - 1);
+            } else {
+                return;
             }
         }
+        rows.insert(rank.min(last), DiskMount { mount: mount.into(), fs: filesystem(), total, used });
     }
 }
 
@@ -624,6 +643,45 @@ scenarios! {
             assert_eq!(bytes, (33 * size - 1, 97));
             let paths: Vec<_> = volumes.into_iter().map(|disk| disk.mount).collect();
             assert_eq!(paths, (0..16).map(|id| format!("/{id:02}")).collect::<Vec<_>>());
+        }
+
+        mount_limit_keeps_the_fullest_volume_visible_in_both_scan_orders {
+            let size = 1_u64 << 30;
+            for reverse in [false, true] {
+                let mut inventory = DiskInventory::default();
+                for index in 0..500 {
+                    let id = if reverse { 499 - index } else { index };
+                    let bytes = match id {
+                        399 | 499 => (size, size - 1),
+                        200 => (size * 100, size * 20),
+                        _ => (size, size / 10),
+                    };
+                    inventory.record(format!("/{id:03}"), bytes, || "test".into());
+                    assert!(inventory.visible.len() <= DiskInventory::MAX_DISK_MOUNTS);
+                }
+                assert_eq!(inventory.visible.last().unwrap().mount, "/399");
+                assert_eq!(inventory.visible.len(), DiskInventory::MAX_DISK_MOUNTS);
+                for (idx, mount) in inventory.visible[..15].iter().enumerate() {
+                    assert_eq!(mount.mount, format!("/{idx:03}"));
+                }
+                assert_eq!(inventory.bytes.0, 599 * size);
+            }
+        }
+
+        mount_limit_matches_full_scan_with_displacement_and_saturated_totals {
+            let limit = DiskInventory::MAX_DISK_MOUNTS;
+            for step in 1..97 {
+                let mut inventory = DiskInventory::default();
+                for index in 0..97 {
+                    let id = (index * step) % 97;
+                    let used = u64::MAX - if id == 79 { 1 } else { 2 };
+                    inventory.record(format!("/{id:02}"), (u64::MAX, used), || "test".into());
+                }
+                let expected = (0..limit - 1).chain([79]).map(|i| format!("/{i:02}")).collect::<Vec<_>>();
+                let paths: Vec<_> = inventory.visible.iter().map(|m| m.mount.as_str()).collect();
+                assert_eq!(paths, expected, "step {step}");
+                assert_eq!(inventory.bytes, (u64::MAX, u64::MAX));
+            }
         }
 
         host_collector_smoke_check {
