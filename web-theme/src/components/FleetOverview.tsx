@@ -5,7 +5,7 @@ import { speedHistory, type Node } from "@/lib/fleetClient"
 import { getStudioSkin, type LayoutId, type TargetCurrency } from "@/lib/appearanceSchema"
 import { IconActivity, IconArrowDown, IconArrowUp, IconCpu, IconGauge, IconServer, IconWallet } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { bytes, convertCurrency, fleetBilling, fleetParts, pair, rate, shortMoney, useLiveRates } from "@/lib/readings"
+import { bytes, capacityPercent, convertCurrency, fleetBilling, fleetParts, pair, rate, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const GAUGE_R = 15, GAUGE_C = 2 * Math.PI * GAUGE_R
@@ -48,14 +48,18 @@ const KpiTile = ({ shellClass, icon, title, badge: tag, editorial, wide, childre
   </Flow>
 )
 
-function summarize(fleet: Node[]) {
+export function summarize(fleet: Node[]) {
   let online = 0
   const fallbackIo = { rx: 0, tx: 0 }
-  let coresTotal = 0, memTotal = 0, memUsed = 0, diskTotal = 0, diskUsed = 0, dayBytes = 0, monthRx = 0, monthTx = 0, allTimeBytes = 0, slaSum = 0, slaCount = 0
+  let coresTotal = 0, dayBytes = 0, monthRx = 0, monthTx = 0, allTimeBytes = 0, slaSum = 0, slaCount = 0
+  let memInventory = 0, memReported = 0, memTotal = 0, memUsed = 0
+  let diskInventory = 0, diskReported = 0, diskTotal = 0, diskUsed = 0
   let peakNode: Node | null = null
 
   for (const n of fleet) {
-    coresTotal += n.cpu_cores; memTotal += n.mem_total; diskTotal += n.disk_total
+    coresTotal += n.cpu_cores
+    if (Number.isFinite(n.mem_total) && n.mem_total > 0) memInventory += n.mem_total
+    if (Number.isFinite(n.disk_total) && n.disk_total > 0) diskInventory += n.disk_total
     dayBytes += n.day_rx + n.day_tx; monthRx += n.month_rx; monthTx += n.month_tx; allTimeBytes += n.total_rx + n.total_tx
     if (typeof n.sla_30d === "number") { slaSum += n.sla_30d; slaCount++ }
     if (!n.online) continue
@@ -64,15 +68,25 @@ function summarize(fleet: Node[]) {
     if (live) {
       fallbackIo.rx += live.net_rx ?? 0
       fallbackIo.tx += live.net_tx ?? 0
-      memUsed += live.mem_used
-      diskUsed += live.disk_used
+      // A node can report one resource while the other is unavailable.
+      // Each numerator and denominator must come from the same sample.
+      if (capacityPercent(live.mem_used, live.mem_total) !== undefined) {
+        memUsed += live.mem_used
+        memTotal += live.mem_total
+        memReported++
+      }
+      if (capacityPercent(live.disk_used, live.disk_total) !== undefined) {
+        diskUsed += live.disk_used
+        diskTotal += live.disk_total
+        diskReported++
+      }
       if (!peakNode || live.cpu > (peakNode.metrics?.cpu ?? -1)) peakNode = n
     }
   }
 
   const onlineRatio = fleet.length ? (online / fleet.length) * 100 : 0
   const meanSla = slaCount ? slaSum / slaCount : null
-  return { online, coresTotal, memTotal, memUsed, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
+  return { online, coresTotal, memInventory, memReported, memTotal, memUsed, diskInventory, diskReported, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
     allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla }
 }
 
@@ -80,7 +94,7 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
   nodes: Node[]; group: string | null; layout?: LayoutId; showBilling: boolean; targetCurrency: TargetCurrency
 }) {
   const { t, lang } = useI18n(), fxState = useLiveRates(), skin = getStudioSkin(layout)
-  const { online, coresTotal, memTotal, memUsed, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
+  const { online, coresTotal, memInventory, memReported, memTotal, memUsed, diskInventory, diskReported, diskTotal, diskUsed, dayBytes, monthRx, monthTx,
     allTimeBytes, peakNode, fallbackIo, onlineRatio, meanSla } = useMemo(() => summarize(nodes), [nodes])
   const samples = speedHistory.get(group) ?? []
   const currentIo = samples.at(-1) ?? fallbackIo
@@ -89,6 +103,19 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
     [showBilling, nodes, targetCurrency, fxState.updatedAt],
   )
   const hasCostTile = Boolean(costSummary && costSummary.paidCount > 0)
+
+  const capacityRow = (label: string, reported: number, used: number, total: number, inventory: number) => {
+    const coverage = `${t("reportingNodes")} ${reported}/${nodes.length}`
+    const installed = `${t("knownCapacity")} ${inventory > 0 ? bytes(inventory) : "—"}`
+    return (
+      <Flow split wrap gap={1}>
+        <span className="text-muted-foreground" title={`${coverage} · ${installed}`}>
+          {label}{reported < nodes.length && <span className="ml-1 text-[10px]" aria-label={coverage}>{reported}/{nodes.length}</span>}
+        </span>
+        <span className="font-medium text-foreground">{reported ? pair(used, total) : inventory > 0 ? installed : "—"}</span>
+      </Flow>
+    )
+  }
 
   const isEditorial = layout === "editorial", isTerminal = layout === "terminal" || skin?.arch === "terminal-hud"
   const isBlade = layout === "quitaview" || skin?.arch === "blade-wide"
@@ -143,8 +170,8 @@ export const FleetOverview = memo(function FleetOverview({ nodes, group, layout 
       <KpiTile {...shell} icon={<IconCpu className="size-3.5 text-brand" />} title={isTerminal ? "[COMPUTE]" : t("computeTitle")}
         badge={<span className="tnum font-medium text-foreground">{coresTotal} {t("coresUnit")}</span>}>
         <Stack space={1} className="tnum mt-1.5 text-xs">
-          <Flow split><span className="text-muted-foreground">{t("mem")}</span><span className="font-medium text-foreground">{pair(memUsed, memTotal)}</span></Flow>
-          <Flow split><span className="text-muted-foreground">{t("storage")}</span><span className="font-medium text-foreground">{pair(diskUsed, diskTotal)}</span></Flow>
+          {capacityRow(t("mem"), memReported, memUsed, memTotal, memInventory)}
+          {capacityRow(t("storage"), diskReported, diskUsed, diskTotal, diskInventory)}
         </Stack>
         <Flow shrinkable gap={1} className="mt-1.5 text-[11px] text-muted-foreground">
           {peakNode ? (<><span className="shrink-0">{t("peakLoad")}</span><span className="truncate font-medium text-foreground/85" title={peakNode.name}>{peakNode.name}</span><span className="tnum shrink-0 font-medium text-foreground">({peakNode.metrics!.cpu.toFixed(1)}%)</span></>) : <span className="truncate">{t("noOnlineLoad")}</span>}

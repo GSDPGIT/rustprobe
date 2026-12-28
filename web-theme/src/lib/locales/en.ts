@@ -35,6 +35,8 @@ export const EN_DICT: I18nDict = {
   todayPrefix: "Today",
   totalPrefix: "Total",
   computeTitle: "Compute & Storage",
+  reportingNodes: "Reporting nodes",
+  knownCapacity: "Known capacity",
   coresUnit: "C",
   mem: "Memory",
   storage: "Storage",

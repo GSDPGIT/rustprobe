@@ -35,6 +35,8 @@ export const JA_DICT: I18nDict = {
   todayPrefix: "本日",
   totalPrefix: "累計",
   computeTitle: "計算・ストレージ",
+  reportingNodes: "計測済みノード",
+  knownCapacity: "既知の容量",
   coresUnit: "コア",
   mem: "メモリ",
   storage: "ストレージ",
