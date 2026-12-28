@@ -6,7 +6,7 @@ vi.mock("./demoPreviewNodes", () => ({ isDemoShowcaseHost: () => false }))
 const history = (latency: number): HistoryResponse => ({
   metrics: [], ping: [{ ts: 60, task_id: 1, latency }], probes: {},
 })
-type Reply = (value: HistoryResponse | Error) => void
+type Reply = (value: unknown) => void
 
 async function withHistory(check: (replies: Reply[]) => Promise<void>) {
   const replies: Reply[] = []
@@ -33,6 +33,70 @@ it("keeps the refreshed history when the original request returns last", () =>
     expect(replies).toHaveLength(2)
   }))
 
+const metric = { ts: 60, cpu: 0, mem_used: 1, disk_used: 0, net_rx: 0, net_tx: 8 }
+
+it("keeps healthy charts usable without caching a partial panorama as empty history", () =>
+  withHistory(async replies => {
+    const warm = fetchNodeHistory(107, 24)
+    replies[0](history(90))
+    await warm
+    const partial = fetchNodeHistory(107, 24, "all", 480, true)
+    replies[1]({ ...history(15), metrics: [null] })
+    expect(await partial).toMatchObject({ unavailable: "metrics", metrics: [], ping: history(15).ping })
+    expect(peekNodeHistory(107, 24)).toBeNull()
+    const retry = fetchNodeHistory(107, 24)
+    replies[2]({ metrics: [metric], ping: "failed" })
+    expect(await retry).toMatchObject({ unavailable: "ping", metrics: [metric], ping: [] })
+    const recovered = fetchNodeHistory(107, 24)
+    replies[3]({ ...history(0), metrics: [metric], unavailable: "metrics" })
+    expect(await recovered).toEqual({ ...history(0), metrics: [metric] })
+    expect(peekNodeHistory(107, 24)).toEqual(await recovered)
+  }))
+
+it("rejects malformed selected histories and unbounded timestamps before plotting", () =>
+  withHistory(async replies => {
+    for (const value of [null, {}, { ping: [null] }, { ping: [{ts:60,task_id:1}] },
+      { ping: [{ ts:60,task_id:1,latency:-1 }] }, { ping: [{ ts:1e30,task_id:1,latency:0 }] },
+      { ping: [{ ts:60,task_id:1.5,latency:0 }] }]) {
+      const reading = fetchNodeHistory(108, 1, "ping")
+      replies.at(-1)!(value)
+      await expect(reading).rejects.toThrow(/探测/)
+      expect(peekNodeHistory(108, 1, "ping")).toBeNull()
+    }
+    for (const patch of [{ ts: 1e30 }, { net_tx: Infinity }, { cpu: "9" }, { mem_used: null }, { disk_read: [] }]) {
+      const reading = fetchNodeHistory(108, 1, "metrics")
+      replies.at(-1)!({ metrics: [{...metric,...patch}] })
+      await expect(reading).rejects.toThrow(/资源/)
+    }
+  }))
+
+it("orders the resource timeline without mutating it and rejects conflicting timestamps", () =>
+  withHistory(async replies => {
+    const rows = [{...metric,ts:120},metric]
+    const reading = fetchNodeHistory(109, 1, "metrics")
+    replies[0]({metrics:rows})
+    expect((await reading).metrics).toEqual([metric,rows[0]])
+    expect(rows[0].ts).toBe(120)
+    const conflict = fetchNodeHistory(109, 2, "metrics")
+    replies[1]({metrics:[metric,{ ...metric, cpu:2 }]})
+    await expect(conflict).rejects.toThrow(/资源/)
+  }))
+
+it("discards unusable probe annotations without losing a valid reply or an explicit timeout", () =>
+  withHistory(async replies => {
+    const reading = fetchNodeHistory(110, 1, "ping")
+    const point = {ts: 60, task_id: 1, latency: 0, loss: 100}
+    const failed = {ts:120,task_id:1,latency:null,loss:100}
+    const ok = {kind:"http",chain:"A → B",interval:60}
+    replies[0]({ping:[{...point,band:[5,1]},failed], probes:{1:[],2:"B"},
+      probe_meta:{1:{...ok,chain:{}},2:ok},loss:{1:50,2:150}})
+    expect(await reading).toMatchObject({ping:[point,failed], loss:{1:50}, probes:{2:"B"}, probe_meta:{2:ok}})
+    expect((await reading).ping[0].band).toBeUndefined()
+    expect((await reading).probe_meta?.[1]).toBeUndefined()
+    expect((await reading).probes[1]).toBeUndefined()
+    expect((await reading).loss?.[2]).toBeUndefined()
+  }))
+
 it("does not expose a superseded result while a forced refresh is pending", () =>
   withHistory(async replies => {
     const initial = fetchNodeHistory(102, 24)
@@ -44,6 +108,33 @@ it("does not expose a superseded result while a forced refresh is pending", () =
     expect(replies).toHaveLength(2)
     replies[1](history(20))
     expect(await follower).toEqual(await refresh)
+  }))
+
+it("allows probes to share times but never merges conflicting rows for the same probe", () =>
+  withHistory(async replies => {
+    const a = { ts: 60, task_id: 1, latency: 10 }
+    const b = { ...a, task_id: 2 }
+    const ping = [a, b, { ...a, ts: 120 }]
+    const current = fetchNodeHistory(111, 1, "ping")
+    replies[0]({ping})
+    expect((await current).ping).toBe(ping)
+    const retry = fetchNodeHistory(111, 1, "ping", 480, true)
+    replies[1]({ping:[...ping, {...a, latency:null, loss:100}]})
+    await expect(retry).rejects.toThrow(/探测/)
+    const inconsistent = fetchNodeHistory(111, 6, "ping")
+    replies[2]({ping:[{ ...a, latency:null, loss:0 }]})
+    await expect(inconsistent).rejects.toThrow(/探测/)
+  }))
+
+it("does not let a late partial response evict a newer healthy refresh", () =>
+  withHistory(async replies => {
+    const older = fetchNodeHistory(112, 6)
+    const newer = fetchNodeHistory(112, 6, "all", 480, true)
+    replies[1](history(7))
+    await newer
+    replies[0]({metrics:[metric]})
+    expect((await older).unavailable).toBe("ping")
+    expect(peekNodeHistory(112, 6)).toEqual(history(7))
   }))
 
 it("keeps a pending refresh shared after the older request fails", () =>

@@ -177,10 +177,13 @@ export default function HoverPanorama({ node, layout, hoverConfig, targetCurrenc
             <div className="rounded-lg border border-danger/25 bg-danger/5 py-6 text-center text-xs text-danger">读取历史监控数据失败：{resolvedErr}</div>
           ) : resolvedData ? (
             <>
-              {hoverConfig.hover_show_resources && (resolvedData.metrics.length > 0
+              {resolvedData.unavailable && <p className="text-xs text-danger">
+                {resolvedData.unavailable === "metrics" ? "系统资源采样无效" : "探测采样无效"}，请重新打开或进入详情重试。
+              </p>}
+              {hoverConfig.hover_show_resources && resolvedData.unavailable !== "metrics" && (resolvedData.metrics.length > 0
                 ? <ResourceCharts points={resolvedData.metrics} hours={hours} memTotal={node.mem_total} diskTotal={node.disk_total} compact />
                 : <Block title="系统资源历史"><p className="text-[11px] text-muted-foreground">暂无该时间段的历史资源监控数据</p></Block>)}
-              {hoverConfig.hover_show_latency && <LatencyChart ping={resolvedData.ping} probes={resolvedData.probes} loss={resolvedData.loss} probeMeta={resolvedData.probe_meta} hours={hours} compact embedded />}
+              {hoverConfig.hover_show_latency && resolvedData.unavailable !== "ping" && <LatencyChart ping={resolvedData.ping} probes={resolvedData.probes} loss={resolvedData.loss} probeMeta={resolvedData.probe_meta} hours={hours} compact embedded />}
             </>
           ) : null)}
 

@@ -119,7 +119,11 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
       : data ? (
         <Stack>
           {tab === "all" && e2e}
-          {tab !== "ping" && (data.metrics.length > 0 ? (
+          {data.unavailable && <EmptyPanel size="small" error>
+            {data.unavailable === "metrics" ? "系统资源采样无效" : "探测采样无效"}
+            <Action onClick={refresh} className="ml-2 underline">重试</Action>
+          </EmptyPanel>}
+          {tab !== "ping" && data.unavailable !== "metrics" && (data.metrics.length > 0 ? (
             <Stack space={3.5}>
               <ResourceCharts
                 points={data.metrics} hours={hours} memTotal={memTotal} diskTotal={diskTotal}
@@ -136,7 +140,7 @@ export const NodeHistoryPane = memo(function NodeHistoryPane({ nodeId, historyDa
               />
             </Stack>
           ) : <EmptyPanel size="small">该时间窗口暂无系统资源采样记录</EmptyPanel>)}
-          {tab !== "system" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
+          {tab !== "system" && data.unavailable !== "ping" && <LatencyChart ping={data.ping} probes={data.probes} loss={data.loss} probeMeta={data.probe_meta} hours={hours} onRefresh={refresh} />}
         </Stack>) : null,
   )
 })

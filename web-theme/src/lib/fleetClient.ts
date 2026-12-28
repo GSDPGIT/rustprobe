@@ -1,5 +1,6 @@
 import { orderedPushSamples, parsePushHistory, readPushState, type PushHistory } from "./pushHistory"
 import { orderedTelemetry, validLatency } from "./telemetryBars"
+import { readNodeHistory } from "./nodeHistory"
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
 import { disposeTogether, whileVisible } from "../../../web-shared/viewport.ts"
@@ -24,6 +25,7 @@ export interface MetricPoint {
 export interface PingPoint { task_id: number; ts: number; latency: number | null; band?: [number, number]; loss?: number }
 export interface ProbeMeta { kind: string; chain: string; interval: number; card_pin?: boolean }
 export interface HistoryResponse {
+  unavailable?: "metrics" | "ping"
   metrics: MetricPoint[]; ping: PingPoint[]; step?: number
   probes: Record<string, string>; loss?: Record<string, number>; probe_meta?: Record<string, ProbeMeta>
 }
@@ -192,7 +194,8 @@ export async function fetchNodeHistory(
   }
 
   const suffix = series === "all" ? "" : `&series=${series}`
-  const task: Promise<HistoryResponse> = api<HistoryResponse>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}${suffix}`)
+  const task: Promise<HistoryResponse> = api<unknown>(`/nodes/${nodeId}/metrics?hours=${hours}&points=${points}${suffix}`)
+    .then(raw => readNodeHistory(raw, series))
     .catch((err) => {
       if (demo.isDemoShowcaseHost()) return demo.buildDemoNodeHistory(nodeId, hours) as HistoryResponse
       throw err
@@ -201,6 +204,10 @@ export async function fetchNodeHistory(
       // A forced refresh can replace this request. Its predecessor still
       // resolves for existing callers but no longer owns the shared cache.
       if (historyPending.get(key) !== task) return payload
+      if (payload.unavailable) {
+        historyStore.delete(key)
+        return payload
+      }
       historyStore.set(key, { at: Date.now(), data: payload })
       if (historyStore.size > HISTORY_CACHE_CAP) {
         const firstKey = historyStore.keys().next().value
