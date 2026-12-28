@@ -1,4 +1,31 @@
+import type { FocusProbeItem, PublicPushCheck } from "./fleetClient"
+
 type LatencyPoint = { ms: number | null; ok: boolean }
+export const validLatency = (ms: number | null | undefined): ms is number =>
+  typeof ms === "number" && Number.isFinite(ms) && ms >= 0
+
+export const telemetryPercent = (value: number | null | undefined) =>
+  typeof value === "number" && value >= 0 && value <= 100 ? value : null
+
+type Reading = { text: string; tone: "ok" | "warn" | "fail" }
+export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_ms" | "last_push_at" | "stale">, en: boolean, ja: boolean): Reading {
+  if (m.last_status === "down") return { tone: "fail", text: en ? "Timeout" : ja ? "タイムアウト" : "超时下线" }
+  if (m.last_status === "fail") return { tone: "fail", text: en ? "Error" : ja ? "異常" : "异常" }
+  if (m.stale) return { tone: "warn", text: en ? "Stale" : ja ? "期限切れ" : "已过期" }
+  if (m.last_status === "pending" || !(m.last_push_at > 0)) return { tone: "warn", text: en ? "Pending" : ja ? "待機中" : "等待上报" }
+  if (m.last_status !== "ok") return { tone: "warn", text: en ? "Unknown" : ja ? "不明" : "未知" }
+  return { tone: "ok", text: validLatency(m.last_ping_ms) ? `${Math.round(m.last_ping_ms)} ms` : en ? "OK" : "正常" }
+}
+
+export function focusReading(m: Pick<FocusProbeItem, "bars" | "latest_ms" | "fail_rate">, en: boolean, ja: boolean): Reading & { rate: number | null } {
+  // The hub also returns fail_rate=0 for a pin with no observations yet.
+  const last = m.bars?.at(-1)
+  const rate = last ? telemetryPercent(m.fail_rate) : null
+  if (last?.ok === false) return { tone: "fail", text: en ? "Timeout" : ja ? "タイムアウト" : "超时", rate }
+  if (validLatency(m.latest_ms)) return { tone: "ok", text: `${m.latest_ms} ms`, rate }
+  return { tone: "warn", text: en ? "No data" : ja ? "データなし" : "无数据", rate }
+}
+
 export type TelemetryBarSample = Pick<LatencyPoint, "ok"> & {
   pct: number
   ms?: LatencyPoint["ms"]
@@ -24,22 +51,21 @@ export function normalizeLatencySamples(
   const [missing, timeout, failed] = lang.startsWith("en") ? ["No data", "Timeout", "Failed"]
     : lang.startsWith("ja") ? ["データなし", "タイムアウト", "失敗"] : ["无数据", "超时", "失败"]
   const tail = raw.length > slots ? raw.slice(-slots) : raw
-  let low = Infinity, high = 0, sum = 0, count = 0
-  for (const { ms } of tail) {
-    if (ms === null || !(ms > 0)) continue
+  let low = Infinity, high = 0, mean = 0, count = 0
+  for (const point of tail) {
+    if (!point?.ok || !validLatency(point.ms)) continue
+    const ms = point.ms
     low = Math.min(low, ms)
     high = Math.max(high, ms)
-    sum += ms
-    count++
+    mean += (ms - mean) / ++count
   }
   const start = count ? low : 0
   const span = Math.max(local ? 12 : 25, (count ? high : 100) - start)
-  const mean = count ? sum / count : 0
   const pad = Math.max(0, Math.trunc(slots - tail.length))
   return Array.from({ length: pad + tail.length }, (_, i) => {
     const point = tail[i - pad]
     const ok = point?.ok ?? true
-    const ms = point?.ms ?? null
+    const ms = validLatency(point?.ms) ? point.ms : null
     if (ms === null) {
       const tip = ok ? missing : timeout
       return local ? { pct: ok ? 16 : 68, ok, tip } : { pct: ok ? 14 : 78, ok, ms, tip }
@@ -63,7 +89,7 @@ export function latencyGradientFor(
   dark = false,
 ): LatencyGradientRgb {
   if (!ok) return { topRgb: dangerRgb, botRgb: "225,29,72", hex: dark ? "#fb7185" : "#e11d48" }
-  if (ms == null || ms <= 0) {
+  if (!validLatency(ms)) {
     return { topRgb: fallbackTopRgb, botRgb: fallbackBotRgb, hex: dark ? "#38bdf8" : "#0284c7" }
   }
   if (ms <= 120) return { topRgb: "16,185,129", botRgb: "56,189,248", hex: dark ? "#34d399" : "#059669" }
@@ -96,10 +122,10 @@ export function buildSlaSamples(
   return Array.from({ length: Math.ceil(slots) }, (_, i) => {
     const val = uptimeBars?.length ? uptimeBars[slaDayIndex(uptimeBars.length, slots, i)] : fallbackPct
     // `255` is the hub sentinel for days before a node had recorded uptime history.
-    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val === 255) {
+    const v = telemetryPercent(val)
+    if (v === null) {
       return { pct: 18, ok: true, sla: -1, tip: noDataTip }
     }
-    const v = Math.min(100, val)
     const isFull = v >= 99.9
     const pct = isFull ? 100 : v <= 0 ? 30 : Math.max(36, Math.min(80, Math.round(32 + (v / 100) * 48)))
     const tip = isFull

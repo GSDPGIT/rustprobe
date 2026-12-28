@@ -4,6 +4,7 @@ import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
+import { pushReading } from "@/lib/telemetryBars"
 
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
 const formatPushClock = (ts: number) => ts > 0 ? clock.format(ts < 1e12 ? ts * 1000 : ts) : ""
@@ -15,17 +16,10 @@ const tones = {
 }
 
 function checkStatus(m: PublicPushCheck, en: boolean, ja: boolean) {
-  const label = (tone: keyof typeof tones, text: string) => {
-    const [dotClass, badgeClass, ink] = tones[tone]
-    return { dotClass, badgeClass, ink, text }
-  }
-  if (m.last_status === "down") return label("fail", en ? "Timeout" : ja ? "タイムアウト" : "超时下线")
-  if (m.last_status === "fail") return label("fail", en ? "Error" : ja ? "異常" : "异常")
-  if (m.stale) return label("warn", en ? "Stale" : ja ? "期限切れ" : "已过期")
-  if (m.last_status === "pending" || !m.last_push_at) return label("warn", en ? "Pending" : ja ? "待機中" : "等待上报")
-  return label("ok", m.last_ping_ms != null ? `${Math.round(m.last_ping_ms)} ms` : en ? "OK" : "正常")
+  const { tone, text } = pushReading(m, en, ja)
+  const [dotClass, badgeClass, ink] = tones[tone]
+  return { dotClass, badgeClass, ink, text }
 }
-
 /**
  * Selects checks visible in the top key-link strip:
  * 1. Hides card-only checks (`group_name === "card"`), which stay on their bound node cards.

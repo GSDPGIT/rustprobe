@@ -10,7 +10,7 @@ import { CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBad
 import { baseOf, capacityPercent, compactBytes, cycleShort, deployed, distroShort, expiresIn, isInMaintenance, money, monthUsage, muteRemainingText, percent, rate, remainingValue, shortMoney, trafficResetCountdown, uptime } from "@/lib/readings"
 import { IconShare } from "@/components/Glyphs"
 import { useI18n } from "@/lib/i18n"
-import { buildSlaSamples, latencyGradientFor, normalizeLatencySamples, slaBarStyle, type TelemetryBarSample as Sample } from "@/lib/telemetryBars"
+import { buildSlaSamples, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle, telemetryPercent, type TelemetryBarSample as Sample } from "@/lib/telemetryBars"
 
 const PH_TONES: Record<string, { hex: string; rgb: string }> = {
   red: { hex: "#f87171", rgb: "248,113,113" }, green: { hex: "#4ade80", rgb: "74,222,128" }, amber: { hex: "#fbbf24", rgb: "251,191,36" },
@@ -191,9 +191,14 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const n1 = Math.max(12, Math.min(36, push0 ? pushStripBars : probeStripBars))
   const r1On = Boolean(push0 || probe0)
   const r1Name = push0?.name || probe0?.name || (en ? "Link Health" : ja ? "リンク監視" : "链路监控")
-  const r1Ms = push0 ? (push0.last_ping_ms != null ? `${push0.last_ping_ms} ms` : push0.last_status === "ok" ? (en ? "OK" : "正常") : (en ? "Timeout" : ja ? "タイムアウト" : "超时"))
-    : probe0 ? (probe0.latest_ms != null && probe0.latest_ms >= 0 ? `${probe0.latest_ms} ms` : (en ? "Offline" : ja ? "オフライン" : "离线")) : "—"
-  const r1Loss = push0 ? `${failLbl} ${(push0.fail_rate_1h ?? 0).toFixed(1)}%` : probe0 ? `${failLbl} ${(probe0.fail_rate ?? 0).toFixed(1)}%` : (en ? "No data" : ja ? "データなし" : "无数据")
+  const firstProbe = probe0 ? focusReading(probe0, en, ja) : null
+  const first = push0 ? pushReading(push0, en, ja) : firstProbe
+  const r1Ms = first?.text ?? "—"
+  const firstRate = push0 ? telemetryPercent(push0.fail_rate_1h) : firstProbe?.rate
+  const rateLabel = (v: number | null | undefined) => `${failLbl} ${v == null ? "—" : v.toFixed(1) + "%"}`
+  const rateColor = (v: number | null | undefined) => v == null ? PH_TONES.muted.hex
+    : v >= 20 ? (skin.dark ? "#fbbf24" : "#d97706") : skin.okHex
+  const r1Loss = rateLabel(firstRate)
   // Fast metrics arrive more often than probe history and SLA windows.
   const r1Bars = useMemo(() => {
     if (!r1On) return []
@@ -208,18 +213,17 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const phLabel = en ? "Off" : (probePlaceholder?.probe_placeholder_label?.trim() || "关闭")
   const phTone = PH_TONES[probePlaceholder?.probe_placeholder_color || "red"] ?? { hex: skin.offHex, rgb: skin.offRgb }
   const r2Bound = Boolean(probe1), r2Show = r2Bound || phOn
-  const r2Ok = Boolean(probe1 && probe1.latest_ms != null && probe1.latest_ms >= 0)
+  const second = probe1 ? focusReading(probe1, en, ja) : null
   const r2Name = probe1?.name || phTitle
-  const r2Ms = r2Bound ? (r2Ok ? `${probe1!.latest_ms} ms` : (en ? "Timeout" : ja ? "タイムアウト" : "超时")) : ""
-  const r2Fail = probe1?.fail_rate ?? 0
-  const r2Right = r2Bound ? `${failLbl} ${r2Fail.toFixed(1)}%` : phLabel
-  const r2RightHex = r2Bound && r2Fail >= 20 ? (skin.dark ? "#fbbf24" : "#d97706") : skin.okHex
+  const r2Ms = second?.text ?? ""
+  const r2Right = second ? rateLabel(second.rate) : phLabel
+  const r2RightHex = rateColor(second?.rate)
   const n2 = Math.max(12, Math.min(36, probeStripBars))
   const r2Bars = useMemo(() => probe1 ? normalizeLatencySamples(probe1.bars ?? [], n2, lang) : null,
     [probe1, n2, lang])
-  const r2Lat = r2Bound ? latencyGradientFor(probe1!.latest_ms, r2Ok, skin.barTopRgb, skin.barBotRgb, ERR_RGB, skin.dark) : null
+  const r2Lat = second ? latencyGradientFor(probe1?.latest_ms, second.tone === "ok", skin.barTopRgb, skin.barBotRgb, ERR_RGB, skin.dark) : null
   const r2Rgb = r2Lat ? r2Lat.topRgb : phTone.rgb, r2Hex = r2Lat ? r2Lat.hex : phTone.hex
-  const slaVal = node.sla_30d ?? null
+  const slaVal = telemetryPercent(node.sla_30d)
   const slaBars = useMemo(() => showSla ? buildSlaSamples(node.uptime_bars ?? undefined, slaStripBars, slaVal, lang) : [],
     [showSla, node.uptime_bars, slaStripBars, slaVal, lang])
 
@@ -242,7 +246,8 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
       </Flow>
     )
     const strip = (secondary: boolean) => {
-      const color = secondary ? r2Hex : skin.accent
+      const reading = secondary ? second : first
+      const color = reading?.tone === "warn" ? PH_TONES.muted.hex : reading?.tone === "fail" ? skin.offHex : secondary ? r2Hex : skin.accent
       const label = secondary ? r2Name : r1Name
       const ms = secondary ? r2Ms : r1Ms
       const shadow = secondary ? undefined : `0 0 6px ${color}`
@@ -253,7 +258,7 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
           {ms && <span className="tnum shrink-0 font-bold" style={{ color }}>{ms}</span>}</span>,
         secondary && !r2Bound
           ? <span className="tnum shrink-0 px-2 py-px text-[9.5px] font-bold" style={{ borderRadius: skin.sharp ? "3px" : "999px", backgroundColor: `rgba(${r2Rgb},0.14)`, color, border: `1px solid rgba(${r2Rgb},0.3)` }}>{phLabel}</span>
-          : <span className="tnum shrink-0 text-[10px]" style={{ color: secondary ? r2RightHex : skin.okHex }}>{secondary ? r2Right : r1Loss}</span>,
+          : <span className="tnum shrink-0 text-[10px]" style={{ color: secondary ? r2RightHex : rateColor(firstRate) }}>{secondary ? r2Right : r1Loss}</span>,
         secondary ? g2 : g1,
       )
     }

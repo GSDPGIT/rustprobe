@@ -18,7 +18,7 @@ import { computeHoverPopoverLayout, isHeadingTowardPopover } from "./hoverIntent
 import { getLang, normalizeLang, setLang, t } from "./i18n"
 import { mountCoverage, diskRate } from "./readings"
 import { memo } from "./renderCache"
-import { buildSlaSamples, latencyGradientFor, normalizeLatencySamples, slaBarStyle } from "./telemetryBars"
+import { buildSlaSamples, focusReading, latencyGradientFor, normalizeLatencySamples, pushReading, slaBarStyle } from "./telemetryBars"
 
 describe("byte & traffic helpers", () => {
   it("formats binary & decimal sizes cleanly without sub-byte drift", () => {
@@ -1079,6 +1079,49 @@ describe("hover intent popover layout & directional bridge", () => {
 })
 
 describe("OpenAI latency & 30d SLA gradient telemetry bars", () => {
+  it("distinguishes a pinned probe awaiting its first report from failure and zero latency", () => {
+    const blank = { latest_ms: null, fail_rate: 0, bars: [] }
+    expect(focusReading(blank, true, false)).toMatchObject({ text: "No data", rate: null, tone: "warn" })
+    const bars = [{ ms: null, ok: false, ts: 1 }]
+    expect(focusReading({ ...blank, fail_rate: 100, bars }, false, false)).toMatchObject({ text: "超时", rate: 100, tone: "fail" })
+    expect(focusReading({ latest_ms: 0, fail_rate: 0, bars: [{ ms: 0, ok: true, ts: 1 }] }, true, false))
+      .toMatchObject({ text: "0 ms", rate: 0, tone: "ok" })
+  })
+
+  it("does not present stale, failed or unknown push checks as a fresh latency", () => {
+    const push = { last_ping_ms: 48, last_push_at: 12, last_status: "ok", stale: false }
+    expect(pushReading({ ...push, stale: true }, true, false).text).toBe("Stale")
+    expect(pushReading({ ...push, last_status: "fail" }, false, false).text).toBe("异常")
+    expect(pushReading({ ...push, last_status: "unknown" }, false, true).tone).toBe("warn")
+    expect(pushReading({ ...push, last_ping_ms: -1 }, true, false).text).toBe("OK")
+    expect(pushReading({ ...push, last_ping_ms: 0 }, true, false).text).toBe("0 ms")
+  })
+
+  it("keeps failed timings out of successful latency scales and preserves a measured zero", () => {
+    const clean = [0, 24, 75].map(ms => ({ ms, ok: true }))
+    for (const mode of ["local", "absolute"] as const) {
+      const samples = normalizeLatencySamples([...clean, { ms: 5000, ok: false }], 4, "en", mode)
+      expect(samples.slice(0, 3)).toEqual(normalizeLatencySamples(clean, 3, "en", mode))
+      expect(samples[0].tip).toBe("0 ms")
+      expect(samples[3].tip).toBe("Failed")
+    }
+    expect(normalizeLatencySamples(clean, 3, "en", "local")[0].pct).toBe(20)
+    expect(latencyGradientFor(0, true, "a", "b")).toEqual(latencyGradientFor(1, true, "a", "b"))
+  })
+
+  it("ignores invalid latencies without corrupting neighboring bars or fabricating timeouts", () => {
+    for (const mode of ["local", "absolute"] as const) {
+      const rows = [12, -1, NaN, Infinity, null, 23].map(ms => ({ ms, ok: true }))
+      const bars = normalizeLatencySamples([...rows, { ms: null, ok: false }], 7, "en", mode)
+      expect(bars.map(b => b.tip)).toEqual(["12 ms", ...Array(4).fill("No data"), "23 ms", "Timeout"])
+      expect(bars.every(b => Number.isFinite(b.pct))).toBe(true)
+    }
+  })
+
+  it("does not turn impossible uptime readings into fully online days", () => {
+    expect(buildSlaSamples([100.1, 200, 255, 100, 0], 5, 100).map(b => b.sla)).toEqual([-1, -1, -1, 100, 0])
+  })
+
   it("scales latency bar height and gradient tier across 50ms / 200ms / 320ms / 500ms", () => {
     const samples = [55, 200, 340, 500]
     const heights = samples.map(ms => normalizeLatencySamples([{ ms, ok: true }], 1)[0].pct)
