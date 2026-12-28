@@ -1,26 +1,39 @@
-import { fetchFocusProbes, fetchPublicPushChecks, type FocusProbesMap, type PublicPushCheck, type StripRead } from "./fleetClient"
+import { fetchFocusProbes, fetchPublicPushChecks, REQUEST_TIMEOUT_MS, type FocusProbesMap, type PublicPushCheck, type StripRead } from "./fleetClient"
 import { poll } from "./lifetime"
 
-export type Feed<T> = { rows: T, failed: boolean }
+const period = 60_000
+export type Feed<T> = { rows: T, failed: boolean, receivedAt?: number }
+type Update<T> = StripRead<T> | "resume" | "tick"
 
-// Keep the last timeline and selected link available during an outage.
-// A successful empty response is authoritative, even after a failed poll.
-export function updateChecks(previous: Feed<PublicPushCheck[]>, rows: StripRead<PublicPushCheck[]>) {
-  if (rows === "denied") return { rows: [], failed: true }
-  if (rows !== null) return { rows, failed: false }
-  if (previous.failed) return previous
-  return { failed: true, rows: previous.rows.map(row => ({ ...row, refreshFailed: true, fail_rate_1h: null })) }
+// Do not flag ordinary background polls as failures. On returning from a
+// long absence, hide the old current value until that feed responds.
+function updateFeed<T extends object>(previous: Feed<T>, event: Update<T>, empty: T,
+  mark: (items: T, state: "waiting" | "failed") => T, now: number): Feed<T> {
+  if (event === "denied") return { rows: empty, failed: true }
+  if (event === "resume" || event === "tick") {
+    if (previous.receivedAt === undefined || previous.failed) return previous
+    const age = now - previous.receivedAt
+    const limit = event === "resume" ? period : period + REQUEST_TIMEOUT_MS
+    if (age >= 0 && age < limit) return previous
+    return { failed: false, rows: mark(previous.rows, "waiting") }
+  }
+  if (event !== null) return { rows: event, failed: false, receivedAt: now }
+  return previous.failed ? previous : { failed: true, rows: mark(previous.rows, "failed") }
 }
 
-export function updateProbes(previous: Feed<FocusProbesMap>, rows: StripRead<FocusProbesMap>) {
-  if (rows === "denied") return { rows: {}, failed: true }
-  if (rows !== null) return { rows, failed: false }
-  if (previous.failed) return previous
-  const cached: FocusProbesMap = {}
-  for (const [id, items] of Object.entries(previous.rows)) {
-    cached[id] = items.map(row => ({ ...row, refreshFailed: true }))
-  }
-  return { failed: true, rows: cached }
+export function updateChecks(previous: Feed<PublicPushCheck[]>, event: Update<PublicPushCheck[]>, now = Date.now()) {
+  return updateFeed(previous, event, [], (items, refreshState) =>
+    items.map(row => ({ ...row, refreshState, fail_rate_1h: null })), now)
+}
+
+export function updateProbes(previous: Feed<FocusProbesMap>, event: Update<FocusProbesMap>, now = Date.now()) {
+  return updateFeed(previous, event, {}, (rows, refreshState) => {
+    const cached: FocusProbesMap = {}
+    for (const [id, items] of Object.entries(rows)) {
+      cached[id] = items.map(row => ({ ...row, refreshState }))
+    }
+    return cached
+  }, now)
 }
 
 export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: boolean) {
@@ -31,11 +44,21 @@ export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: b
   return `${both ? "链路与探测数据" : checks ? "链路数据" : "探测数据"}更新失败，相关柱状图仅显示上次成功读取的记录。`
 }
 
-export function startStripPoll(limit: number, onProbes: (rows: StripRead<FocusProbesMap>) => void, onChecks: (rows: StripRead<PublicPushCheck[]>) => void) {
+export function startStripPoll(
+  limit: number, onProbes: (rows: StripRead<FocusProbesMap>) => void,
+  onChecks: (rows: StripRead<PublicPushCheck[]>) => void, onStart?: (background: boolean) => void,
+) {
   let generation = 0
-  return poll(60_000, () => {
-    const ticket = ++generation
-    void fetchFocusProbes(limit).then(rows => { if (ticket === generation) onProbes(rows) })
-    void fetchPublicPushChecks().then(rows => { if (ticket === generation) onChecks(rows) })
+  return poll(period, background => {
+    onStart?.(background)
+    const ticket = ++generation, start = Date.now()
+    const publish = <T>(write: (rows: StripRead<T>) => void) => (rows: StripRead<T>) => {
+      if (ticket !== generation) return
+      // A laptop wake can deliver an old reply before the interval callback.
+      const elapsed = Date.now() - start
+      write(rows === "denied" || (elapsed >= 0 && elapsed < period) ? rows : null)
+    }
+    void fetchFocusProbes(limit).then(publish(onProbes))
+    void fetchPublicPushChecks().then(publish(onChecks))
   }, () => { generation++ })
 }

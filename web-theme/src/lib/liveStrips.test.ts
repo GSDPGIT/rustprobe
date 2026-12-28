@@ -21,7 +21,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function monitor() {
+function monitor(onStart?: (background: boolean) => void) {
   vi.useFakeTimers()
   vi.stubGlobal("window", { setInterval, clearInterval })
   const pending: ((body: unknown) => void)[] = []
@@ -33,7 +33,7 @@ function monitor() {
     })
   })))
   const onProbes = vi.fn(), onChecks = vi.fn()
-  const stop = startStripPoll(24, onProbes, onChecks)
+  const stop = startStripPoll(24, onProbes, onChecks, onStart)
   return { pending, stop, onProbes, onChecks }
 }
 
@@ -55,6 +55,26 @@ it("keeps two feeds independent and reports failed updates before accepting an e
   expect(onProbes).toHaveBeenLastCalledWith({})
   expect(onChecks).toHaveBeenLastCalledWith([])
   stop()
+})
+
+it("keeps a recent feed, masks delayed foreground readings and restores only confirmed data", () => {
+  const fresh = updateChecks({ rows: [], failed: false }, [push], 1000)
+  expect(updateChecks(fresh, "resume", 60999)).toBe(fresh)
+  expect(updateChecks(fresh, "tick", 61000)).toBe(fresh)
+  for (const waiting of [updateChecks(fresh, "resume", 61000), updateChecks(fresh, "tick", 81000),
+    updateChecks(fresh, "tick", 999)]) {
+    expect(latestPushReading(waiting.rows[0]).text).toBe("更新中")
+    expect(waiting.rows[0].fail_rate_1h).toBeNull()
+    expect(waiting.failed).toBe(false)
+    const failed = updateChecks(waiting, null)
+    expect(updateChecks(failed, "resume")).toBe(failed)
+    expect(pushReading(failed.rows[0], true, false).text).toBe("Update failed")
+    expect(pushReading(updateChecks(waiting, [push]).rows[0], true, false).text).toBe("18 ms")
+  }
+  const loaded = updateProbes({ rows: {}, failed: false }, { "1": [probe] }, 1000)
+  const waiting = updateProbes(loaded, "resume", 310000)
+  expect(focusReading(waiting.rows["1"][0], true, false)).toEqual({ tone: "warn", text: "Updating", rate: null })
+  expect(waiting.rows["1"][0].bars).toBe(probe.bars)
 })
 
 it("drops late successes and failures from both a prior poll and a hidden dashboard", async () => {
@@ -93,9 +113,9 @@ it("does not replay requests until the next tick or mistake a broken response fo
 })
 
 it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
-  const missed = { ...push, refreshFailed: true }
+  const missed = { ...push, refreshState: "failed" as const }
   expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })
-  expect(focusReading({ ...probe, refreshFailed: true }, true, false))
+  expect(focusReading({ ...probe, refreshState: "failed" }, true, false))
     .toEqual({ tone: "warn", text: "Update failed", rate: null })
   expect(pushReading(push, true, false).text).toBe("18 ms")
 })
@@ -116,12 +136,12 @@ it("retains the selected history while masking current rates and accepts a new s
   expect(latestPushReading(stale.rows[0], push).text).toBe("更新失败")
   expect(updateChecks(stale, null)).toBe(stale)
   expect(updateChecks(stale, []).rows).toEqual([])
-  expect(updateChecks(stale, [push])).toEqual({ rows: [push], failed: false })
+  expect(updateChecks(stale, [push])).toMatchObject({ rows: [push], failed: false })
   const cached = updateProbes({ rows: { "1": [probe] }, failed: false }, null)
   expect(cached.rows["1"][0].bars).toBe(probe.bars)
   expect(focusReading(cached.rows["1"][0], false, true)).toEqual({ tone: "warn", text: "更新失敗", rate: null })
   expect(updateProbes(cached, null)).toBe(cached)
-  expect(updateProbes(cached, {})).toEqual({ rows: {}, failed: false })
+  expect(updateProbes(cached, {})).toMatchObject({ rows: {}, failed: false })
 })
 
 it("distinguishes individual feed outages, including the first read with no previous rows", () => {
@@ -142,4 +162,20 @@ it("clears the last timeline if access is denied, even when a prior network fail
   const oldProbe = updateProbes({ rows: { "1": [probe] }, failed: false }, null)
   expect(updateChecks(oldPush, onChecks.mock.calls[0][0])).toEqual({ rows: [], failed: true })
   expect(updateProbes(oldProbe, onProbes.mock.calls[0][0])).toEqual({ rows: {}, failed: true })
+})
+
+it("marks long-hidden and suspended readings as pending before accepting a new response", async () => {
+  const onStart = vi.fn()
+  const { pending, stop, onProbes, onChecks } = monitor(onStart)
+  expect(onStart).toHaveBeenCalledExactlyOnceWith(false)
+  // A sleeping computer may resume the response callback before its interval.
+  vi.setSystemTime(Date.now() + 600_000)
+  pending[0](probes)
+  pending[1](checks)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(onChecks).toHaveBeenCalledExactlyOnceWith(null)
+  expect(onProbes).toHaveBeenCalledExactlyOnceWith(null)
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(onStart).toHaveBeenLastCalledWith(true)
+  stop()
 })

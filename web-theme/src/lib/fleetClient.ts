@@ -28,14 +28,14 @@ export interface HistoryResponse {
 }
 export interface FocusProbeBar { ts: number; ms: number | null; ok: boolean }
 export interface FocusProbeItem {
-  refreshFailed?: boolean
+  refreshState?: "waiting" | "failed"
   source: "ping"; task_id: number; name: string; kind: string; chain: string
   interval: number; latest_ms: number | null; fail_rate: number; bars: FocusProbeBar[]
 }
 export type FocusProbesMap = Record<string, FocusProbeItem[]>
 export interface PushCheckSample { ts: number; ok: boolean; ping_ms: number | null; msg: string }
 export interface PublicPushCheck {
-  refreshFailed?: boolean
+  refreshState?: "waiting" | "failed"
   id: number; name: string; group_name: string; node_id: number | null; chain: string
   interval_secs: number; grace_secs: number; last_push_at: number; last_status: string
   last_ping_ms: number | null; last_msg: string; stale: boolean; alert_after: number
@@ -103,7 +103,7 @@ export function bucketBy<T, K>(items: readonly T[], keyOf: (item: T) => K | null
   return buckets
 }
 
-const REQUEST_TIMEOUT_MS = 20_000
+export const REQUEST_TIMEOUT_MS = 20_000
 const MAX_TIMEOUT_RETRIES = 6
 
 function buildApiError(res: Response) {

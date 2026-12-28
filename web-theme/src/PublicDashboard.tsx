@@ -193,6 +193,11 @@ export const App = () => {
     return whileVisible(() => startStripPoll(stripBars,
       rows => setProbes(previous => updateProbes(previous, rows)),
       rows => setPushes(previous => updateChecks(previous, rows)),
+      background => {
+        const event = background ? "tick" : "resume"
+        setProbes(previous => updateProbes(previous, event))
+        setPushes(previous => updateChecks(previous, event))
+      },
     )).dispose
   }, [slug, closed, stripBars])
 

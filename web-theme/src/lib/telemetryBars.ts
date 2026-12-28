@@ -16,16 +16,19 @@ export function cardFailureLabel(value: number | null | undefined) {
 }
 
 type Reading = { text: string; tone: "ok" | "warn" | "fail" }
-const updateFailed = (en: boolean, ja: boolean): Reading =>
-  ({ tone: "warn", text: en ? "Update failed" : ja ? "更新失敗" : "更新失败" })
+function updateNotice(state: "waiting" | "failed", en: boolean, ja: boolean): Reading {
+  const text = state === "waiting" ? (en ? "Updating" : "更新中")
+    : (en ? "Update failed" : ja ? "更新失敗" : "更新失败")
+  return { tone: "warn", text }
+}
 
 export function pushTimeMs(ts: number) {
   if (!Number.isSafeInteger(ts) || ts <= 0 || ts > 8.64e15) return null
   return ts < 1e12 ? ts * 1000 : ts
 }
 
-export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_ms" | "last_push_at" | "stale" | "refreshFailed">, en: boolean, ja: boolean): Reading {
-  if (m.refreshFailed) return updateFailed(en, ja)
+export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_ms" | "last_push_at" | "stale" | "refreshState">, en: boolean, ja: boolean): Reading {
+  if (m.refreshState) return updateNotice(m.refreshState, en, ja)
   if (m.last_status === "down") return { tone: "fail", text: en ? "Timeout" : ja ? "タイムアウト" : "超时下线" }
   if (m.last_status === "fail") return { tone: "fail", text: en ? "Error" : ja ? "異常" : "异常" }
   if (m.stale) return { tone: "warn", text: en ? "Stale" : ja ? "期限切れ" : "已过期" }
@@ -34,8 +37,8 @@ export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_
   return { tone: "ok", text: validLatency(m.last_ping_ms) ? `${Math.round(m.last_ping_ms)} ms` : en ? "OK" : "正常" }
 }
 
-export function focusReading(m: Pick<FocusProbeItem, "bars" | "latest_ms" | "fail_rate" | "refreshFailed">, en: boolean, ja: boolean): Reading & { rate: number | null } {
-  if (m.refreshFailed) return { ...updateFailed(en, ja), rate: null }
+export function focusReading(m: Pick<FocusProbeItem, "bars" | "latest_ms" | "fail_rate" | "refreshState">, en: boolean, ja: boolean): Reading & { rate: number | null } {
+  if (m.refreshState) return { ...updateNotice(m.refreshState, en, ja), rate: null }
   // The hub also returns fail_rate=0 for a pin with no observations yet.
   const last = m.bars?.at(-1)
   const rate = last ? telemetryPercent(m.fail_rate) : null
