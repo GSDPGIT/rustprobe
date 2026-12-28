@@ -250,6 +250,14 @@ impl Db {
 
     delete_by_id!(delete_status_subscriber, status_subscriber);
 
+    // Subscription IDs are monotonic within a database. A page rename or
+    // cancellation removes the old row even if the same URL subscribes again.
+    pub(crate) fn incident_webhook_active(&self, id: i64, epoch: u64) -> Result<bool> {
+        let conn = self.reader();
+        if self.restore_epoch() != epoch { return Ok(false); }
+        scalar(&conn, "SELECT EXISTS(SELECT 1 FROM status_subscriber WHERE id = ?1 AND kind = 'webhook')", [id])
+    }
+
     pub(crate) fn webpush_subs(&self, scope: &str) -> Result<Vec<WebPushSubRow>> {
         let at = crate::unix_now();
         read_rows(&self.reader(), WebPushSubRow::ACTIVE, params![scope, at], |row| {

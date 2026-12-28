@@ -537,6 +537,32 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    queued_incident_does_not_send_after_unsubscribe_and_new_subscription {
+        let app = App::isolated();
+        let endpoint = "https://example.invalid/notifications";
+        let ip: IpAddr = "192.0.2.2".parse()?;
+        let register = || app.db.create_status_subscriber_from_client("", "webhook", endpoint, ip);
+        let original = register()?;
+        let epoch = app.db.restore_epoch();
+        let slots = Semaphore::new(0);
+        let mut sent = 0;
+        let pending = dispatch_incident_request(&app, epoch, original, &slots, async { sent += 1; });
+        let change = async {
+            app.db.delete_status_subscriber(original).unwrap();
+            let fresh = register().unwrap();
+            slots.add_permits(1);
+            fresh
+        };
+        let (_, fresh) = tokio::join!(biased; pending, change);
+        assert_ne!(original, fresh);
+        assert_eq!(sent, 0);
+        dispatch_incident_request(&app, epoch, fresh, &slots, async { sent += 1; }).await;
+        assert_eq!(sent, 1);
+        app.db.bump_restore_epoch();
+        dispatch_incident_request(&app, epoch, fresh, &slots, async { sent += 1; }).await;
+        assert_eq!(sent, 1);
+    }
+
     queued_alert_cannot_be_routed_to_channels_of_a_restored_database {
         let mut app = App::isolated();
         let (tx, mut inbox) = mpsc::channel(2);
@@ -814,6 +840,22 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
     }
 }
 
+async fn dispatch_incident_request(
+    hub: &App, epoch: u64, id: i64, slots: &Semaphore, send: impl std::future::Future,
+) {
+    let Ok(_permit) = slots.acquire().await else { return };
+    match db_blocking(|| hub.db.incident_webhook_active(id, epoch)) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            warn!("checking incident subscriber {id} failed: {err:#}");
+            return;
+        }
+    }
+    if hub.db.restore_epoch() != epoch { return; }
+    let _ = tokio::time::timeout(Duration::from_secs(10), send).await;
+}
+
 pub fn fanout_incident(
     app: Shared,
     epoch: u64,
@@ -825,7 +867,6 @@ pub fn fanout_incident(
 ) {
     const MAX_CONCURRENT: usize = 16;
     static FANOUT_HTTP: Semaphore = Semaphore::const_new(MAX_CONCURRENT);
-    const REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
     tokio::spawn(async move {
         if epoch != app.db.restore_epoch() { return; }
@@ -843,10 +884,10 @@ pub fn fanout_incident(
             let urls = subs
                 .into_iter()
                 .filter(|s| s.kind == "webhook")
-                .filter_map(|s| crate::egress::public_https_url(&s.target))
+                .filter_map(|s| crate::egress::public_https_url(&s.target).map(|url| (s.id, url)))
                 .take(crate::db::Db::MAX_STATUS_SUBSCRIBERS_GLOBAL as usize);
             let mut tasks = tokio::task::JoinSet::new();
-            for url in urls {
+            for (id, url) in urls {
                 if tasks.len() == MAX_CONCURRENT {
                     tasks.join_next().await;
                 }
@@ -854,9 +895,7 @@ pub fn fanout_incident(
                 let req = client.post(url).header(CONTENT_TYPE, "application/json").body(payload.clone());
                 let hub = app.clone();
                 tasks.spawn(async move {
-                    let Ok(_permit) = FANOUT_HTTP.acquire().await else { return };
-                    if hub.db.restore_epoch() != epoch { return; }
-                    let _ = tokio::time::timeout(REQ_TIMEOUT, req.send()).await;
+                    dispatch_incident_request(&hub, epoch, id, &FANOUT_HTTP, req.send()).await;
                 });
             }
             while tasks.join_next().await.is_some() {}
