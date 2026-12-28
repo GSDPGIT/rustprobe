@@ -64,6 +64,7 @@ it("keeps a recent feed, masks delayed foreground readings and restores only con
   for (const waiting of [updateChecks(fresh, "resume", 61000), updateChecks(fresh, "tick", 81000),
     updateChecks(fresh, "tick", 999)]) {
     expect(latestPushReading(waiting.rows[0]).text).toBe("更新中")
+    expect(latestPushReading(waiting.rows[0], { ...push, last_push_at: push.last_push_at + 1 }).text).toBe("更新中")
     expect(waiting.rows[0].fail_rate_1h).toBeNull()
     expect(waiting.failed).toBe(false)
     const failed = updateChecks(waiting, null)
@@ -134,6 +135,7 @@ it("retains the selected history while masking current rates and accepts a new s
   expect(stale.rows[0].fail_rate_1h).toBeNull()
   expect(push.fail_rate_1h).toBe(0)
   expect(latestPushReading(stale.rows[0], push).text).toBe("更新失败")
+  expect(latestPushReading(stale.rows[0], { ...push, last_push_at: push.last_push_at + 1 }).text).toBe("更新失败")
   expect(updateChecks(stale, null)).toBe(stale)
   expect(updateChecks(stale, []).rows).toEqual([])
   expect(updateChecks(stale, [push])).toMatchObject({ rows: [push], failed: false })

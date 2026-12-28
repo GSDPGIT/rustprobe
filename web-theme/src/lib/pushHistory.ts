@@ -13,7 +13,7 @@ export interface PushWindowStats {
   latest_ms: number | null
 }
 
-type Check = Pick<PublicPushCheck, "id" | "last_push_at" | "last_status" | "stale" | "last_ping_ms">
+type Check = Pick<PublicPushCheck, "id" | "last_push_at" | "last_status" | "stale" | "last_ping_ms" | "refreshState">
 export interface PushHistory {
   samples: PushCheckSample[]
   hours: number
@@ -59,6 +59,9 @@ export function parsePushHistory(raw: unknown, id: number, requested: number): P
 // The plot's final bucket may be a failure that precedes the latest success.
 // Prefer the newest original heartbeat, including expiry without a new ping.
 export function latestPushReading(live: Check, history?: Check) {
+  // A cached detail may have a later sample than the last dashboard poll,
+  // yet both can predate a failed refresh or a suspended tab.
+  if (live.refreshState) return pushReading(live, false, false)
   const newer = history && history.id === live.id && (
     history.last_push_at > live.last_push_at ||
     (history.last_push_at === live.last_push_at && (history.stale || history.last_status === "down"))
