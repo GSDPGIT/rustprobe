@@ -1,17 +1,19 @@
-import { fetchFocusProbes, fetchPublicPushChecks, type FocusProbesMap, type PublicPushCheck } from "./fleetClient"
+import { fetchFocusProbes, fetchPublicPushChecks, type FocusProbesMap, type PublicPushCheck, type StripRead } from "./fleetClient"
 import { poll } from "./lifetime"
 
 export type Feed<T> = { rows: T, failed: boolean }
 
 // Keep the last timeline and selected link available during an outage.
 // A successful empty response is authoritative, even after a failed poll.
-export function updateChecks(previous: Feed<PublicPushCheck[]>, rows: PublicPushCheck[] | null) {
+export function updateChecks(previous: Feed<PublicPushCheck[]>, rows: StripRead<PublicPushCheck[]>) {
+  if (rows === "denied") return { rows: [], failed: true }
   if (rows !== null) return { rows, failed: false }
   if (previous.failed) return previous
   return { failed: true, rows: previous.rows.map(row => ({ ...row, refreshFailed: true, fail_rate_1h: null })) }
 }
 
-export function updateProbes(previous: Feed<FocusProbesMap>, rows: FocusProbesMap | null) {
+export function updateProbes(previous: Feed<FocusProbesMap>, rows: StripRead<FocusProbesMap>) {
+  if (rows === "denied") return { rows: {}, failed: true }
   if (rows !== null) return { rows, failed: false }
   if (previous.failed) return previous
   const cached: FocusProbesMap = {}
@@ -29,7 +31,7 @@ export function stripNotice(checks: boolean, probes: boolean, en: boolean, ja: b
   return `${both ? "链路与探测数据" : checks ? "链路数据" : "探测数据"}更新失败，相关柱状图仅显示上次成功读取的记录。`
 }
 
-export function startStripPoll(limit: number, onProbes: (rows: FocusProbesMap | null) => void, onChecks: (rows: PublicPushCheck[] | null) => void) {
+export function startStripPoll(limit: number, onProbes: (rows: StripRead<FocusProbesMap>) => void, onChecks: (rows: StripRead<PublicPushCheck[]>) => void) {
   let generation = 0
   return poll(60_000, () => {
     const ticket = ++generation

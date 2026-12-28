@@ -236,13 +236,18 @@ function readPublicChecks(raw: unknown) {
   return checks
 }
 
-// Live strips retain the last good values on a failed request. An empty
-// successful response only uses sample data on the showcase site.
-async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, fallback: () => T) {
+// A transient failure can retain a timeline, an explicit refusal cannot.
+export type StripRead<T> = T | null | "denied"
+async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, fallback: () => T): Promise<StripRead<T>> {
   // The next poll is the retry. A timeout must not start another six
   // attempts that outlive their 60-second refresh or a hidden page.
-  const values = await api<unknown>(path, 0).then(read).catch(() => null)
-  return (values === null || empty(values)) && demo.isDemoShowcaseHost() ? fallback() : values
+  try {
+    const values = read(await api<unknown>(path, 0))
+    return empty(values) && demo.isDemoShowcaseHost() ? fallback() : values
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) return "denied"
+    return demo.isDemoShowcaseHost() ? fallback() : null
+  }
 }
 
 export const fetchFocusProbes = (limit = 24) => stripSnapshot(

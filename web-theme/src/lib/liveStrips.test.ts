@@ -28,6 +28,7 @@ function monitor() {
   vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve, reject) => {
     pending.push(body => {
       if (body instanceof Error) reject(body)
+      else if (typeof body === "number") resolve(new Response("", { status: body }))
       else resolve({ ok: true, json: async () => body })
     })
   })))
@@ -129,4 +130,16 @@ it("distinguishes individual feed outages, including the first read with no prev
   expect(stripNotice(false, true, true, false)).toContain("Probe")
   expect(stripNotice(true, false, false, true)).toContain("リンク")
   expect(updateChecks({ rows: [], failed: false }, null).failed).toBe(true)
+})
+
+it("clears the last timeline if access is denied, even when a prior network failure was already visible", async () => {
+  const { pending, stop, onProbes, onChecks } = monitor()
+  pending[0](401)
+  pending[1](403)
+  await vi.advanceTimersByTimeAsync(1)
+  stop()
+  const oldPush = updateChecks({ rows: [push], failed: false }, null)
+  const oldProbe = updateProbes({ rows: { "1": [probe] }, failed: false }, null)
+  expect(updateChecks(oldPush, onChecks.mock.calls[0][0])).toEqual({ rows: [], failed: true })
+  expect(updateProbes(oldProbe, onProbes.mock.calls[0][0])).toEqual({ rows: {}, failed: true })
 })

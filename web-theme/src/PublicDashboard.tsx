@@ -183,7 +183,12 @@ export const App = () => {
 
   const stripBars = cfg?.probe_strip_bars ?? 24
   useEffect(function syncProbesAndChecks() {
-    if (slug || closed) return
+    if (closed) {
+      setProbes({ rows: {}, failed: false })
+      setPushes({ rows: [], failed: false })
+      return
+    }
+    if (slug) return
     void fetchLiveRates()
     return whileVisible(() => startStripPoll(stripBars,
       rows => setProbes(previous => updateProbes(previous, rows)),
