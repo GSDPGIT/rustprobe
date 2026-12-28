@@ -16,6 +16,7 @@ import { DEFAULT_CONFIG, getStudioSkin, hasAnyHoverSection, isStudioSkin, isVali
 import { applyRatesPayload, baseOf, bytes, compactBytes, convertCurrency, countryDisplayName, cpuName, cycle, cycleMonths, deployed, escapeCsvCell, fleetBilling, fleetParts, getRatesMeta, isInMaintenance, money, monthUsage, monthlyCost, muteRemainingText, osName, pair, percent, powerHoursText, remainingValue, shortMoney, sinceSeen, splitRemarks, trafficResetCountdown, uptime } from "./readings"
 import { computeHoverPopoverLayout, isHeadingTowardPopover } from "./hoverIntent"
 import { getLang, normalizeLang, setLang, t } from "./i18n"
+import { mountCoverage, diskRate } from "./readings"
 import { memo } from "./renderCache"
 import { buildSlaSamples, latencyGradientFor, normalizeLatencySamples, slaBarStyle } from "./telemetryBars"
 
@@ -296,6 +297,47 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
         services: [{ detail: "active", kind: "systemd", name: "nginx", ok: true, target: "systemd:nginx" }],
       },
     }) as Node
+
+  it("keeps coverage with its mount list across fast frames and retires it on replacement", () => {
+    const node = makeRichNode(1, "rack")
+    const disks = Array.from({ length: 16 }, (_, i) => ({ mount: `/v${i}`, fs: "ext4", total: 100, used: i }))
+    const full = { ...node, metrics: { ...node.metrics!, disks, disk_mount_count: 500 } }
+    const accounting = { ...traffic(5100, 6100, 1100, 2100), day_rx: 180, day_tx: 280 }
+    const [current] = applyWsFrame([full], fastFrame(123, { ...accounting, fast: {
+      ...usage(26, 7, 112), uptime: 3602, cpu: 32, mem_used: 4096, net_rx: 800, net_tx: 720,
+      swap_used: 0, disk_used: 1024,
+    } })).nodes
+    expect(current.metrics?.disks).toBe(disks)
+    expect(current.metrics?.disk_mount_count).toBe(500)
+    expect(mountCoverage(disks.length, current.metrics?.disk_mount_count)).toEqual({ count: 500, sampled: true })
+    const [fresh] = applyWsFrame([current], fastFrame(124, { ...accounting, node })).nodes
+    expect(fresh.metrics?.disk_mount_count).toBeUndefined()
+    expect(mountCoverage(fresh.metrics!.disks!.length)).toBeNull()
+  })
+
+  it("keeps valid totals but drops a malformed mount group instead of rendering a broken list", () => {
+    const node = makeRichNode(1, "rack")
+    const part = node.metrics!.disks![0]
+    for (const disks of ["broken", [null], [{ ...part, used: -1 }], [{ ...part, total: 0 }], [{ ...part, fs: {} }]]) {
+      const metrics = { ...node.metrics, disks, disk_mount_count: 500 } as unknown as Metrics
+      const [clean] = safeNodes([{ ...node, metrics }])
+      expect(clean.metrics?.disk_used).toBe(metrics.disk_used)
+      expect(clean.metrics?.disks).toBeUndefined()
+      expect(clean.metrics?.disk_mount_count).toBeUndefined()
+    }
+  })
+
+  it("distinguishes unknown coverage and unavailable disk readings from complete and idle samples", () => {
+    expect(mountCoverage(0, 500)).toBeNull()
+    expect(mountCoverage(16, 16)).toBeNull()
+    expect(mountCoverage(2, 500)).toEqual({ count: 500, sampled: false })
+    for (const count of [undefined, 12, 17.3, 2 ** 32, Infinity]) {
+      expect(mountCoverage(16, count)).toEqual({ count: null, sampled: false })
+    }
+    for (const rate of [undefined, NaN, -1, Infinity]) expect(diskRate(rate)).toBe("—")
+    expect(diskRate(0)).toBe("0 B/s")
+    expect(diskRate(1024)).toBe("1.0 KB/s")
+  })
 
   it("retires a lost temperature sensor on the next fast sample and accepts its return", () => {
     const node = makeRichNode(1, "rack")

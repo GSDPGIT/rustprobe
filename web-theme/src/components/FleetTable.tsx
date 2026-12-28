@@ -10,7 +10,8 @@ import { IconArrowDown, IconArrowUp, IconChevronDown, IconChevronRight, IconShar
 import { LazyLatencyPanel } from "@/components/LazyLatencyPanel"
 import { resourceBars } from "@/components/MiniBar"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, isInMaintenance, money, osName, pair, rate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, type FleetOrder } from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, compactRate, cpuName, cycle, deployed, distroShort, expiresIn, isInMaintenance, money, osName, pair, diskRate, remainingValue, shortMoney, shortUptime, sinceSeen, uptime, type FleetOrder } from "@/lib/readings"
+import { MountCoverage } from "@/components/MountCoverage"
 import { useI18n } from "@/lib/i18n"
 
 type SortField = Exclude<FleetOrder, "expiry" | "default">
@@ -141,7 +142,9 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
   const specCells: { label: string; value: string }[] = [
     { label: pick("CPU: ", "CPU：", "CPU 遥测："), value: live ? `${live.cpu.toFixed(1)}%${live.cpu_steal !== undefined ? ` · Steal ${live.cpu_steal.toFixed(1)}%` : ""}${live.cpu_iowait !== undefined ? ` · IOwait ${live.cpu_iowait.toFixed(1)}%` : ""}` : "—" },
     { label: pick("Memory: ", "メモリ：", "内存 / 缓存："), value: live ? `${pair(live.mem_used, live.mem_total)}${live.mem_cached ? ` (${isEn ? "cache" : "缓存"} ${bytes(live.mem_cached)})` : ""}` : bytes(node.mem_total) },
-    { label: pick("Disk I/O: ", "ディスク：", "磁盘读写："), value: live && (live.disk_read !== undefined || live.disk_write !== undefined) ? `R ${rate(live.disk_read ?? 0)} · W ${rate(live.disk_write ?? 0)}` : live ? pair(live.disk_used, live.disk_total) : bytes(node.disk_total) },
+    live && (live.disk_read !== undefined || live.disk_write !== undefined)
+      ? { label: pick("Disk I/O: ", "ディスク I/O：", "磁盘读写："), value: `R ${diskRate(live.disk_read)} · W ${diskRate(live.disk_write)}` }
+      : { label: pick("Storage: ", "ディスク容量：", "存储空间："), value: live && live.disk_total > 0 ? pair(live.disk_used, live.disk_total) : node.disk_total > 0 ? bytes(node.disk_total) : "—" },
     { label: pick("Sockets: ", "接続/プロセス：", "连接 / 进程："), value: live ? `TCP ${live.tcp} · UDP ${live.udp} · ${live.procs} procs` : "—" },
     { label: pick("Today: ", "本日：", "今日流量："), value: `↓ ${bytes(node.day_rx, undefined, unitBase)} · ↑ ${bytes(node.day_tx, undefined, unitBase)}` },
     { label: pick("All-time: ", "累計：", "累计总流量："), value: `↓ ${bytes(node.total_rx, undefined, unitBase)} · ↑ ${bytes(node.total_tx, undefined, unitBase)}` },
@@ -172,6 +175,7 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
     </Columns>,
     live?.disks && live.disks.length > 0 && (
       <Flow wrap align="stretch" className="pt-1">
+        <MountCoverage shown={live.disks.length} count={live.disk_mount_count} />
         {live.disks.map((part) => (
           <Inline key={part.mount} numeric gap={1.5} className="rounded-md border bg-card px-2 py-0.5 text-[11px]">
             <span className="font-medium text-foreground">{part.mount}</span>

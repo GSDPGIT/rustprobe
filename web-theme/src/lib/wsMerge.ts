@@ -24,7 +24,7 @@ export type FastMetrics = {
 
 export type Metrics = FastMetrics & Capacity & Traffic & {
   load: Load
-  disks?: DiskMount[]; containers_running?: number; containers_total?: number
+  disks?: DiskMount[]; disk_mount_count?: number; containers_running?: number; containers_total?: number
   containers?: ContainerInfo[]; gpus?: GpuInfo[]; routes?: RouteInfo[]; services?: ServiceStatus[]
   smart?: SmartInfo[]; unlocks?: UnlockInfo[]; ssh_failed?: number; pve?: PveInfo; ups?: UpsInfo; zfs?: ZfsPool[]
 }
@@ -92,8 +92,20 @@ const validSample = (m: Metrics) =>
   Array.isArray(m.load) && m.load.length === 3 && m.load.every(isNonNegNumber)
   && REQUIRED_METRIC_KEYS.every(key => isNonNegNumber(m[key]))
 
-const sanitizeNode = (node: Node) =>
-  !node.metrics || validSample(node.metrics) ? node : { ...node, metrics: null }
+function sanitizeNode(node: Node): Node {
+  const m = node.metrics
+  if (!m) return node
+  if (!validSample(m)) return { ...node, metrics: null }
+  // Filtering individual rows would silently change the visible count and
+  // the meaning of the last row. Fall back to totals for this sample.
+  if (m.disks !== undefined && (!Array.isArray(m.disks) || !m.disks.every(d =>
+    typeof d?.mount === "string" && d.mount.length > 0 && typeof d.fs === "string" &&
+    isNonNegNumber(d.total) && d.total > 0 && isNonNegNumber(d.used)
+  ))) {
+    return { ...node, metrics: { ...m, disks: undefined, disk_mount_count: undefined } }
+  }
+  return node
+}
 
 export const safeNodes = (nodes: Node[]): Node[] => nodes.map(sanitizeNode)
 

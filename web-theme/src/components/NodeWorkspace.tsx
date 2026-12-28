@@ -5,8 +5,9 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { CountryFlag, EdgeTelemetryPills, IpNativeBadge, RemarkPills, StatusBadge, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
 import { IconActivity, IconArrowLeft, IconCpu, IconGpu, IconHardDrive, IconServer, IconShare, OsIcon } from "@/components/Glyphs"
 import { Meter } from "@/components/UsageGauge"
+import { MountCoverage } from "@/components/MountCoverage"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, baseOf, bytes, cpuName, cycle, FOREVER, money, billingSnapshot, monthUsage, osName, pair, percent, rate, shortMoney, useLiveRates } from "@/lib/readings"
+import { liveMetrics, baseOf, bytes, capacityPercent, cpuName, cycle, FOREVER, money, billingSnapshot, monthUsage, osName, pair, percent, diskRate, shortMoney, useLiveRates } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 import { NodeHistoryPane, type DetailSelection, type DetailTab } from "./detail/HistoryPane"
 import { DetailedUptimeStrip, hasHomelabTelemetry, hasNetSecurityTelemetry, HomelabAndSecurityGrid, RouteUnlockGrid, ServiceAndHardwarePanels } from "./detail/TelemetryPanels"
@@ -87,11 +88,14 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
       <Stack {...summaryCell}>
         {summaryTitle(IconHardDrive, t("diskCard"), <span className="tnum font-medium text-foreground">{bytes(node.disk_total)}</span>)}
         <Tiles className="tnum rounded-lg bg-muted/50 px-2.5 py-1.5 text-[11px]">
-          <div><span className="text-muted-foreground">读速率 </span><span className="font-semibold text-foreground">{m ? rate(m.disk_read ?? 0) : "—"}</span></div>
-          <div><span className="text-muted-foreground">写速率 </span><span className="font-semibold text-foreground">{m ? rate(m.disk_write ?? 0) : "—"}</span></div>
+          <div><span className="text-muted-foreground">读速率 </span><span className="font-semibold text-foreground">{diskRate(m?.disk_read)}</span></div>
+          <div><span className="text-muted-foreground">写速率 </span><span className="font-semibold text-foreground">{diskRate(m?.disk_write)}</span></div>
         </Tiles>
+        {!!m?.disks?.length && <MountCoverage shown={m.disks.length} count={m.disk_mount_count} />}
         <Stack space={2} className="max-h-36 overflow-y-auto pr-0.5">
-          {m?.disks?.length ? m.disks.map((d) => <Meter key={d.mount} label={`${d.mount} (${d.fs})`} pct={percent(d.used, d.total)} foot={pair(d.used, d.total)} />) : <Meter label="总存储空间" pct={m ? percent(m.disk_used, m.disk_total) : null} foot={m ? pair(m.disk_used, m.disk_total) : bytes(node.disk_total)} />}
+          {m?.disks?.length ? m.disks.map((d) => <Meter key={d.mount} label={`${d.mount} (${d.fs})`} pct={percent(d.used, d.total)} foot={pair(d.used, d.total)} />) :
+            <Meter label="总存储空间" pct={capacityPercent(m?.disk_used, m?.disk_total ?? 0) ?? null}
+              foot={m && m.disk_total > 0 ? pair(m.disk_used, m.disk_total) : node.disk_total > 0 ? bytes(node.disk_total) : "—"} />}
         </Stack>
       </Stack>
 

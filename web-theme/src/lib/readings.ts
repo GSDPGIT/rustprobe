@@ -4,6 +4,7 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 
 import { bytes as formatBytes, cachedIntl, duration } from "../../../web-shared/units.ts"
 export { FOREVER, money, pair } from "../../../web-shared/units.ts"
+export { capacityPercent, mountCoverage } from "../../../web-shared/storage.ts"
 
 const DAY_MS = 86_400_000
 
@@ -14,6 +15,8 @@ export const compactBytes = (val: number, base = 1024) =>
   formatBytes(Number.isFinite(val) ? val : 0, undefined, base, true)
 
 export const rate = (val: number): string => `${bytes(val, 1)}/s`
+export const diskRate = (val?: number): string =>
+  val != null && Number.isFinite(val) && val >= 0 ? rate(val) : "—"
 export const compactRate = (val: number): string => `${compactBytes(val)}/s`
 export const percent = (part: number, whole: number): number => (whole > 0 ? (part / whole) * 100 : 0)
 
