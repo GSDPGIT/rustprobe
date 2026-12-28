@@ -184,7 +184,7 @@ metric_projection! {
     Capacity: disk_total;
     Fast: disk_used;
     Optional: disk_write;
-    Hardware: disks, gpus;
+    Hardware: disks, disk_mount_count, gpus;
     Operator: iface;
     Required: load;
     Optional: mem_cached;
@@ -945,7 +945,7 @@ scenarios! {
         deltas_separate_live_counters_from_private_metadata {
             let report = serde_json::from_value(json!({
                 "load": [0, 1, 2], "cpu": 42, "disk_total": 200, "swap_used": 3,
-                "temp": 61, "iface": "eth0", "ssh_status": "file", "containers_running": 9
+                "temp": 61, "iface": "eth0", "ssh_status": "file", "containers_running": 9, "disk_mount_count": 500
             }))?;
             let traffic = Traffic::default();
             for (audience, full, strip_hardware) in [
@@ -959,6 +959,8 @@ scenarios! {
                 assert_eq!(meta["ssh_status"].as_str(), full.then_some("file"));
                 assert_eq!(meta["iface"].as_str(), full.then_some("eth0"));
                 assert_eq!(meta["containers_running"].as_i64(), (!strip_hardware).then_some(9));
+                assert_eq!(meta["disk_mount_count"].as_u64(), (!strip_hardware).then_some(500));
+                assert_eq!(serde_json::to_value(view)?["disk_mount_count"].as_u64(), (!strip_hardware).then_some(500));
                 for key in ["cpu", "swap_used", "temp", "disk_total", "total_tx"] {
                     assert!(meta.get(key).is_none(), "{key}");
                 }

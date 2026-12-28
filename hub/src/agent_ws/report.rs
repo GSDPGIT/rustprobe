@@ -327,7 +327,7 @@ define_report! {
     }
     numbers: [
         uptime, cpu, cpu_steal, cpu_iowait, mem_total, mem_used, mem_cached, swap_total, swap_used,
-        disk_total, disk_used, disk_read, disk_write, net_rx_total, net_tx_total, net_rx, net_tx,
+        disk_total, disk_used, disk_read, disk_write, disk_mount_count, net_rx_total, net_tx_total, net_rx, net_tx,
         tcp, udp, procs, temp, containers_running, containers_total, oom_kills, ssh_failed,
     ]
 }

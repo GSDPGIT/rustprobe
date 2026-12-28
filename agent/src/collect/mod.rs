@@ -76,6 +76,7 @@ fn prefix_slot<T>(rows: &mut Vec<T>, limit: usize, precedes: impl Fn(&T) -> bool
 #[derive(Debug, Clone, Default)]
 struct DiskInventory {
     totals_only: bool,
+    eligible: u32,
     bytes: (u64, u64), // total and used, including mounts outside the visible prefix
     visible: Vec<DiskMount>,
 }
@@ -95,6 +96,7 @@ impl DiskInventory {
         *capacity = capacity.saturating_add(total);
         *occupied = occupied.saturating_add(used);
         if self.totals_only || total <= Self::MIN_MOUNT_BYTES { return; }
+        self.eligible = self.eligible.saturating_add(1);
         let rows = &mut self.visible;
         let rank = rows.partition_point(|disk| disk.mount.as_str() <= mount.as_ref());
         let last = Self::MAX_DISK_MOUNTS - 1;
@@ -232,6 +234,10 @@ impl Metrics {
         (self.mem_total, self.mem_used, self.mem_cached) = memory;
         (self.swap_total, self.swap_used) = swap;
         (self.disk_total, self.disk_used) = disks.bytes;
+        // Only capped inventories need a coverage hint. Older receivers
+        // ignore the extra text key in both JSON and CBOR.
+        self.disk_mount_count = (disks.visible.len() == DiskInventory::MAX_DISK_MOUNTS)
+            .then_some(disks.eligible);
         self.disks = disks.visible;
     }
 }
@@ -626,6 +632,33 @@ scenarios! {
             assert_eq!(bytes, [512, 1 << 63]);
             disks.rates(start + Duration::from_secs(4), [0, 0], 512);
             assert!(disks.devices.is_empty());
+        }
+
+        mount_limit_reports_the_eligible_count_on_full_json_and_cbor_lists {
+            use crate::{sticky::StickyEncoder, transport::Message};
+            let mut sample = Metrics::default();
+            for count in [500, 16, 4, 0] {
+                let mut disks = DiskInventory::default();
+                disks.record("/tiny", (1, 0), || unreachable!());
+                for idx in 0..count {
+                    disks.record(format!("/{idx}"), (1 << 30, 7), || "test".into());
+                }
+                sample.set_storage(Storage { disks, ..Storage::default() });
+                let expected = (count >= 16).then_some(count as u64);
+                let full = serde_json::to_value(&sample)?;
+                assert_eq!(full["disk_mount_count"].as_u64(), expected);
+                let mut encoder = StickyEncoder::default();
+                for binary in [false, true] {
+                    let frame = encoder.encode_report(&sample, &mut Vec::new(), binary)?;
+                    let value: serde_json::Value = match frame {
+                        Message::Text(t) if !binary => serde_json::from_str(&t)?,
+                        Message::Binary(b) if binary => crate::cbor_wire::decode(&b)?,
+                        _ => panic!("wrong encoding"),
+                    };
+                    assert_eq!(value["params"]["disk_mount_count"].as_u64(), expected);
+                    assert_eq!(value["params"]["disks"], full["disks"]);
+                }
+            }
         }
 
         mount_limit_preserves_sorted_prefix_and_counts_hidden_bytes {

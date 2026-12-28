@@ -934,11 +934,18 @@ impl DiskSources {
             self.mounts.clear();
             self.overflow = false;
         } else if let Some(list) = rep.disks() {
-            // At the wire limit, a missing mount may have fallen outside
-            // the visible prefix. Do not retire it until a shorter list.
-            let capped = list.len() == MAX;
+            // Only agents that reserve a slot for the fullest omitted
+            // partition send the count. A low maximum then covers hidden
+            // mounts too. Legacy or inconclusive frames cannot prove that.
+            let count = rep.disk_mount_count().and_then(serde_json::Number::as_u64);
+            let valid = list.len() == MAX && list.iter().all(|m| !m.mount.is_empty() && m.total > 0 && m.used <= m.total)
+                && list.windows(2).all(|pair| pair[0].mount < pair[1].mount);
+            let peak_cleared = valid && count.is_some_and(|n| n > MAX as u64 && n <= u64::from(u32::MAX))
+                && list.iter().all(|m| m.used as f64 * 100.0 / (m.total as f64) < floor);
+            let complete = valid && count == Some(MAX as u64);
+            let capped = list.len() == MAX && !complete && !peak_cleared;
             self.overflow &= capped;
-            let mut observed = self.aggregate || self.overflow;
+            let mut observed = self.aggregate || self.overflow || peak_cleared;
             self.mounts.retain(|name| {
                 let mut seen = false;
                 let unresolved = list.iter().any(|m| {
@@ -1697,6 +1704,30 @@ scenarios! {
                 assert!(read(time, alert.clone())?.is_empty(), "a hidden partition fired twice");
             }
             assert_eq!(read(210, json!({"disks":[volume("/z".into(), 50)]}))?[0].event, "disk_ok");
+        }
+
+        disk_peak_coverage_can_confirm_recovery_when_a_mount_rotates_out {
+            let (app, id) = fixture("large-file-host", &["notify_disk"]);
+            let mut read = samples(&app, id, START);
+            let list = |last: &str, used: u64, total: u64| {
+                let mut rows = (0..15).map(|i| json!({
+                    "mount":format!("/d{i:02}"),"fs":"ext4","used":20,"total":100
+                })).collect::<Vec<_>>();
+                rows.push(json!({"mount":last,"fs":"ext4","used":used,"total":total}));
+                rows
+            };
+            let high = json!({"disk_mount_count":500,"disks":list("/z", 95, 100)});
+            for tick in [0, 30] { assert!(read(tick, high.clone())?.is_empty()); }
+            assert_eq!(read(60, high)?[0].event, "disk");
+            assert!(read(90, json!({"disks":list("/p", 30, 100)}))?.is_empty());
+            assert!(read(120, json!({"disk_mount_count":10,"disks":list("/p", 30, 100)}))?.is_empty());
+            assert!(read(150, json!({"disk_mount_count":500,"disks":list("/p", 0, 0)}))?.is_empty());
+            assert!(read(180, json!({"disk_mount_count":500,"disks":list("/p", 75, 100)}))?.is_empty());
+            let low = json!({"disk_mount_count":500,"disks":list("/p", 74, 100)});
+            let recovered = read(210, low.clone())?;
+            assert_eq!(recovered.len(), 1, "a proven low maximum should release a hidden mount");
+            assert_eq!(recovered[0].event, "disk_ok");
+            assert!(read(240, low)?.is_empty());
         }
 
         disk_changing_prefix_has_bounded_memory_and_no_spurious_recovery {

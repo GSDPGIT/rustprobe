@@ -224,7 +224,7 @@ define_sticky_codec! {
     (13, disk_used, u64, u64, copy),
     (14, disk_read, u64, u64, optional),
     (15, disk_write, u64, u64, optional),
-    (16, disks, Vec<DiskMount>, &'a [DiskMount], slice),
+    (16, disks, Vec<DiskMount>, &'a [DiskMount], slice) with disk_mount_count: u32,
     (17, net_rx_total, u64, u64, copy),
     (18, net_tx_total, u64, u64, copy),
     (19, net_rx, u64, u64, copy),
