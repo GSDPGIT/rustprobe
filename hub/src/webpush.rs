@@ -42,16 +42,35 @@ fn decode_b64_flexible(input: &str) -> Result<Vec<u8>> {
 
 /// Loads or lazily generates and persists the Hub's P-256 VAPID keypair.
 pub fn ensure_vapid_keys(db: &Db) -> Result<(Vec<u8>, String)> {
+    vapid_keys_at(db, db.restore_epoch())
+}
+
+fn vapid_keys_at(db: &Db, epoch: u64) -> Result<(Vec<u8>, String)> {
+    for _ in 0..2 {
+        let (observed, published) = db.read_settings(|settings| (
+            settings.get("vapid_private_key").cloned(),
+            settings.get("vapid_public_key").cloned(),
+        ));
+        if db.restore_epoch() != epoch { bail!("Web Push superseded by restore"); }
+        let (bytes, public) = load_or_generate_vapid(observed.as_deref())?;
+        let private = B64_URL.encode(&bytes);
+        let ready = observed.as_deref() == Some(private.as_str()) && published.as_deref() == Some(public.as_str());
+        if ready || db.publish_vapid_if_unchanged(epoch, observed.as_deref(), &private, &public)? {
+            return Ok((bytes, public));
+        }
+        // Another caller initialized the pair first. Use the committed key.
+    }
+    bail!("Web Push settings changed during initialization")
+}
+
+fn load_or_generate_vapid(stored: Option<&str>) -> Result<(Vec<u8>, String)> {
     let rng = SystemRandom::new();
-    if let Some(priv_b64) = db.get("vapid_private_key").filter(|s| !s.is_empty()) {
-        if let Ok(pkcs8_bytes) = decode_b64_flexible(&priv_b64) {
+    if let Some(priv_b64) = stored.filter(|s| !s.is_empty()) {
+        if let Ok(pkcs8_bytes) = decode_b64_flexible(priv_b64) {
             if let Ok(kp) =
                 EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)
             {
                 let pub_b64 = B64_URL.encode(kp.public_key().as_ref());
-                if db.get("vapid_public_key").as_deref() != Some(pub_b64.as_str()) {
-                    let _ = db.set("vapid_public_key", &pub_b64);
-                }
                 return Ok((pkcs8_bytes, pub_b64));
             }
         }
@@ -61,10 +80,7 @@ pub fn ensure_vapid_keys(db: &Db) -> Result<(Vec<u8>, String)> {
     let pkcs8_bytes = doc.as_ref().to_vec();
     let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_bytes, &rng)
         .map_err(|_| anyhow!("failed to parse generated P-256 PKCS#8"))?;
-    let priv_b64 = B64_URL.encode(&pkcs8_bytes);
     let pub_b64 = B64_URL.encode(kp.public_key().as_ref());
-    db.set("vapid_private_key", &priv_b64)?;
-    db.set("vapid_public_key", &pub_b64)?;
     Ok((pkcs8_bytes, pub_b64))
 }
 
@@ -257,7 +273,7 @@ pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str,
     if app.db.restore_epoch() != epoch { return 0; }
     let Some(subs) = app.db.webpush_subs(scope).ok().filter(|rows| !rows.is_empty()) else { return 0 };
     if app.db.restore_epoch() != epoch { return 0; }
-    let Ok((key, _)) = ensure_vapid_keys(&app.db) else { return 0 };
+    let Ok((key, _)) = vapid_keys_at(&app.db, epoch) else { return 0 };
     let from = app.db.get("site_url").unwrap_or_default();
     let url = if url.is_empty() { "/" } else { url };
     let encode = |body: &str| json!({ "title": title, "body": body, "url": url, "ts": crate::unix_now() }).to_string();
@@ -528,6 +544,52 @@ Script.complete();
 }
 
 scenarios!(@group check (db = Db::memory()) {
+    initial_webpush_settings_are_published_as_a_pair {
+        db.conn().execute_batch(
+            "CREATE TEMP TRIGGER reject_public BEFORE INSERT ON setting
+             WHEN NEW.key = 'vapid_public_key' BEGIN SELECT RAISE(ABORT, 'full'); END;"
+        )?;
+        assert!(ensure_vapid_keys(&db).is_err());
+        assert!(db.get("vapid_private_key").is_none());
+        assert!(db.get("vapid_public_key").is_none());
+        let partial: i64 = db.conn().query_row(
+            "SELECT COUNT(*) FROM setting WHERE key IN ('vapid_private_key', 'vapid_public_key')",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(partial, 0);
+        db.conn().execute_batch("DROP TRIGGER reject_public;")?;
+        let (_, active) = ensure_vapid_keys(&db)?;
+        assert_eq!(db.get("vapid_public_key").as_ref(), Some(&active));
+    }
+
+    stale_initialization_cannot_write_after_restore_or_replace_another_publication {
+        let epoch = db.restore_epoch();
+        let current = db.bump_restore_epoch();
+        assert!(!db.publish_vapid_if_unchanged(epoch, None, "obsolete", "old")?);
+        assert!(vapid_keys_at(&db, epoch).is_err());
+        assert!(db.get("vapid_public_key").is_none());
+        let (_, key) = ensure_vapid_keys(&db)?;
+        assert!(!db.publish_vapid_if_unchanged(current, None, "obsolete", "old")?);
+        db.set("vapid_public_key", "")?;
+        let (_, recovered) = ensure_vapid_keys(&db)?;
+        assert_eq!(key, recovered);
+        assert_eq!(db.get("vapid_public_key").as_ref(), Some(&key));
+    }
+
+    concurrent_first_page_loads_get_the_same_webpush_public_key {
+        let gate = std::sync::Barrier::new(12);
+        let issued = std::thread::scope(|scope| {
+            let pending = (0..12).map(|_| scope.spawn(|| {
+                gate.wait();
+                ensure_vapid_keys(&db).unwrap().1
+            })).collect::<Vec<_>>();
+            pending.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+        });
+        let (_, active) = ensure_vapid_keys(&db)?;
+        assert!(issued.iter().all(|public| *public == active));
+        assert_eq!(db.get("vapid_public_key").as_ref(), Some(&active));
+    }
+
     vapid_es256_jwt_and_rfc8291_aes128gcm_encryption_produce_valid_frames {
         let (pkcs8, pub_b64) = ensure_vapid_keys(&db).unwrap();
         let pub_raw = B64_URL.decode(pub_b64.as_bytes())?;

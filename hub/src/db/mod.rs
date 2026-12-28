@@ -806,18 +806,30 @@ impl crate::db::Db {
     }
 
     pub(crate) fn apply_settings(&self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>) -> anyhow::Result<()> {
-        self.apply_settings_guarded(edits, password, None)
+        self.apply_settings_guarded(edits, password, || true).map(|_| ())
     }
 
     pub(crate) fn set_alert_checkpoint(&self, key: &str, value: &str, epoch: u64) -> Result<()> {
-        self.apply_settings_guarded(&[(key, value)], None, Some(epoch))
+        self.apply_settings_guarded(&[(key, value)], None, || epoch == self.restore_epoch()).map(|_| ())
+    }
+
+    // The writer publishes a single winning pair, using the normal settings
+    // encryption and cache path. A concurrent initializer must reread it.
+    pub(crate) fn publish_vapid_if_unchanged(
+        &self, epoch: u64, observed: Option<&str>, private: &str, public: &str,
+    ) -> Result<bool> {
+        let edits = [("vapid_private_key", private), ("vapid_public_key", public)];
+        let changes = if observed == Some(private) { &edits[1..] } else { &edits[..] };
+        self.apply_settings_guarded(changes, None, || {
+            self.restore_epoch() == epoch && self.get("vapid_private_key").as_deref() == observed
+        })
     }
 
     fn apply_settings_guarded(
-        &self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>, epoch: Option<u64>,
-    ) -> Result<()> {
+        &self, edits: &[(&str, &str)], password: Option<PasswordChange<'_>>, current: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         self.publish_settings(|tx, updates| {
-            if epoch.is_some_and(|expected| expected != self.restore_epoch()) { return Ok(()); }
+            if !current() { return Ok(false); }
             updates.reserve(edits.len() + 2);
             for &(key, value) in edits {
                 let provider = match key {
@@ -856,7 +868,7 @@ impl crate::db::Db {
                 }
                 updates.push((key.to_owned(), change.digest.to_owned()));
             }
-            anyhow::Ok(())
+            anyhow::Ok(true)
         })
     }
 
