@@ -5,6 +5,7 @@ export type LangCode = "zh-CN" | "en-US" | "ja-JP"
 export const ZH_DICT = {
   // Header & Views
   viewGrid: "卡片",
+  languageLoadFailed: "语言包加载失败，点击重试。若仍失败，请刷新页面。",
   viewCompact: "紧凑",
   viewTable: "表格",
   viewMatrix: "矩阵",
@@ -168,20 +169,36 @@ export function t(key: I18nKey): string {
 }
 
 let loadSeq = 0
-async function activate(lang: LangCode) {
+const languageError = observable<LangCode | null>(null)
+export const useLanguageError = languageError.useSnapshot
+
+async function activate(lang: LangCode, remember = false) {
   const seq = ++loadSeq
+  if (languageError.current()) languageError.publish(null)
+  let dict = dictCache[lang]
+  if (!dict) {
+    try {
+      dict = lang === "en-US"
+        ? (await import("./locales/en")).EN_DICT
+        : (await import("./locales/ja")).JA_DICT
+      dictCache[lang] = dict
+    } catch {
+      if (seq === loadSeq) languageError.publish(lang)
+      return locale.current().dict
+    }
+  }
+  if (seq !== loadSeq) return locale.current().dict
+  // Commit all three only once the most recent selection is available.
   if (typeof document !== "undefined") document.documentElement.lang = lang
-  const dict = dictCache[lang] ??= lang === "en-US"
-    ? (await import("./locales/en")).EN_DICT
-    : (await import("./locales/ja")).JA_DICT
-  if (seq === loadSeq) locale.publish(language(lang, dict))
+  if (remember) {
+    try { localStorage.setItem("rustprobe_lang", lang) } catch { /* storage is optional */ }
+  }
+  locale.publish(language(lang, dict))
   return dict
 }
 
 export async function setLang(input: LangCode | "zh" | "en" | "ja" | "jp"): Promise<I18nDict> {
-  const lang = normalizeLang(input)
-  try { localStorage.setItem("rustprobe_lang", lang) } catch { /* storage is optional */ }
-  return activate(lang)
+  return activate(normalizeLang(input), true)
 }
 
 // URL preferences last for this visit only.
@@ -189,7 +206,7 @@ function restoreLanguage() {
   try {
     const override = typeof location !== "undefined" && new URLSearchParams(location.search).get("lang")
     const lang = normalizeLang(override || localStorage.getItem("rustprobe_lang") || "zh-CN")
-    if (lang !== "zh-CN") void (override ? activate(lang) : setLang(lang))
+    if (lang !== "zh-CN") void activate(lang)
   } catch { /* storage is optional */ }
 }
 restoreLanguage()

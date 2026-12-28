@@ -2,6 +2,7 @@ import type { I18nDict } from "../i18n"
 
 export const EN_DICT: I18nDict = {
   viewGrid: "Grid",
+  languageLoadFailed: "Language pack unavailable. Click to retry. If it still fails, refresh the page.",
   viewCompact: "Compact",
   viewTable: "Table",
   viewMatrix: "Matrix",

@@ -7,7 +7,7 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 import { cn } from "@/lib/classNames"
 import { poolState, upsTone } from "@/lib/hardware"
 import { liveMetrics, compactRate, cycleShort, deployed, FOREVER, isInMaintenance, money, billingSnapshot, muteRemainingText, pair, shortMoney, sinceSeen, splitRemarks, uptime, useLiveRates } from "@/lib/readings"
-import { getLang, t as translate, useI18n, type LangCode } from "@/lib/i18n"
+import { getLang, t as translate, useI18n, useLanguageError, type LangCode } from "@/lib/i18n"
 
 const FLAG_PAT = /^[A-Z]{2}(?:-[A-Z]{2,3})?$/
 const CC_PAT = /^[A-Z]{2}$/
@@ -63,12 +63,18 @@ export function ThemeSwitch({ value, onChange, desktop }: Preference) {
 }
 
 export function LangSwitcher() {
-  const { lang, setLang } = useI18n()
+  const { lang, setLang, t } = useI18n()
+  const failed = useLanguageError()
   const option = preferenceButtons(lang, setLang, "h-full px-2 font-semibold leading-none")
   return flow({
     inline: true, gap: 0, role: "group", "aria-label": "Language",
     className: "h-8 rounded-lg border bg-muted/60 p-0.5 text-[11px]",
-  }, LANGS.map(([code, short, title]) => option(code, title, short)))
+  }, LANGS.map(([code, short, title]) => {
+    if (failed !== code) return option(code, title, short)
+    const message = t("languageLoadFailed")
+    return option(code, title + " · " + message,
+      <span role="alert" className="text-danger">{short}!<span className="sr-only"> {message}</span></span>)
+  }))
 }
 
 type BadgeProps = { node: Node; compact?: boolean }

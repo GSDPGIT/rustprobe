@@ -2,6 +2,7 @@ import type { I18nDict } from "../i18n"
 
 export const JA_DICT: I18nDict = {
   viewGrid: "カード",
+  languageLoadFailed: "言語の読み込みに失敗しました。クリックして再試行してください。解決しない場合はページを再読み込みしてください。",
   viewCompact: "リスト",
   viewTable: "テーブル",
   viewMatrix: "遅延行列",
