@@ -27,6 +27,37 @@ export function pushTimeMs(ts: number) {
   return ts < 1e12 ? ts * 1000 : ts
 }
 
+// Each strip is keyed by time within one check or pinned probe. Overlapping
+// pages can mix second and millisecond timestamps. Copy only on disorder.
+export function orderedTelemetry<T extends { ts: number; ok: boolean }>(
+  input: T[], label: string, identical: (a: T, b: T) => boolean,
+) {
+  if (!Array.isArray(input)) throw new Error(`缺少有效的${label}采样列表`)
+  let previous = 0, ordered = true
+  for (const row of input) {
+    const at = pushTimeMs(row?.ts)
+    if (at === null || typeof row.ok !== "boolean") throw new Error(`${label}采样时间或状态无效`)
+    if (at <= previous) ordered = false
+    previous = at
+  }
+  if (ordered) return input
+  const time = (row: T) => pushTimeMs(row.ts)!
+  const sorted = input.slice().sort((a, b) => time(a) - time(b))
+  let n = 0
+  for (const row of sorted) {
+    const last = sorted[n - 1]
+    if (!last || time(last) !== time(row)) {
+      sorted[n++] = row
+      continue
+    }
+    if (last.ok !== row.ok || !identical(last, row)) {
+      throw new Error(`${label}采样时间重复或结果冲突，请重新读取`)
+    }
+  }
+  sorted.length = n
+  return sorted
+}
+
 export function pushReading(m: Pick<PublicPushCheck, "last_status" | "last_ping_ms" | "last_push_at" | "stale" | "refreshState">, en: boolean, ja: boolean): Reading {
   if (m.refreshState) return updateNotice(m.refreshState, en, ja)
   if (m.last_status === "down") return { tone: "fail", text: en ? "Timeout" : ja ? "タイムアウト" : "超时下线" }

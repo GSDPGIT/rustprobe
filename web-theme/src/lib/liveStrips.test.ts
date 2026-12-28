@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest"
+import { normalizeFocusProbes } from "./fleetClient"
 import { formatPushClock } from "../components/LinkHealthStrip"
 import { startStripPoll, stripNotice, updateChecks, updateProbes } from "./liveStrips"
 import { latestPushReading } from "./pushHistory"
@@ -127,6 +128,45 @@ it("keeps card samples in the same order as history and refuses conflicts at one
   pending[3]({ checks: [{ ...push, samples: [first, { ...last, ts: first.ts * 1000 }] }] })
   await vi.advanceTimersByTimeAsync(1)
   expect(onChecks).toHaveBeenLastCalledWith(null)
+  stop()
+})
+
+it("orders pinned readings without changing the response and counts overlap just once", () => {
+  const old = { ts: 1770000000, ok: false, ms: null }
+  const current = { ts: 1770000000001, ok: true, ms: 0 }
+  const rows = [current, old, { ...old, ts: old.ts * 1000 }]
+  const response = { ...probe, bars: rows, latest_ms: null, fail_rate: 66.7 }
+  const [card] = normalizeFocusProbes({ nodes: { "1": [response] } })["1"]
+  expect(focusReading(card, false, false)).toEqual({ text: "0 ms", tone: "ok", rate: 50 })
+  expect(card.bars).toEqual([old, current])
+  expect(rows).toHaveLength(3)
+  expect(rows[0]).toBe(current)
+  expect(response.latest_ms).toBeNull()
+  expect(normalizeFocusProbes(probes)["1"][0]).toBe(probe)
+})
+
+it("uses the freshest pin and never presents stale summary values on an empty timeline", () => {
+  const current = { ts: 1770000010, ok: false, ms: null }
+  const [empty, failed] = normalizeFocusProbes({ "1": [
+    { ...probe, bars: [] }, { ...probe, bars: [current, ...probe.bars] },
+  ] })["1"]
+  expect(focusReading(empty, true, false)).toMatchObject({ text: "No data", rate: null })
+  expect(focusReading(failed, true, false)).toMatchObject({ text: "Timeout", rate: 50 })
+  expect(failed.latest_ms).toBeNull()
+})
+
+it("treats conflicting or invalid pin observations as a failed refresh while checks stay live", async () => {
+  const { pending, stop, onProbes, onChecks } = monitor()
+  const same = { ...probe.bars[0], ts: probe.bars[0].ts * 1000 }
+  for (const bad of [{ ...same, ms: 3 }, { ...same, ok: false, ms: null },
+    { ...same, ts: 0 }, { ...same, ts: 1.5 }, { ...same, ts: 1770000001, ms: -1 }]) {
+    const i = pending.length - 2
+    pending[i]({ probes: { "1": { ...probe, bars: [...probe.bars, bad] } } })
+    pending[i + 1](checks)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(onProbes).toHaveBeenLastCalledWith(null)
+    expect(onChecks).toHaveBeenLastCalledWith([push])
+  }
   stop()
 })
 

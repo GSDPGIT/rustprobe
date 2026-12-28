@@ -1,4 +1,5 @@
 import { orderedPushSamples, parsePushHistory, type PushHistory } from "./pushHistory"
+import { orderedTelemetry, validLatency } from "./telemetryBars"
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
 import { disposeTogether, whileVisible } from "../../../web-shared/viewport.ts"
@@ -211,16 +212,26 @@ export function normalizeFocusProbes(raw: unknown): FocusProbesMap {
   const normalized: FocusProbesMap = {}
   for (const [nodeKey, value] of Object.entries(nested)) {
     const items: FocusProbeItem[] = Array.isArray(value) ? value : [value]
-    if (!/^[1-9]\d*$/.test(nodeKey) || items.some(row => typeof row?.name !== "string" || !validStripSamples(row.bars))) {
-      throw new Error("探测采样无效")
-    }
-    normalized[nodeKey] = items
+    if (!/^[1-9]\d*$/.test(nodeKey)) throw new Error("探测采样无效")
+    normalized[nodeKey] = items.map(normalizePin)
   }
   return normalized
 }
 
-function validStripSamples(samples: unknown) {
-  return Array.isArray(samples) && samples.every(s => Number.isFinite(s?.ts) && typeof s.ok === "boolean")
+function normalizePin(row: FocusProbeItem) {
+  if (typeof row?.name !== "string") throw new Error("探测名称无效")
+  const bars = orderedTelemetry(row.bars, "探测", (a, b) => a.ms === b.ms)
+  // FocusCard::read computes both fields from exactly these bars, unlike
+  // the separately aggregated one-hour statistics for push checks.
+  let failures = 0
+  for (const bar of bars) {
+    if (bar.ok ? !validLatency(bar.ms) : bar.ms != null) throw new Error("探测结果与延迟不符")
+    if (!bar.ok) failures++
+  }
+  const latest_ms = bars.at(-1)?.ms ?? null
+  const fail_rate = Math.round(failures * 1000 / Math.max(1, bars.length)) / 10
+  return bars === row.bars && row.latest_ms === latest_ms && row.fail_rate === fail_rate
+    ? row : { ...row, bars, latest_ms, fail_rate }
 }
 
 function readPublicChecks(raw: unknown) {

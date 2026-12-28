@@ -1,5 +1,5 @@
 import type { PublicPushCheck, PushCheckSample } from "./fleetClient"
-import { pushReading, pushTimeMs, telemetryPercent, validLatency } from "./telemetryBars"
+import { orderedTelemetry, pushReading, pushTimeMs, telemetryPercent, validLatency } from "./telemetryBars"
 
 export interface PushWindowStats {
   count: number
@@ -22,34 +22,9 @@ export interface PushHistory {
   check?: Check
 }
 
-// The hub keys samples by (check_id, ts). Older clients may supply
-// milliseconds or concatenate overlapping pages. Keep the normal hot path
-// allocation-free, and never adjust the size of a server-counted series.
+// The server's chart count and statistics refer to the original series.
 export function orderedPushSamples(input: PushCheckSample[], counted = false) {
-  if (!Array.isArray(input)) throw new Error("缺少有效的端到端采样列表")
-  let previous = 0, ordered = true
-  for (const row of input) {
-    const at = pushTimeMs(row?.ts)
-    if (at === null || typeof row.ok !== "boolean") throw new Error("端到端采样时间或状态无效")
-    if (at <= previous) ordered = false
-    previous = at
-  }
-  if (ordered) return input
-  const time = (row: PushCheckSample) => pushTimeMs(row.ts)!
-  const sorted = input.slice().sort((a, b) => time(a) - time(b))
-  let n = 0
-  for (const row of sorted) {
-    const last = sorted[n - 1]
-    if (!last || time(last) !== time(row)) {
-      sorted[n++] = row
-      continue
-    }
-    if (counted || last.ok !== row.ok || last.ping_ms !== row.ping_ms || last.msg !== row.msg) {
-      throw new Error("端到端采样时间重复或结果冲突，请重新读取")
-    }
-  }
-  sorted.length = n
-  return sorted
+  return orderedTelemetry(input, "端到端", (a, b) => !counted && a.ping_ms === b.ping_ms && a.msg === b.msg)
 }
 
 // Older hubs can return a bare series. Never substitute the one-hour card
