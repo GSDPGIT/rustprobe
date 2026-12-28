@@ -2,6 +2,7 @@
 
 use super::sql::*;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 
 use ring::hmac;
 
@@ -56,21 +57,34 @@ fn subscription_limit(
 pub(crate) struct PublishedIncident {
     pub id: i64,
     pub epoch: u64,
+    page_slug: String,
     last_webhook: i64,
     last_push: i64,
 }
 
 impl PublishedIncident {
+    // A revision may be replaced and then reverted within a single second.
+    // The in-flight publication identifies that particular commit. The row
+    // check also catches deletion, retention pruning and page renames.
+    pub(crate) fn current(&self, db: &Db) -> Result<bool> {
+        if db.restore_epoch() != self.epoch { return Ok(false); }
+        let exists: bool = scalar(&db.reader(),
+            "SELECT EXISTS(SELECT 1 FROM incident WHERE id = ?1 AND page_slug = ?2)",
+            (self.id, &self.page_slug))?;
+        Ok(exists && super::lock(&db.pending_incidents).get(&self.id)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self)) && db.restore_epoch() == self.epoch)
+    }
+
     pub(crate) fn webhooks(&self, db: &Db, slug: &str) -> Result<Vec<StatusSubscriberRow>> {
         let mut rows = db.status_subscribers((!slug.is_empty()).then_some(slug))?;
-        if db.restore_epoch() != self.epoch { return Ok(Vec::new()); }
+        if slug != self.page_slug || !self.current(db)? { return Ok(Vec::new()); }
         rows.retain(|row| row.kind == "webhook" && row.id <= self.last_webhook);
         Ok(rows)
     }
 
     pub(crate) fn devices(&self, db: &Db, slug: &str) -> Result<Vec<WebPushSubRow>> {
         let mut rows = db.webpush_subs(&format!("status:{slug}"))?;
-        if db.restore_epoch() != self.epoch { return Ok(Vec::new()); }
+        if slug != self.page_slug || !self.current(db)? { return Ok(Vec::new()); }
         rows.retain(|row| row.id <= self.last_push);
         Ok(rows)
     }
@@ -194,7 +208,7 @@ impl Db {
         }
     }
 
-    pub(crate) fn save_incident(&self, target: Option<i64>, input: &IncidentInput) -> Result<Option<PublishedIncident>> {
+    pub(crate) fn save_incident(&self, target: Option<i64>, input: &IncidentInput) -> Result<Option<Arc<PublishedIncident>>> {
         self.with_tx(TransactionBehavior::Immediate, |tx| {
             if input.page_slug.is_empty() {
                 require!(input.page_id.is_none(), "全局公告不能指定状态页编号");
@@ -229,14 +243,18 @@ impl Db {
                 input.persist(&tx, sql, id)?;
                 id
             };
-            let publication = Some(PublishedIncident {
-                id, epoch: self.restore_epoch(),
+            let publication = Arc::new(PublishedIncident {
+                id, epoch: self.restore_epoch(), page_slug: input.page_slug.clone(),
                 last_webhook: super::schema::issued(&tx, "status_subscriber")?,
                 last_push: super::schema::issued(&tx, "webpush_subscription")?,
             });
-            if target.is_some() { return commit_value(tx, publication); }
-            self.commit_issued(tx, "incident", id)?;
-            Ok(publication)
+            // Keep the original publication eligible if this commit fails.
+            let mut pending = super::lock(&self.pending_incidents);
+            if target.is_some() { commit_value(tx, ())?; }
+            else { self.commit_issued(tx, "incident", id)?; }
+            pending.retain(|_, item| item.strong_count() != 0);
+            pending.insert(id, Arc::downgrade(&publication));
+            Ok(Some(publication))
         })
     }
 
@@ -525,6 +543,43 @@ storage_case!(registration_cannot_revive_a_removed_page, |db| {
     assert!(db.push_subscription(claim(id), false).is_err());
     assert!(db.push_subscription(claim(id), true).is_err());
     assert!(db.push_subscription(claim(replacement), false)?);
+});
+
+#[cfg(test)]
+storage_case!(failed_incident_edit_keeps_pending_notification_current, |db| {
+    let input = IncidentInput { title: "Offline".into(), ..Default::default() };
+    let published = db.save_incident(None, &input)?.unwrap();
+    db.conn().execute_batch("CREATE TEMP TRIGGER deny_edit BEFORE UPDATE ON incident
+        BEGIN SELECT RAISE(ABORT, 'full'); END;")?;
+    assert!(db.save_incident(Some(published.id), &input).is_err());
+    assert!(published.current(&db)?);
+    db.conn().execute_batch("DROP TRIGGER deny_edit;")?;
+    assert!(db.save_incident(Some(published.id + 1), &input)?.is_none());
+    assert!(published.current(&db)?);
+    db.bump_restore_epoch();
+    assert!(!published.current(&db)?);
+});
+
+#[cfg(test)]
+storage_case!(old_push_batch_cannot_outlive_a_same_second_update, |db| {
+    let page = StatusPageInput { slug: "east".into(), title: "East".into(), ..Default::default() };
+    db.create_status_page(&page)?;
+    db.register_push(PushClaim {
+        page_id: None, scope: "status:east", endpoint: "https://push.invalid/live", auth: "proof", session: None,
+    }, "key", None)?;
+    let mut event = IncidentInput { title: "Checking".into(), page_slug: "east".into(), ..Default::default() };
+    let first = db.save_incident(None, &event)?.unwrap();
+    let other = db.save_incident(None, &event)?.unwrap();
+    event.title = "Resolved".into();
+    let second = db.save_incident(Some(first.id), &event)?.unwrap();
+    event.title = "Checking".into();
+    let latest = db.save_incident(Some(first.id), &event)?.unwrap();
+    assert!(first.devices(&db, "east")?.is_empty());
+    assert!(second.devices(&db, "east")?.is_empty());
+    assert_eq!(other.devices(&db, "east")?.len(), 1);
+    assert_eq!(latest.devices(&db, "east")?.len(), 1);
+    db.delete_incident(first.id)?;
+    assert!(latest.devices(&db, "east")?.is_empty());
 });
 
 #[cfg(test)]

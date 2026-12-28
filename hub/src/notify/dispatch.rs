@@ -537,16 +537,46 @@ async fn deliver_attempts<F: std::future::Future<Output = Result<u16, SendErr>>>
 }
 
 scenarios!(@group paused {
+    waiting_incident_skips_retracted_and_superseded_notices {
+        let app = App::isolated();
+        let subscriber = app.db.create_status_subscriber_from_client("", None, "webhook",
+            "https://example.invalid/status", "192.0.2.2".parse()?)?;
+        for retract in [true, false] {
+            let mut event = crate::db::IncidentInput { title: "Outage".into(), ..Default::default() };
+            let published = app.db.save_incident(None, &event)?.unwrap();
+            let slots = Semaphore::new(0);
+            let mut sent = 0;
+            let pending = dispatch_incident_request(&app, &published, subscriber, &slots, async { sent += 1; });
+            let edit = async {
+                let replacement = if retract {
+                    app.db.delete_incident(published.id).unwrap();
+                    None
+                } else {
+                    event.title = "Recovered".into();
+                    app.db.save_incident(Some(published.id), &event).unwrap()
+                };
+                slots.add_permits(1);
+                replacement
+            };
+            let (_, replacement) = tokio::join!(biased; pending, edit);
+            assert_eq!(sent, 0);
+            if let Some(fresh) = replacement {
+                dispatch_incident_request(&app, &fresh, subscriber, &slots, async { sent += 1; }).await;
+                assert_eq!(sent, 1);
+            }
+        }
+    }
+
     queued_incident_does_not_send_after_unsubscribe_and_new_subscription {
         let app = App::isolated();
         let endpoint = "https://example.invalid/notifications";
         let ip: IpAddr = "192.0.2.2".parse()?;
         let register = || app.db.create_status_subscriber_from_client("", None, "webhook", endpoint, ip);
         let original = register()?;
-        let epoch = app.db.restore_epoch();
+        let published = app.db.save_incident(None, &crate::db::IncidentInput::default())?.unwrap();
         let slots = Semaphore::new(0);
         let mut sent = 0;
-        let pending = dispatch_incident_request(&app, epoch, original, &slots, async { sent += 1; });
+        let pending = dispatch_incident_request(&app, &published, original, &slots, async { sent += 1; });
         let change = async {
             app.db.delete_status_subscriber(original).unwrap();
             let fresh = register().unwrap();
@@ -556,10 +586,11 @@ scenarios!(@group paused {
         let (_, fresh) = tokio::join!(biased; pending, change);
         assert_ne!(original, fresh);
         assert_eq!(sent, 0);
-        dispatch_incident_request(&app, epoch, fresh, &slots, async { sent += 1; }).await;
+        let next = app.db.save_incident(Some(published.id), &crate::db::IncidentInput::default())?.unwrap();
+        dispatch_incident_request(&app, &next, fresh, &slots, async { sent += 1; }).await;
         assert_eq!(sent, 1);
         app.db.bump_restore_epoch();
-        dispatch_incident_request(&app, epoch, fresh, &slots, async { sent += 1; }).await;
+        dispatch_incident_request(&app, &next, fresh, &slots, async { sent += 1; }).await;
         assert_eq!(sent, 1);
     }
 
@@ -841,10 +872,13 @@ pub(crate) async fn deliver(app: Shared, mut inbox: mpsc::Receiver<Note>) {
 }
 
 async fn dispatch_incident_request(
-    hub: &App, epoch: u64, id: i64, slots: &Semaphore, send: impl std::future::Future,
+    hub: &App, publication: &crate::db::PublishedIncident, id: i64, slots: &Semaphore, send: impl std::future::Future,
 ) {
     let Ok(_permit) = slots.acquire().await else { return };
-    match db_blocking(|| hub.db.incident_webhook_active(id, epoch)) {
+    let epoch = publication.epoch;
+    match db_blocking(|| -> anyhow::Result<bool> {
+        Ok(hub.db.incident_webhook_active(id, epoch)? && publication.current(&hub.db)?)
+    }) {
         Ok(true) => {}
         Ok(false) => return,
         Err(err) => {
@@ -856,7 +890,7 @@ async fn dispatch_incident_request(
     let _ = tokio::time::timeout(Duration::from_secs(10), send).await;
 }
 
-pub fn fanout_incident(app: Shared, publication: crate::db::PublishedIncident, event: crate::db::IncidentInput) {
+pub fn fanout_incident(app: Shared, publication: Arc<crate::db::PublishedIncident>, event: crate::db::IncidentInput) {
     const MAX_CONCURRENT: usize = 16;
     static FANOUT_HTTP: Semaphore = Semaphore::const_new(MAX_CONCURRENT);
 
@@ -886,8 +920,9 @@ pub fn fanout_incident(app: Shared, publication: crate::db::PublishedIncident, e
                 if app.db.restore_epoch() != epoch { return; }
                 let req = client.post(url).header(CONTENT_TYPE, "application/json").body(payload.clone());
                 let hub = app.clone();
+                let publication = publication.clone();
                 tasks.spawn(async move {
-                    dispatch_incident_request(&hub, epoch, id, &FANOUT_HTTP, req.send()).await;
+                    dispatch_incident_request(&hub, &publication, id, &FANOUT_HTTP, req.send()).await;
                 });
             }
             while tasks.join_next().await.is_some() {}
@@ -897,7 +932,7 @@ pub fn fanout_incident(app: Shared, publication: crate::db::PublishedIncident, e
             let text = if body.is_empty() { &title } else { &body };
             let summary = format!("[{status}] {text}");
             if let Ok(devices) = publication.devices(&app.db, &page_slug) {
-                crate::webpush::broadcast_to(&app, epoch, devices, &title, &summary, &link).await;
+                crate::webpush::broadcast_to(&app, epoch, devices, &title, &summary, &link, Some(publication)).await;
             }
         }
     });

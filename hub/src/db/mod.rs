@@ -435,6 +435,7 @@ pub(crate) struct Db {
     has_passkeys: AtomicBool,
     push_relay_tasks: RwLock<std::collections::HashSet<i64>>,
     restore_epoch: AtomicU64,
+    pending_incidents: Mutex<HashMap<i64, std::sync::Weak<PublishedIncident>>>,
     reports: ReportJournal,
 }
 
@@ -589,6 +590,7 @@ impl crate::db::Db {
             has_passkeys: has_passkeys.into(),
             push_relay_tasks: push_relay_tasks.into(),
             restore_epoch: AtomicU64::new(0),
+            pending_incidents: Mutex::default(),
             reports: ReportJournal::attach(conn),
         };
         Ok(handle)

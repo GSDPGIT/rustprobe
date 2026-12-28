@@ -231,6 +231,9 @@ async fn send_single_webpush(
     let auth_sec = decode_b64_flexible(&sub.auth)?;
     let body = encrypt_rfc8291_aes128gcm(&ua_pub, &auth_sec, msg.payload.as_bytes())?;
     let auth_hdr = build_vapid_authorization(&msg.key, &sub.endpoint, &msg.from, crate::unix_now())?;
+    if let Some(publication) = &msg.publication {
+        if !publication.current(&app.db)? { bail!("incident was withdrawn or superseded"); }
+    }
     if app.db.restore_epoch() != msg.epoch { bail!("Web Push superseded by restore"); }
 
     let resp = tokio::time::timeout(
@@ -262,6 +265,7 @@ async fn send_single_webpush(
 // Fan-out jobs share the immutable key, sender and encoded payload.
 struct Dispatch {
     epoch: u64,
+    publication: Option<Arc<crate::db::PublishedIncident>>,
     key: Vec<u8>,
     from: String,
     payload: String,
@@ -308,11 +312,12 @@ fn notification_payload(title: &str, body: &str, url: &str) -> String {
 pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str, body: &str, url: &str) -> usize {
     if app.db.restore_epoch() != epoch { return 0; }
     let Ok(subs) = app.db.webpush_subs(scope) else { return 0 };
-    broadcast_to(app, epoch, subs, title, body, url).await
+    broadcast_to(app, epoch, subs, title, body, url, None).await
 }
 
 pub(crate) async fn broadcast_to(
     app: &Shared, epoch: u64, subs: Vec<WebPushSubRow>, title: &str, body: &str, url: &str,
+    publication: Option<Arc<crate::db::PublishedIncident>>,
 ) -> usize {
     if subs.is_empty() || app.db.restore_epoch() != epoch { return 0; }
     let Ok((key, _)) = vapid_keys_at(&app.db, epoch) else { return 0 };
@@ -321,7 +326,7 @@ pub(crate) async fn broadcast_to(
 
     const FANOUT_PARALLELISM: usize = 8;
     static DELIVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let message = Arc::new(Dispatch { epoch, key, from, payload });
+    let message = Arc::new(Dispatch { epoch, key, from, payload, publication });
     let mut sent = 0;
     let mut jobs = tokio::task::JoinSet::new();
     for sub in subs {
