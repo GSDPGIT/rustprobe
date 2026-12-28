@@ -3,6 +3,8 @@ import { bytes, cachedIntl, duration, money } from "../../../web-shared/units.ts
 export { bytes, FOREVER, money } from "../../../web-shared/units.ts"
 
 export const rate = (bps: number): string => `${bytes(bps)}/s`
+export const diskRate = (bps?: number): string =>
+  bps != null && Number.isFinite(bps) && bps >= 0 ? rate(bps) : "—"
 export const uptime = (secs: number) => duration(secs, "admin")
 
 export function displayNames(type: "currency" | "region") {

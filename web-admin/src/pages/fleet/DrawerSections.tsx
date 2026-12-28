@@ -4,7 +4,7 @@ import { Box, CheckCircle2, Copy, Disc, Gauge, HardDrive, MemoryStick, Route, Sh
 import { copy, Segments } from "@/components/FieldKit"
 import type { ContainerInfo, DiskMount, GpuInfo, Node, PveInfo, RouteInfo, ServiceStatus, SmartInfo, UnlockInfo, UpsInfo, ZfsPool } from "@/lib/controlClient"
 import { bytes, uptime } from "@/lib/displayUnits"
-import { capacityPercent, diskListSummary } from "@/lib/fleetHelpers"
+import { capacityPercent, diskListSummary, displayMounts } from "@/lib/fleetHelpers"
 import { InfoCard, levelTextClass, type PillTone, SectionHeader, StatusPill, UsageBar, infoCard } from "./fleetUi"
 
 const CARRIER_ZH: Record<string, string> = { CT: "电信", CU: "联通", CM: "移动", INTL: "国际" }
@@ -171,9 +171,11 @@ export function GpuSection({ gpus }: { gpus?: GpuInfo[] }) {
 }
 
 export function DiskList({ disks, mountCount, totalUsed, totalSize }: { disks?: DiskMount[]; mountCount?: number; totalUsed?: number; totalSize: number }) {
-  const rows = disks?.length ? disks : totalSize > 0 ? [{ mount: "全部分区", fs: "", total: totalSize, used: totalUsed }] : []
+  const mounts = displayMounts(disks)
+  const rows = mounts.rows.length ? mounts.rows : totalSize > 0 ? [{ mount: "全部分区", fs: "", total: totalSize, used: totalUsed }] : []
   const totalText = totalUsed != null && capacityPercent(totalUsed, totalSize) != null ? bytes(totalUsed) : "—"
-  const summary = diskListSummary(disks?.length ?? 0, mountCount)
+  const summary = diskListSummary(mounts.rows.length, mounts.partial ? undefined : mountCount)
+  if (mounts.partial) summary.note = "部分分区明细无效，已隐藏相应条目。"
   const grid = sampleGrid(rows, HardDrive, summary.label, disk => {
     const pct = capacityPercent(disk.used, disk.total)
     return infoCard({ key: `${disk.mount}-${disk.fs}`, className: "py-2" },

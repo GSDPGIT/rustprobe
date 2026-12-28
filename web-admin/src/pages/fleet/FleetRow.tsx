@@ -11,6 +11,7 @@ import { nodeHeading } from "@/components/ScopePickers"
 import { badgeProps } from "@/components/ui/StatusTag"
 import { HintBubble } from "@/components/ui/HintBubble"
 import { type Node, shortAddress, type Source, type UserRole } from "@/lib/fleetClient"
+import { capacityPercent, highestDiskUsage } from "@/lib/fleetHelpers"
 import { bytes, cycleLabel, FOREVER, money, rate, uptime } from "@/lib/displayUnits"
 import { levelTextClass, RowMuteButton } from "@/pages/fleet/fleetUi"
 
@@ -60,13 +61,7 @@ type FleetRowModel = ReturnType<typeof buildRowModel>
 
 const SOURCE_NOTE: Record<Source, string> = { manual: "手动填写", interface: "网卡地址", exit: "hub 看到的出口，不在节点网卡上（NAT 或代理）", connection: "hub 看到的连接地址" }
 
-const usage = (used: number, total: number) => total > 0 ? (used / total) * 100 : 0
-
-function highestDiskUsage(m: NonNullable<Node["metrics"]>) {
-  const root = usage(m.disk_used, m.disk_total)
-  if (root >= 100 || !m.disks?.length) return Math.min(100, root)
-  return Math.min(100, m.disks.reduce((peak, d) => d.total > 0 ? Math.max(peak, usage(d.used, d.total)) : peak, root))
-}
+const rounded = (value?: number) => value == null ? undefined : Math.round(value)
 
 export const quotaToneClass = (n: Node, warnAt: number) =>
   n.traffic_limit <= 0 ? "" : n.month_used >= n.traffic_limit ? "text-over" : n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
@@ -77,7 +72,8 @@ const liveMetrics = (n: Node) => n.online ? n.metrics : undefined
 export function isNodeHighLoad(n: Node, { cpuWarn, memWarn, diskWarn }: FleetThresholds): boolean {
   const m = liveMetrics(n)
   if (!m) return false
-  return m.cpu >= (cpuWarn || 90) || usage(m.mem_used, m.mem_total) >= (memWarn || 90) || highestDiskUsage(m) >= (diskWarn || 90)
+  return m.cpu >= (cpuWarn || 90) || (capacityPercent(m.mem_used, m.mem_total) ?? -1) >= (memWarn || 90) ||
+    (highestDiskUsage(m) ?? -1) >= (diskWarn || 90)
 }
 
 const bucket = <K extends string>(key: K, label: string, match: (n: Node, t: FleetThresholds) => boolean) =>
@@ -119,7 +115,7 @@ export function summarizeFleet(nodes: Node[], t: FleetThresholds) {
 function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetView) {
   const { thresholds: t, totalCount, filtering, access, handlers } = view
   const m = liveMetrics(n)
-  const memCap = m?.mem_total || n.mem_total || 0
+  const memCap = m?.mem_total ?? n.mem_total ?? 0
   const temp = m?.temp && m.temp > 0 ? Math.round(m.temp) : 0
   const muteLeft = (n.mute_until ?? 0) - t.nowSec
   const gpus = m?.gpus ?? []
@@ -145,8 +141,8 @@ function buildRowModel({ node: n, rank, selected }: FleetRowProps, view: FleetVi
     online: n.online, isPublic: n.public, notifyOn: Boolean(n.notify),
     mutedFor: muteLeft > 0 ? uptime(muteLeft) : "",
     offlineFor: !n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 ? uptime(n.last_seen_ago) : "",
-    live: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: m ? Math.round(usage(m.mem_used, memCap)) : 0,
-    diskPct: m ? Math.round(highestDiskUsage(m)) : 0, tempText: temp > 0 ? `${temp}°C` : "",
+    live: Boolean(m), cpuPct: m ? Math.round(m.cpu) : 0, memPct: rounded(capacityPercent(m?.mem_used, memCap)),
+    diskPct: m ? rounded(highestDiskUsage(m)) : undefined, tempText: temp > 0 ? `${temp}°C` : "",
     tempTone: temp >= 85 ? "text-over font-medium" : temp >= 72 ? "text-near" : "", stealWarn: (m?.cpu_steal ?? 0) >= 15,
     gpuTag: gpus.length ? `GPU ${Math.round(gpus.reduce((max, g) => Math.max(max, g.util), -Infinity))}%` : "",
     containerTag: cTotal > 0 ? `${cRun}/${cTotal}` : "", containerWarn: cTotal > 0 && cRun < cTotal, warnings,
@@ -431,7 +427,9 @@ const cells = {
 function metricReading(title: string, label: string, warn = 80, crit = 92) {
   const prefix = <span className="text-muted-foreground">{label}</span>
   const star = <span className="ml-0.5 text-near">*</span>
-  return (pct: number, note?: string) => (
+  return (pct: number | undefined, note?: string) => pct === undefined ? (
+    <span className="text-muted-foreground" title={`${title}暂无数据`}>{prefix}—</span>
+  ) : (
     <span title={note || title}>{prefix}<span className={levelTextClass(pct, warn, crit, true)}>{pct}%</span>{note && star}</span>
   )
 }

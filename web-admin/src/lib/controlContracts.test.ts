@@ -3,7 +3,8 @@ import assert, { withFetch } from "./contractHarness.ts"
 import { readFileSync } from "node:fs"
 import * as client from "./controlClient.ts"
 import { addMonths, bytes, clockSeconds, clockTime, cycleLabel, cycleMonths, estimateMonthlySpend, hubZoneName, rate, utcOffset, zoneOffset } from "./displayUnits.ts"
-import { assignment, capacityPercent, diskListSummary, withArrivals } from "./fleetHelpers.ts"
+import { assignment, capacityPercent, diskListSummary, displayMounts, highestDiskUsage, withArrivals } from "./fleetHelpers.ts"
+import { diskRate } from "./displayUnits.ts"
 import { editNode, prepareNode, switchMeter } from "./nodeDraft.ts"
 import { editProbe, prepareProbe, regionChoices } from "./probeDraft.ts"
 import { encodeQr, qrSvgPath } from "./qr.ts"
@@ -20,6 +21,21 @@ for (const [used, total] of [[undefined, 400], [0, 0], [42, 0], [-1, 50], [NaN, 
 eq(capacityPercent(0, 400), 0)
 eq(capacityPercent(15, 40), 37.5)
 eq(capacityPercent(500, 400), 100)
+const noDiskSample = { disk_used: 0, disk_total: 0 }
+const busyMount = { mount: "/busy", fs: "ext4", used: 97, total: 100 }
+deq(displayMounts(undefined), { rows: [], partial: false })
+deq(displayMounts(JSON.parse('"broken"')), { rows: [], partial: true })
+deq(displayMounts([busyMount, JSON.parse('null'), JSON.parse('{"mount":{}}')]), { rows: [busyMount], partial: true })
+eq(highestDiskUsage(noDiskSample), undefined)
+eq(highestDiskUsage({ disk_used: 0, disk_total: 400 }), 0)
+eq(highestDiskUsage({ ...noDiskSample, disks: [busyMount] }), 97)
+eq(highestDiskUsage({ disk_used: 99, disk_total: 100, disks: [busyMount] }), 99)
+eq(highestDiskUsage({ disk_used: 12, disk_total: 100, disks: [{ ...busyMount, used: NaN }, busyMount] }), 97)
+eq(highestDiskUsage({ ...noDiskSample, disks: [{ ...busyMount, total: 0 }] }), undefined)
+eq(diskRate(0), "0 B/s")
+eq(diskRate(undefined), "—")
+eq(diskRate(-100), "—")
+eq(diskRate(NaN), "—")
 eq(diskListSummary(2).note, "")
 eq(diskListSummary(16, 16).note, "")
 eq(diskListSummary(0).label, "磁盘总量")

@@ -1,12 +1,31 @@
 import { readUrl } from "./textInput.ts"
 import { matrixReport } from "../../../web-shared/latency.ts"
-import { mountCoverage } from "../../../web-shared/storage.ts"
-export { capacityPercent } from "../../../web-shared/storage.ts"
+import { capacityPercent, mountCoverage } from "../../../web-shared/storage.ts"
+export { capacityPercent }
 export { computeNodeHealth as computeAdminNodeHealth } from "../../../web-shared/latency.ts"
 import type * as Contract from "./types.ts"
 
 export const gbOf = (base: number): number => (base === 1000 ? 1000 : 1024) ** 3
 export const GIB = gbOf(1024)
+
+export function displayMounts(disks?: Contract.DiskMount[]) {
+  const rows = Array.isArray(disks) ? disks.filter(d =>
+    typeof d?.mount === "string" && d.mount.length > 0 && typeof d.fs === "string"
+  ) : []
+  return { rows, partial: disks != null && (!Array.isArray(disks) || rows.length !== disks.length) }
+}
+
+export function highestDiskUsage(m: Pick<Contract.Metrics, "disk_total" | "disk_used" | "disks">) {
+  let peak = capacityPercent(m.disk_used, m.disk_total)
+  if (peak === 100 || !Array.isArray(m.disks)) return peak
+  for (const disk of m.disks) {
+    if (!disk) continue
+    const pct = capacityPercent(disk.used, disk.total)
+    if (pct !== undefined && (peak === undefined || pct > peak)) peak = pct
+    if (peak === 100) break
+  }
+  return peak
+}
 
 export function diskListSummary(shown: number, count?: number) {
   if (!shown) return { label: "磁盘总量", note: "" }

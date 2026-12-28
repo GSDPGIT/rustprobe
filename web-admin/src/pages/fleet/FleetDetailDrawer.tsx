@@ -9,7 +9,7 @@ import { CountryBadge } from "@/components/RegionFlag"
 import { nameText } from "@/components/ScopePickers"
 import { chartFrame, chartPanel, TrendChart } from "@/components/TrendChart"
 import { api, fetchLatencyMatrix, normalizePingSeries, reprobeNode, type LatencyMatrixResponse, type MetricPoint, type Node, type NodeMetricsResponse, type PingSeries } from "@/lib/controlClient"
-import { bytes, rate, uptime } from "@/lib/displayUnits"
+import { bytes, diskRate, rate, uptime } from "@/lib/displayUnits"
 import { capacityPercent } from "@/lib/fleetHelpers"
 import { ContainersSection, DiskList, GpuSection, HomelabSection, NodeBadgeSection, RoutesAndUnlocksSection, SecurityPostureSection, ServicesSection, SmartSection, UptimeStrip } from "./DrawerSections"
 import { levelTextClass, StatusPill, UsageBar } from "./fleetUi"
@@ -134,7 +134,7 @@ export function FleetDetailDrawer(p: { nodeId: number; initialNode: Node; nodes:
             m && <span className="tnum text-xs font-medium">进程 {m.procs}</span>
           }>
             <div className="tnum text-xs text-muted-foreground">{m ? `活跃连接：TCP ${m.tcp} · UDP ${m.udp}` : "节点当前离线"}</div>
-            <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${rate(m.disk_read ?? 0)} · 写 ${rate(m.disk_write ?? 0)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
+            <div className="tnum text-[11px] text-muted-foreground">{m && (m.disk_read !== undefined || m.disk_write !== undefined) ? `块设备 IO：读 ${diskRate(m.disk_read)} · 写 ${diskRate(m.disk_write)}` : `上报周期：${node.interval ? `${node.interval} 秒` : "默认"}`}</div>
           </MetricTile></section>
 
         <ServicesSection services={m?.services} />
