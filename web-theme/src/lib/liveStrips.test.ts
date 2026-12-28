@@ -245,6 +245,22 @@ it("rejects ambiguous routing even when other links have valid samples", async (
   stop()
 })
 
+it("does not let invalid clock or expiry data change the status of other links", async () => {
+  const { pending, stop, onChecks } = monitor()
+  const bad = [{ stale: "false" }, { last_push_at: 1e24 }, { last_push_at: "invalid" }, { last_status: null }]
+  pending[0](probes)
+  pending[1]({ checks: [push, ...bad.map((patch, i) => ({ ...push, id: i + 8, ...patch }))] })
+  await vi.advanceTimersByTimeAsync(1)
+  const feed = updateChecks({ rows: [], failed: false }, onChecks.mock.calls[0][0])
+  expect(feed.partial).toBe(4)
+  expect(latestPushReading(feed.rows[0]).text).toBe("18 ms")
+  for (const row of feed.rows.slice(1)) {
+    expect(pushReading(row, true, false).text).toBe("Update failed")
+    expect(formatPushClock(row.last_push_at)).toBe("")
+  }
+  stop()
+})
+
 it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
   const missed = { ...push, refreshState: "failed" as const }
   expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })

@@ -50,6 +50,19 @@ it("keeps a never-reported check but refuses out-of-range chart timestamps", () 
   }
 })
 
+it("does not treat string flags as expiry or client refresh flags as history", () => {
+  for (const stale of ["false", 1, {}, []]) {
+    expect(() => parsePushHistory({ ...data, check: { ...live, stale } }, 3, 168)).toThrow()
+  }
+  const check = { ...live, last_push_at: 5010, last_ping_ms: 3, refreshState: "failed" }
+  const parsed = parsePushHistory({ ...data, check }, 3, 168)
+  expect(latestPushReading(live, parsed.check).text).toBe("3 ms")
+  expect(check.refreshState).toBe("failed")
+  const legacy = { id: 3, last_push_at: 5011, last_status: "ok", last_ping_ms: 0 }
+  expect(parsePushHistory({ ...data, check: legacy }, 3, 168).check).toBe(legacy)
+  expect(() => parsePushHistory({ ...data, check: false }, 3, 168)).toThrow()
+})
+
 it("rejects mismatched links and invalid window statistics", () => {
   for (const change of [{ check: { ...live, id: 9 } }, { hours: 999 }, { samples: [null] },
     { stats: { ...stats, count: 0 } }, { stats: { ...stats, min_ms: -2 } },

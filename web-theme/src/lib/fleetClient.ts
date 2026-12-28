@@ -1,4 +1,4 @@
-import { orderedPushSamples, parsePushHistory, type PushHistory } from "./pushHistory"
+import { orderedPushSamples, parsePushHistory, readPushState, type PushHistory } from "./pushHistory"
 import { orderedTelemetry, validLatency } from "./telemetryBars"
 import { ApiError, responseError } from "../../../web-shared/response.ts"
 export { ApiError }
@@ -256,18 +256,19 @@ function readPublicChecks(raw: unknown) {
   const ids = new Set<number>()
   let invalid = 0
   const rows = checks.map((row): PublicPushCheck => {
-    // Only isolate broken samples after verifying identity and routing.
+    // Only isolate broken readings after verifying identity and routing.
     if (!Number.isSafeInteger(row?.id) || row.id <= 0 || ids.has(row.id) ||
         (row.node_id != null && (!Number.isSafeInteger(row.node_id) || row.node_id < 0)) ||
-        typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string" ||
-        typeof row.last_status !== "string" || !Number.isFinite(row.last_push_at)) throw new Error("链路采样无效")
+        typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string") throw new Error("链路采样无效")
     ids.add(row.id)
     try {
+      const state = readPushState(row)
       const samples = row.samples == null ? [] : orderedPushSamples(row.samples)
-      return samples === row.samples && row.refreshState === undefined ? row : { ...row, samples, refreshState: undefined }
+      return samples === row.samples ? state : { ...state, samples }
     } catch {
       invalid++
-      return { ...row, samples: [], refreshState: "failed", last_push_at: 0, last_ping_ms: null, last_msg: "",
+      return { ...row, samples: [], refreshState: "failed", last_status: "unknown", stale: false,
+        last_push_at: 0, last_ping_ms: null, last_msg: "",
         fail_rate_1h: null, avg_ms_1h: null, p99_ms_1h: null }
     }
   })

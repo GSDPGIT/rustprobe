@@ -14,6 +14,17 @@ export interface PushWindowStats {
 }
 
 type Check = Pick<PublicPushCheck, "id" | "last_push_at" | "last_status" | "stale" | "last_ping_ms" | "refreshState">
+
+// The UI owns refreshState. Older servers may omit stale, but strings
+// such as "false" must not be interpreted as an expired heartbeat.
+export function readPushState<T extends Check>(check: T): T {
+  if ((check.last_push_at !== 0 && pushTimeMs(check.last_push_at) === null) ||
+      typeof check.last_status !== "string" || (check.stale !== undefined && typeof check.stale !== "boolean")) {
+    throw new Error("端到端上报时间或状态无效")
+  }
+  return check.refreshState === undefined ? check : { ...check, refreshState: undefined }
+}
+
 export interface PushHistory {
   samples: PushCheckSample[]
   hours: number
@@ -36,13 +47,13 @@ export function parsePushHistory(raw: unknown, id: number, requested: number): P
   const samples = orderedPushSamples(input, payload.stats != null || payload.chart_count != null)
   const hours = payload.hours ?? requested
   if (!Number.isInteger(hours) || hours <= 0 || hours > requested) throw new Error("端到端采样时间范围不符")
-  const { check, stats, chart_count: chartCount } = payload
+  const { stats, chart_count: chartCount } = payload
   if (chartCount !== undefined && (!Number.isSafeInteger(chartCount) || chartCount < samples.length ||
       !stats || chartCount > stats.count)) throw new Error("端到端图表覆盖数量不符")
-  if (check && (check.id !== id || (check.last_push_at !== 0 && pushTimeMs(check.last_push_at) === null) ||
-      typeof check.last_status !== "string")) {
+  if (payload.check != null && payload.check.id !== id) {
     throw new Error("端到端监控对象与所选链路不符")
   }
+  const check = payload.check == null ? undefined : readPushState(payload.check)
   if (stats) {
     const { count, failures, fail_rate, min_ms, max_ms, avg_ms, p99_ms } = stats
     const failedPoints = samples.filter(row => !row.ok).length
