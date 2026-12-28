@@ -267,6 +267,42 @@ struct Dispatch {
     payload: String,
 }
 
+fn notification_payload(title: &str, body: &str, url: &str) -> String {
+    const BUDGET: usize = 3500;
+    // Count bytes after JSON escaping. Stop as soon as the prefix is full,
+    // without first copying the entire incident into a JSON value.
+    fn clip(text: &str, limit: usize) -> (String, usize) {
+        let mut used = 0;
+        let mut prefix = (0, 0);
+        for (index, ch) in text.char_indices() {
+            used += match ch {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                '\0'..='\u{1f}' => 6,
+                _ => ch.len_utf8(),
+            };
+            if used > limit {
+                return (format!("{}…", &text[..prefix.0]), prefix.1 + '…'.len_utf8());
+            }
+            if used + '…'.len_utf8() <= limit {
+                prefix = (index + ch.len_utf8(), used);
+            }
+        }
+        (text.to_owned(), used)
+    }
+    let ts = crate::unix_now();
+    // Never cut a click target into a different route. Normal callers supply
+    // /admin or a short status page slug.
+    let url = if url.is_empty() || url.len() > 512 { "/" } else { url };
+    let encode = |title: &str, body: &str| json!({ "title": title, "body": body, "url": url, "ts": ts }).to_string();
+    let room = BUDGET - encode("", "").len();
+    let (mut title, mut size) = clip(title, room);
+    if size > room / 2 && (body.len() > room - size || encode(&title, body).len() > BUDGET) {
+        (title, size) = clip(&title, room / 2);
+    }
+    let (body, _) = clip(body, room - size);
+    encode(&title, &body)
+}
+
 /// Fans out a Web Push notification to all subscribers of `scope` (`"admin"` or
 /// a status page `<slug>`).
 pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str, body: &str, url: &str) -> usize {
@@ -275,12 +311,7 @@ pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str,
     if app.db.restore_epoch() != epoch { return 0; }
     let Ok((key, _)) = vapid_keys_at(&app.db, epoch) else { return 0 };
     let from = app.db.get("site_url").unwrap_or_default();
-    let url = if url.is_empty() { "/" } else { url };
-    let encode = |body: &str| json!({ "title": title, "body": body, "url": url, "ts": crate::unix_now() }).to_string();
-    let mut payload = encode(body);
-    if payload.len() > 3500 {
-        payload = encode(&body.chars().take(400).collect::<String>());
-    }
+    let payload = notification_payload(title, body, url);
 
     const FANOUT_PARALLELISM: usize = 8;
     static DELIVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
@@ -541,6 +572,52 @@ Script.complete();
         script,
     )
         .into_response()
+}
+
+#[test]
+fn long_notification_keeps_the_target_and_respects_the_json_budget() {
+    for text in ["服务🟠", "\u{0001}", "\n\t\"\\", "warning"] {
+        let title = text.repeat(1200);
+        let body = format!("事件详情 {}", text.repeat(4000));
+        let payload = notification_payload(&title, &body, "/s/east");
+        assert!(payload.len() <= 3500, "{} bytes", payload.len());
+        let fields: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(fields["url"], "/s/east");
+        for (key, original) in [("title", title), ("body", body)] {
+            let prefix = fields[key].as_str().unwrap().strip_suffix('…').unwrap();
+            assert!(!prefix.is_empty() && original.starts_with(prefix));
+        }
+    }
+}
+
+#[test]
+fn long_ascii_alert_keeps_more_than_the_first_400_characters() {
+    let body = format!("{} unavailable {}", "x".repeat(500), "y".repeat(4000));
+    let data = notification_payload("offline", &body, "/admin");
+    assert!(data.len() <= 3500 && data.contains("unavailable"));
+    let short = notification_payload("标题", "短消息\n\"详情\"", "");
+    let fields: serde_json::Value = serde_json::from_str(&short).unwrap();
+    assert_eq!(fields["title"], "标题");
+    assert_eq!(fields["body"], "短消息\n\"详情\"");
+    assert_eq!(fields["url"], "/");
+}
+
+#[test]
+fn notification_preserves_exact_fit_and_never_splits_the_click_target() {
+    let empty = notification_payload("", "", "/admin");
+    let title = "长".repeat(900);
+    let body = "b".repeat(3500 - empty.len() - title.len());
+    let full = notification_payload(&title, &body, "/admin");
+    assert_eq!(full.len(), 3500);
+    assert!(full.contains(&body) && full.contains(&title));
+    let controls: String = (0..=31).map(char::from).collect();
+    for length in [0, 1, 511, 512, 513, 6000] {
+        let url = "\0".repeat(length);
+        let sent = notification_payload(&controls.repeat(100), &controls.repeat(100), &url);
+        let fields: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert!(sent.len() <= 3500);
+        assert_eq!(fields["url"], if (1..=512).contains(&length) { &url } else { "/" });
+    }
 }
 
 scenarios!(@group check (db = Db::memory()) {
