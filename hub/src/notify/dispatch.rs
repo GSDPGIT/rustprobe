@@ -856,22 +856,15 @@ async fn dispatch_incident_request(
     let _ = tokio::time::timeout(Duration::from_secs(10), send).await;
 }
 
-pub fn fanout_incident(
-    app: Shared,
-    epoch: u64,
-    page_slug: String,
-    title: String,
-    status: String,
-    severity: String,
-    body: String,
-) {
+pub fn fanout_incident(app: Shared, publication: crate::db::PublishedIncident, event: crate::db::IncidentInput) {
     const MAX_CONCURRENT: usize = 16;
     static FANOUT_HTTP: Semaphore = Semaphore::const_new(MAX_CONCURRENT);
 
     tokio::spawn(async move {
+        let epoch = publication.epoch;
         if epoch != app.db.restore_epoch() { return; }
-        let filter = (!page_slug.is_empty()).then_some(page_slug.as_str());
-        if let (Ok(subs), Ok(client)) = (app.db.status_subscribers(filter), crate::egress::public_client()) {
+        let crate::db::IncidentInput { page_slug, title, status, severity, body, .. } = event;
+        if let (Ok(subs), Ok(client)) = (publication.webhooks(&app.db, &page_slug), crate::egress::public_client()) {
             let payload = Bytes::from(json!({
                 "event": "incident",
                 "page_slug": page_slug,
@@ -883,7 +876,6 @@ pub fn fanout_incident(
             }).to_string());
             let urls = subs
                 .into_iter()
-                .filter(|s| s.kind == "webhook")
                 .filter_map(|s| crate::egress::public_https_url(&s.target).map(|url| (s.id, url)))
                 .take(crate::db::Db::MAX_STATUS_SUBSCRIBERS_GLOBAL as usize);
             let mut tasks = tokio::task::JoinSet::new();
@@ -904,8 +896,9 @@ pub fn fanout_incident(
             let link = format!("/s/{page_slug}");
             let text = if body.is_empty() { &title } else { &body };
             let summary = format!("[{status}] {text}");
-            let scope = format!("status:{page_slug}");
-            let _ = crate::webpush::broadcast_scope(&app, epoch, &scope, &title, &summary, &link).await;
+            if let Ok(devices) = publication.devices(&app.db, &page_slug) {
+                crate::webpush::broadcast_to(&app, epoch, devices, &title, &summary, &link).await;
+            }
         }
     });
 }

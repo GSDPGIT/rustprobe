@@ -128,7 +128,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 use crate::{crypto::Keyring, failure_log::Recurring, calendar_zone::Zone};
 
 pub(crate) use schema::put_setting;
-pub(crate) use status::PushClaim;
+pub(crate) use status::{PublishedIncident, PushClaim};
 pub(crate) use fleet::{MuteResult, Sequence};
 pub(crate) use models::{LiveMeters, ReportWrite, defaults, editor_input, deser_string_or_csv, FleetTotals, GitOpsPushCheck, Span, StatusPageRow, TaskSelection, Transfer};
 pub use models::{

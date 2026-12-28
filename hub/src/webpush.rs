@@ -307,8 +307,14 @@ fn notification_payload(title: &str, body: &str, url: &str) -> String {
 /// a status page `<slug>`).
 pub async fn broadcast_scope(app: &Shared, epoch: u64, scope: &str, title: &str, body: &str, url: &str) -> usize {
     if app.db.restore_epoch() != epoch { return 0; }
-    let Some(subs) = app.db.webpush_subs(scope).ok().filter(|rows| !rows.is_empty()) else { return 0 };
-    if app.db.restore_epoch() != epoch { return 0; }
+    let Ok(subs) = app.db.webpush_subs(scope) else { return 0 };
+    broadcast_to(app, epoch, subs, title, body, url).await
+}
+
+pub(crate) async fn broadcast_to(
+    app: &Shared, epoch: u64, subs: Vec<WebPushSubRow>, title: &str, body: &str, url: &str,
+) -> usize {
+    if subs.is_empty() || app.db.restore_epoch() != epoch { return 0; }
     let Ok((key, _)) = vapid_keys_at(&app.db, epoch) else { return 0 };
     let from = app.db.get("site_url").unwrap_or_default();
     let payload = notification_payload(title, body, url);

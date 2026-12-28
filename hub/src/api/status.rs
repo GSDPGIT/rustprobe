@@ -233,50 +233,24 @@ pub(crate) fn validate_status_page(mut raw: StatusPageInput) -> Result<StatusPag
     Ok(raw)
 }
 
-// Both resources share the response contract. Validate once and never
-// publish an incident on a failed insert or a missing update target.
-macro_rules! publication {
-    ($label:literal, $key:literal,
-     list $list:ident => $query:ident,
-     delete $delete:ident => $remove:ident,
-     save $save:ident($body:ty) => $validate:ident, $create:ident, $update:ident
-     $(, after |$app:ident, $event:ident, $epoch:ident| $notify:expr)?) => {
-        pub async fn $list(Admin(app): Admin) -> Response {
-            reply::field($key, app.db.$query())
-        }
-
-        pub async fn $delete((Admin(app), Path(id)): AdminPath) -> Response {
-            super::changed(app.db.$remove(id), Some(concat!($label, "不存在")))
-        }
-
-        pub async fn $save(
-            (Admin(app), target): AdminEdit,
-            request: super::BodyResult<$body>,
-        ) -> ApiResult {
-            let payload = reply::input(request, concat!($label, "参数格式不对"))?;
-            let input = $validate(payload).map_err(bad)?;
-            $(let $epoch = app.db.restore_epoch();)?
-            let id = match target {
-                Some(Path(id)) => {
-                    let saved = app.db.$update(id, &input).map_err(fail)?;
-                    saved.then_some(id).ok_or_else(|| super::guard::missing(Some(concat!($label, "不存在"))))?
-                }
-                None => app.db.$create(&input).map_err(fail)?,
-            };
-            $(
-                let ($app, $event) = (app, input);
-                $notify;
-            )?
-            Ok(super::saved(id))
-        }
-    };
+pub async fn admin_list_status_pages(Admin(app): Admin) -> Response {
+    reply::field("pages", app.db.status_pages())
 }
 
-publication! {
-    "状态页", "pages",
-    list admin_list_status_pages => status_pages,
-    delete admin_delete_status_page => delete_status_page,
-    save admin_save_status_page(StatusPageInput) => validate_status_page, create_status_page, update_status_page
+pub async fn admin_delete_status_page((Admin(app), Path(id)): AdminPath) -> Response {
+    super::changed(app.db.delete_status_page(id), Some("状态页不存在"))
+}
+
+pub async fn admin_save_status_page(
+    (Admin(app), target): AdminEdit, request: super::BodyResult<StatusPageInput>,
+) -> ApiResult {
+    let input = validate_status_page(reply::input(request, "状态页参数格式不对")?).map_err(bad)?;
+    let id = match target {
+        Some(Path(id)) => app.db.update_status_page(id, &input).map_err(fail)?
+            .then_some(id).ok_or_else(|| super::guard::missing(Some("状态页不存在")))?,
+        None => app.db.create_status_page(&input).map_err(fail)?,
+    };
+    Ok(super::saved(id))
 }
 
 fn validate_incident(mut raw: IncidentInput) -> Result<IncidentInput, &'static str> {
@@ -318,14 +292,23 @@ fn validate_incident(mut raw: IncidentInput) -> Result<IncidentInput, &'static s
     Ok(raw)
 }
 
-publication! {
-    "事件", "incidents",
-    list admin_list_incidents => incidents,
-    delete admin_delete_incident => delete_incident,
-    save admin_save_incident(IncidentInput) => validate_incident, create_incident, update_incident,
-    after |app, event, epoch| crate::notify::fanout_incident(
-        app, epoch, event.page_slug, event.title, event.status, event.severity, event.body,
-    )
+pub async fn admin_list_incidents(Admin(app): Admin) -> Response {
+    reply::field("incidents", app.db.incidents())
+}
+
+pub async fn admin_delete_incident((Admin(app), Path(id)): AdminPath) -> Response {
+    super::changed(app.db.delete_incident(id), Some("事件不存在"))
+}
+
+pub async fn admin_save_incident(
+    (Admin(app), target): AdminEdit, request: super::BodyResult<IncidentInput>,
+) -> ApiResult {
+    let event = validate_incident(reply::input(request, "事件参数格式不对")?).map_err(bad)?;
+    let publication = app.db.save_incident(target.map(|Path(id)| id), &event).map_err(fail)?
+        .ok_or_else(|| super::guard::missing(Some("事件不存在")))?;
+    let id = publication.id;
+    crate::notify::fanout_incident(app, publication, event);
+    Ok(super::saved(id))
 }
 
 input_models! {

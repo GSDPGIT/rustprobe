@@ -45,6 +45,31 @@ fn subscription_limit(
     validate!(total < cap, "{message}")
 }
 
+// Bound both recipient lists at commit, before either asynchronous channel
+// starts. IDs increase on registration and rotation even within one second.
+pub(crate) struct PublishedIncident {
+    pub id: i64,
+    pub epoch: u64,
+    last_webhook: i64,
+    last_push: i64,
+}
+
+impl PublishedIncident {
+    pub(crate) fn webhooks(&self, db: &Db, slug: &str) -> Result<Vec<StatusSubscriberRow>> {
+        let mut rows = db.status_subscribers((!slug.is_empty()).then_some(slug))?;
+        if db.restore_epoch() != self.epoch { return Ok(Vec::new()); }
+        rows.retain(|row| row.kind == "webhook" && row.id <= self.last_webhook);
+        Ok(rows)
+    }
+
+    pub(crate) fn devices(&self, db: &Db, slug: &str) -> Result<Vec<WebPushSubRow>> {
+        let mut rows = db.webpush_subs(&format!("status:{slug}"))?;
+        if db.restore_epoch() != self.epoch { return Ok(Vec::new()); }
+        rows.retain(|row| row.id <= self.last_push);
+        Ok(rows)
+    }
+}
+
 impl IncidentInput {
     // Missing node IDs preserve associations on update; an explicit empty list clears them.
     fn persist(&self, db: &Connection, sql: &str, id: i64) -> Result<bool> {
@@ -150,29 +175,38 @@ impl Db {
         }
     }
 
-    pub(crate) fn create_incident(&self, input: &IncidentInput) -> Result<i64> {
-        self.create_record("incident", |tx| {
-            let count = super::table_size(tx, "incident")?;
-            if count >= Self::MAX_INCIDENTS {
-                apply_sql(
-                    tx,
-                    "DELETE FROM incident WHERE id NOT IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
-                    [Self::MAX_INCIDENTS - 1],
-                )?;
-            }
-            let id = next_id(tx, "incident")?;
-            let sql = "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at)
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, ''), ?8, ?8, CASE WHEN ?9 THEN ?8 ELSE 0 END)";
-            input.persist(tx, sql, id).map(|_| id)
+    pub(crate) fn save_incident(&self, target: Option<i64>, input: &IncidentInput) -> Result<Option<PublishedIncident>> {
+        self.with_tx(TransactionBehavior::Immediate, |tx| {
+            let id = if let Some(id) = target {
+                let sql = "UPDATE incident SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
+                           node_ids = COALESCE(?7, node_ids), updated_at = ?8,
+                           resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
+                           WHERE id = ?1";
+                if !input.persist(&tx, sql, id)? { return Ok(None); }
+                id
+            } else {
+                if super::table_size(&tx, "incident")? >= Self::MAX_INCIDENTS {
+                    apply_sql(
+                        &tx,
+                        "DELETE FROM incident WHERE id NOT IN (SELECT id FROM incident ORDER BY id DESC LIMIT ?1)",
+                        [Self::MAX_INCIDENTS - 1],
+                    )?;
+                }
+                let id = next_id(&tx, "incident")?;
+                let sql = "INSERT INTO incident (id, title, body, severity, status, page_slug, node_ids, created_at, updated_at, resolved_at)
+                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, ''), ?8, ?8, CASE WHEN ?9 THEN ?8 ELSE 0 END)";
+                input.persist(&tx, sql, id)?;
+                id
+            };
+            let publication = Some(PublishedIncident {
+                id, epoch: self.restore_epoch(),
+                last_webhook: super::schema::issued(&tx, "status_subscriber")?,
+                last_push: super::schema::issued(&tx, "webpush_subscription")?,
+            });
+            if target.is_some() { return commit_value(tx, publication); }
+            self.commit_issued(tx, "incident", id)?;
+            Ok(publication)
         })
-    }
-
-    pub(crate) fn update_incident(&self, id: i64, input: &IncidentInput) -> Result<bool> {
-        let sql = "UPDATE incident SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
-                   node_ids = COALESCE(?7, node_ids), updated_at = ?8,
-                   resolved_at = CASE WHEN ?9 AND resolved_at = 0 THEN ?8 WHEN NOT ?9 THEN 0 ELSE resolved_at END
-                   WHERE id = ?1";
-        input.persist(&self.conn(), sql, id)
     }
 
     delete_by_id!(delete_incident, incident);
@@ -388,6 +422,47 @@ impl Db {
         apply_changed(&conn, "DELETE FROM webpush_subscription WHERE id = ?1", [id])
     }
 }
+
+#[cfg(test)]
+storage_case!(queued_incident_keeps_its_publication_audience, |db| {
+    db.create_status_page(&StatusPageInput { slug: "east".into(), title: "East".into(), ..Default::default() })?;
+    let hook = |path| db.insert_status_subscriber("east", "webhook", &format!("https://example.invalid/{path}"), "");
+    let push = |path| db.register_push(PushClaim {
+        scope: "status:east", endpoint: &format!("https://push.invalid/{path}"), auth: "proof", session: None,
+    }, "key", None);
+    let first = (hook("original")?, push("original")?);
+    let event = IncidentInput { title: "Notice".into(), page_slug: "east".into(), ..Default::default() };
+    let queued = db.save_incident(None, &event)?.unwrap();
+    // Registrations can complete before the worker starts or during slow webhook delivery.
+    hook("late")?;
+    push("late")?;
+    let hooks = queued.webhooks(&db, "east")?;
+    let devices = queued.devices(&db, "east")?;
+    assert_eq!((hooks.len(), devices.len()), (1, 1));
+    assert_eq!((hooks[0].id, devices[0].id), first);
+    let update = db.save_incident(Some(queued.id), &event)?.unwrap();
+    assert_eq!(update.webhooks(&db, "east")?.len(), 2);
+    assert_eq!(update.devices(&db, "east")?.len(), 2);
+    db.bump_restore_epoch();
+    assert!(update.webhooks(&db, "east")?.is_empty());
+    assert!(update.devices(&db, "east")?.is_empty());
+});
+
+#[cfg(test)]
+storage_case!(replacement_page_cannot_receive_a_pending_push, |db| {
+    let page = StatusPageInput { slug: "east".into(), title: "East".into(), ..Default::default() };
+    let original = db.create_status_page(&page)?;
+    let watch = || db.register_push(PushClaim {
+        scope: "status:east", endpoint: "https://push.invalid/demo", auth: "proof", session: None,
+    }, "key", None);
+    let initial = watch()?;
+    let event = IncidentInput { title: "Notice".into(), page_slug: "east".into(), ..Default::default() };
+    let queued = db.save_incident(None, &event)?.unwrap();
+    db.delete_status_page(original)?;
+    db.create_status_page(&page)?;
+    assert_ne!(initial, watch()?);
+    assert!(queued.devices(&db, "east")?.is_empty());
+});
 
 #[cfg(test)]
 storage_case!(status_page_rename_and_delete_purge_scoped_subscriptions, |db| {
