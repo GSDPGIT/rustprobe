@@ -120,6 +120,8 @@ export const EN_DICT: I18nDict = {
   spMatrixTitle: "Multi-Region Reachability & Latency Matrix (24h)",
   spLoadFailed: "Failed to load status page: ",
   spRetryLoad: "Retry",
+  viewLoadFailed: "Could not load this view. If retrying fails, refresh the page.",
+  dismissNotice: "Dismiss",
   spRefreshTitle: "Refresh status now",
   spRssTitle: "Subscribe to RSS 2.0 Feed",
   spSslSection: "HTTPS / SSL Reachability & Certificates",

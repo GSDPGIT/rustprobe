@@ -120,6 +120,8 @@ export const JA_DICT: I18nDict = {
   spMatrixTitle: "マルチリージョン疎通・遅延マトリクス (24h)",
   spLoadFailed: "ステータスページを読み込めませんでした：",
   spRetryLoad: "再試行",
+  viewLoadFailed: "読み込みに失敗しました。再試行しても失敗する場合はページを更新してください。",
+  dismissNotice: "閉じる",
   spRefreshTitle: "最新データに更新",
   spRssTitle: "RSS 2.0 フィードを購読",
   spSslSection: "HTTPS / SSL 疎通・証明書監視",

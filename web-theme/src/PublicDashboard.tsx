@@ -9,6 +9,7 @@ import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
 import { densityOf, TelemetryCard, useCardWindow, type Density } from "@/components/TelemetryCard"
 import { FleetOverview } from "@/components/FleetOverview"
+import { WidgetFailure } from "@/components/WidgetFailure"
 import { cn } from "@/lib/classNames"
 import { nextFleetSort, sortFleet, countryDisplayName, expiresIn, fetchLiveRates, normalizeRegionCode, useLiveRates, type FleetSort } from "@/lib/readings"
 import { isDemoShowcaseHost, localizeDemoNodes } from "@/lib/demoPreviewNodes"
@@ -131,7 +132,7 @@ export const App = () => {
   const [hideDemoPill, setHideDemoPill] = useState(false)
   const [themePref, setThemePref, isDark] = useThemePreference()
   const [slug, nodeId, openNode, detailSelection, setDetailSelection] = useDashboardRoute()
-  const [StatusView] = useStatus(!!slug)
+  const [StatusView, warmStatus, statusFailed] = useStatus(!!slug)
   const [{ me, meErr }, updateViewer] = useState({ me: null as MeResponse | null, meErr: "" })
   const [cfg, setCfg] = useState<ThemeConfig | null>(null)
 
@@ -168,8 +169,8 @@ export const App = () => {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [shareNode, setShareNode] = useState<Node | null | undefined>(undefined)
 
-  const [DetailView, warmDetail] = useNodeDetail(nodeId !== null)
-  const [ShareView, warmShare] = useShare()
+  const [DetailView, warmDetail, detailFailed] = useNodeDetail(nodeId !== null)
+  const [ShareView, warmShare, shareFailed] = useShare()
 
   const { openFromList, goHome } = useFleetReturn(nodeId, openNode)
   const openShare = useCallback((target: Node | null) => {
@@ -206,8 +207,8 @@ export const App = () => {
     value === "grid" || value === "compact" || value === "table" || value === "matrix" || value === "map" ? value : null,
   )
   const view: ViewMode = savedView ?? cfg?.default_view ?? "grid"
-  const [MapView, warmMap] = useMapView(view === "map")
-  const [SecondaryView, warmViews] = useSecondary(view !== "map" && view !== "grid")
+  const [MapView, warmMap, mapFailed] = useMapView(view === "map")
+  const [SecondaryView, warmViews, viewsFailed] = useSecondary(view !== "map" && view !== "grid")
   const warmExtra = useCallback(() => { warmViews(); warmMap() }, [warmViews, warmMap])
 
   const hoverOn = cfg ? hasAnyHoverSection(cfg) : false
@@ -301,7 +302,7 @@ export const App = () => {
 
   if (slug) return StatusView
     ? <StatusView key={slug} slug={slug} themePref={themePref} onThemeChange={setThemePref} />
-    : pendingView(t("spLoading"))
+    : pendingView(t("spLoading"), statusFailed ? t("viewLoadFailed") : "", warmStatus)
   if (!me) return pendingView(t("connecting"), meErr, fetchMe)
   if (privatePage) return null
 
@@ -351,6 +352,7 @@ export const App = () => {
           {stripWarning && <p role="status" className="text-xs text-warn">{stripWarning}</p>}
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><Skeleton height="h-20" /><Skeleton height="h-80" /></Stack>
+              : current && detailFailed ? <WidgetFailure retry={warmDetail} />
               : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} selection={detailSelection} onSelectionChange={setDetailSelection} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)
               : <EmptyPanel size="large">{t("nodeNotFound")}<Action onClick={() => openNode(null)} className="ml-2 text-brand underline">{t("backToFleet")}</Action></EmptyPanel>
           ) : !nodes || !cfg ? (
@@ -363,6 +365,7 @@ export const App = () => {
               {!ordered.length ? <EmptyPanel size="large">{t("noNodes")}</EmptyPanel>
                 : !visibleNodes.length ? <EmptyPanel>{t("noMatch")}<Action onClick={() => { setQuery(""); setStFilter("all"); setGrp(null); setReg(null) }} className="ml-2 text-brand underline">{t("resetFilter")}</Action></EmptyPanel>
                 : view === "grid" ? gridBody()
+                : (view === "map" ? mapFailed : viewsFailed) ? <WidgetFailure retry={view === "map" ? warmMap : warmViews} />
                 : view === "map" ? (MapView ? <MapView nodes={visibleNodes} onOpen={openNode} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-96" />)
                 : SecondaryView ? <SecondaryView mode={view} nodes={visibleNodes} sortBy={sortBy} sortAsc={asc} onSortByChange={chooseSort} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} onOpen={view === "matrix" ? openNode : openFromList} onShare={openShare} onWarmDetail={warmDetail} /> : <Skeleton height="h-64" />}
             </>
@@ -370,6 +373,11 @@ export const App = () => {
         <SiteFooter />
       </Flow>
       {demoMode && !hideDemoPill && <DemoBannerPill onClose={() => setHideDemoPill(true)} />}
+      {shareNode !== undefined && shareFailed && (
+        <Box className="fixed inset-x-4 bottom-4 z-50 mx-auto max-w-md shadow-lg">
+          <WidgetFailure retry={warmShare} dismiss={() => setShareNode(undefined)} />
+        </Box>
+      )}
       <SkinDrawerPanel open={drawerOpen} setOpen={setDrawerOpen} activeLayout={activeLayout} defaultLayout={defaultLayout} isDark={isDark} isCustom={isCustom || density !== "standard"}
         density={density} onDensity={chooseDensity} onSelectLayout={pickLayout} onReset={resetStyle} />
       {hoveredNode && hover.HoverComp && hover.preview && cfg && <hover.HoverComp key={hoveredNode.id} node={hoveredNode} layout={hover.preview.layout} hoverConfig={cfg} targetCurrency={cfg.target_currency} popoverRef={hover.popoverElRef} onEnter={hover.onPopoverEnter} onLeave={hover.onPopoverLeave} onClose={hover.dismiss} onOpenDetail={openFromList} />}

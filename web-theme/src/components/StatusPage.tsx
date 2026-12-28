@@ -11,6 +11,7 @@ import { Meter, nodeUptime } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
 import { liveMetrics, bytes, capacityPercent, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
+import { WidgetFailure } from "@/components/WidgetFailure"
 
 const summaryText = (content: string) => <p className="tnum text-xs text-muted-foreground">{content}</p>
 
@@ -192,7 +193,7 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
   const [logoFailed, setLogoFailed] = useState(false)
   const [exportedKind, setExportedKind] = useState<"png" | "csv" | "">("")
   const [subscription, setSubscription] = useState<StatusPageData["page"] | null>(null)
-  const [SubModal, warmSubscription] = useSubscription()
+  const [SubModal, warmSubscription, subscriptionFailed] = useSubscription()
 
   const [{ data, err, loading, lastSuccess }, fetchStatus] = usePolling(15_000, async () => {
     const response = await api<StatusPageData>(`/status-pages/${encodeURIComponent(slug)}`, 0)
@@ -273,7 +274,11 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
             <Refresh title={t("spRefreshTitle")} loading={loading} onClick={() => fetchStatus()} />
             <ThemeSwitch value={themePref} onChange={onThemeChange} />
           </Flow>
-        </Flow></header>
+        </Flow>
+        {subscription?.slug === canonicalSlug && subscriptionFailed && canSubscribe && (
+          <WidgetFailure retry={openSubscribe} dismiss={() => setSubscription(null)} />
+        )}
+      </header>
 
       <main className="mx-auto max-w-[1120px] space-y-5 px-4 pt-5 sm:px-6">
         {err && !data ? (

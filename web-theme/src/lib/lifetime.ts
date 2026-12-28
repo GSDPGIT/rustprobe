@@ -15,14 +15,28 @@ export function observeSize(box: Element | null, onResize: () => void) {
 
 // Cache the module, not component state. Each consumer can also warm it on intent.
 export function lazyWidget<T>(load: () => Promise<{ default: T }>) {
-  let request: Promise<T> | undefined
+  const state = observable<{ widget: T | null; failed: boolean }>({ widget: null, failed: false })
+  let pending = false
+  // Keep successful imports shared, but release a failed attempt. One
+  // explicit retry updates every mounted consumer, including expanded rows.
+  async function warm() {
+    if (pending || state.current().widget !== null) return
+    pending = true
+    if (state.current().failed) state.publish({ widget: null, failed: false })
+    let widget: T | null
+    try {
+      widget = (await load()).default ?? null
+    } catch {
+      widget = null
+    } finally {
+      pending = false
+    }
+    state.publish({ widget, failed: widget === null })
+  }
   return function useWidget(visible = false) {
-    const [widget, setWidget] = useState<T | null>(null)
-    const warm = useCallback(() => {
-      void (request ??= load().then(module => module.default)).then(view => setWidget(() => view))
-    }, [setWidget])
-    useEffect(() => { if (visible) warm() }, [visible, warm])
-    return [widget, warm] as const
+    const { widget, failed } = state.useSnapshot()
+    useEffect(() => { if (visible) void warm() }, [visible])
+    return [widget, warm, failed] as const
   }
 }
 
