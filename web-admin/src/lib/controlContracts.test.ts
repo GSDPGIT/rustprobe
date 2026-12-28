@@ -588,7 +588,7 @@ await withFetch(async mock => {
   const writes: { url: string; method: string; body: Record<string, unknown> }[] = []
   const captureStatusWrite: typeof fetch = async (url, init) => {
     if (!init?.method) return jsonRes({ status_pages: [{ id: 7, groups: "one,two" }] })
-    writes.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body)) })
+    writes.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body ?? "{}")) })
     return new Response(null, { status: 204 })
   }
   mock(captureStatusWrite)
@@ -607,7 +607,7 @@ await withFetch(async mock => {
   deq(writes[1].body.node_ids, [])
   const incident = {
     id: 42, page_slug: "vip", severity: "warning", status: "investigating",
-    node_ids: [5], title: "Incident", body: "Observing", created_at: 12,
+    node_ids: [5], title: "Incident", body: "Observing", created_at: 12, revision: "a".repeat(64),
   } as const
   mock(async () => jsonRes({ incidents: [incident] }))
   const event = (await client.incidents.list())[0]
@@ -616,11 +616,21 @@ await withFetch(async mock => {
   eq(writes[2].url, "/api/admin/incidents/42")
   eq(writes[2].body.status, "resolved")
   eq(writes[2].body.base_page_slug, "vip")
+  eq(writes[2].body.base_revision, incident.revision)
   await client.saveIncident({}, { ...event, page_id: 7 })
   eq(writes[3].body.page_id, 7)
   ok(!("base_page_slug" in writes[3].body))
+  ok(!("base_revision" in writes[3].body))
   deq(writes[2].body.node_ids, [5])
   ok(!("created_at" in writes[2].body))
+  await client.incidents.remove(event)
+  eq(writes[4].method, "DELETE")
+  eq(writes[4].url, `/api/admin/incidents/42?revision=${incident.revision}`)
+  for (const revision of ["", undefined, "stale"]) {
+    await assert.rejects(() => client.saveIncident({ ...event, revision }, event), /公告版本/)
+    await assert.rejects(() => client.incidents.remove({ ...event, revision }), /公告版本/)
+  }
+  eq(writes.length, 5)
 
   eq(client.computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
   ok(client.computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)

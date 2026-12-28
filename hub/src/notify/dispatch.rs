@@ -549,7 +549,7 @@ scenarios!(@group paused {
             let pending = dispatch_incident_request(&app, &published, subscriber, &slots, async { sent += 1; });
             let edit = async {
                 let replacement = if retract {
-                    app.db.delete_incident(published.id).unwrap();
+                    app.db.delete_incident(published.id, None).unwrap();
                     None
                 } else {
                     event.title = "Recovered".into();

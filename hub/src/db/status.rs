@@ -62,6 +62,21 @@ pub(crate) struct PublishedIncident {
     last_push: i64,
 }
 
+impl IncidentRow {
+    // updated_at alone cannot detect simultaneous edits within one second.
+    pub(crate) fn revision(&self) -> Result<String> {
+        Ok(super::schema::sha256_hex(&serde_json::to_string(self)?))
+    }
+
+    fn reviewed(conn: &Connection, id: i64, expected: Option<&str>) -> Result<Option<Self>> {
+        let row = read_optional(conn, Self::BY_ID, [id], Self::decode)?;
+        if let (Some(item), Some(revision)) = (&row, expected) {
+            require!(item.revision()? == revision, "公告已被修改，请保留草稿并刷新后重新核对");
+        }
+        Ok(row)
+    }
+}
+
 impl PublishedIncident {
     // A revision may be replaced and then reverted within a single second.
     // The in-flight publication identifies that particular commit. The row
@@ -216,11 +231,11 @@ impl Db {
                 check_page(&tx, &input.page_slug, input.page_id)?;
             }
             let id = if let Some(id) = target {
-                let Some(previous) = read_optional(&tx, "SELECT page_slug FROM incident WHERE id = ?1",
-                    [id], |row| row.get::<_, String>(0))? else { return Ok(None) };
+                let Some(previous) = IncidentRow::reviewed(&tx, id, input.base_revision.as_deref())?
+                    else { return Ok(None) };
                 let matches = match &input.base_page_slug {
-                    Some(base) => *base == previous,
-                    None => !previous.starts_with("archived:"),
+                    Some(base) => *base == previous.page_slug,
+                    None => !previous.page_slug.starts_with("archived:"),
                 };
                 require!(matches, "公告展示范围已变化，请刷新后重新核对");
                 let sql = "UPDATE incident SET title = ?2, body = ?3, severity = ?4, status = ?5, page_slug = ?6,
@@ -258,7 +273,12 @@ impl Db {
         })
     }
 
-    delete_by_id!(delete_incident, incident);
+    pub(crate) fn delete_incident(&self, id: i64, expected: Option<&str>) -> Result<bool> {
+        self.immediate(|tx| {
+            if IncidentRow::reviewed(tx, id, expected)?.is_none() { return Ok(false); }
+            apply_changed(tx, "DELETE FROM incident WHERE id = ?1", [id])
+        })
+    }
 
     pub(crate) fn status_subscribers(&self, page_slug: Option<&str>) -> Result<Vec<StatusSubscriberRow>> {
         let reader = self.reader();
@@ -546,6 +566,31 @@ storage_case!(registration_cannot_revive_a_removed_page, |db| {
 });
 
 #[cfg(test)]
+storage_case!(older_incident_editor_must_not_resolve_newer_content, |db| {
+    let input = IncidentInput { title: "Outage".into(), ..Default::default() };
+    let id = db.save_incident(None, &input)?.unwrap().id;
+    let old = db.incidents()?.pop().unwrap();
+    let revision = old.revision()?;
+    let stale: IncidentInput = serde_json::from_value(json!({
+        "title": "Outage", "status": "resolved", "base_revision": revision
+    }))?;
+    let update = IncidentInput { title: "Network isolated".into(), ..Default::default() };
+    let published = db.save_incident(Some(id), &update)?.unwrap();
+    db.conn().execute("UPDATE incident SET updated_at = ?1 WHERE id = ?2", (old.updated_at, id))?;
+    assert!(db.save_incident(Some(id), &stale).is_err());
+    assert!(db.delete_incident(id, Some(&revision)).is_err());
+    assert_eq!(db.incidents()?[0].title, "Network isolated");
+    assert!(published.current(&db)?);
+    let mut review = stale;
+    review.base_revision = Some(db.incidents()?[0].revision()?);
+    assert!(db.save_incident(Some(id), &review)?.is_some());
+    assert!(!published.current(&db)?);
+    let latest = db.incidents()?[0].revision()?;
+    assert!(db.delete_incident(id, Some(&latest))?);
+    assert!(!db.delete_incident(id, Some(&latest))?);
+});
+
+#[cfg(test)]
 storage_case!(failed_incident_edit_keeps_pending_notification_current, |db| {
     let input = IncidentInput { title: "Offline".into(), ..Default::default() };
     let published = db.save_incident(None, &input)?.unwrap();
@@ -578,7 +623,7 @@ storage_case!(old_push_batch_cannot_outlive_a_same_second_update, |db| {
     assert!(second.devices(&db, "east")?.is_empty());
     assert_eq!(other.devices(&db, "east")?.len(), 1);
     assert_eq!(latest.devices(&db, "east")?.len(), 1);
-    db.delete_incident(first.id)?;
+    db.delete_incident(first.id, None)?;
     assert!(latest.devices(&db, "east")?.is_empty());
 });
 

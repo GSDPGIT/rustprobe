@@ -257,20 +257,38 @@ scenarios! {
 
         incident_node_scope_distinguishes_omission_and_clear {
             let mut id = None;
+            let mut previous = None;
             for (payload, expected) in [
                 (json!({"title":"Investigate", "node_ids":[3, 7]}), vec![3, 7]),
                 (json!({"title":"Edited"}), vec![3, 7]),
                 (json!({"title":"Retargeted", "node_ids":[5]}), vec![5]),
                 (json!({"title":"Cleared", "node_ids":[]}), vec![]),
             ] {
-                let body = Json(serde_json::from_value(payload)?);
+                let mut edit = payload;
+                if let Some(revision) = &previous { edit["base_revision"] = json!(revision); }
+                let body = Json(serde_json::from_value(edit)?);
                 let res = admin_save_incident((Admin(app.clone()), id.map(Path)), Ok(body)).await.into_response();
                 assert_eq!(res.status(), StatusCode::OK, "incident {id:?}");
                 let incidents = app.db.incidents()?;
                 assert_eq!(incidents.len(), 1);
                 assert_eq!(incidents[0].node_ids, expected);
                 id = Some(incidents[0].id);
+                let listed = response_json(admin_list_incidents(Admin(app.clone())).await, 65536).await?;
+                let current = &listed["incidents"][0];
+                assert_eq!(current["revision"], incidents[0].revision()?);
+                assert_eq!(current["title"], incidents[0].title);
+                assert!(serde_json::to_value(&incidents[0])?.get("revision").is_none());
+                if let Some(revision) = previous {
+                    let request = Query(status::IncidentReview { revision: Some(revision) });
+                    let refused = admin_delete_incident((Admin(app.clone()), Path(incidents[0].id)), request).await;
+                    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+                }
+                previous = Some(incidents[0].revision()?);
             }
+            let request = Query(status::IncidentReview { revision: previous });
+            let removed = admin_delete_incident((Admin(app.clone()), Path(id.unwrap())), request).await;
+            assert!(removed.status().is_success());
+            assert!(app.db.incidents()?.is_empty());
         }
 
         regression_failed_settings_rollback_cache_and_database {

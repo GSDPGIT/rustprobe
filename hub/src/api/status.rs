@@ -293,11 +293,25 @@ fn validate_incident(mut raw: IncidentInput) -> Result<IncidentInput, &'static s
 }
 
 pub async fn admin_list_incidents(Admin(app): Admin) -> Response {
-    reply::field("incidents", app.db.incidents())
+    #[derive(Serialize)]
+    struct EditableIncident {
+        #[serde(flatten)]
+        item: IncidentRow,
+        revision: String,
+    }
+    let rows = app.db.incidents().and_then(|items| items.into_iter()
+        .map(|item| Ok(EditableIncident { revision: item.revision()?, item }))
+        .collect::<anyhow::Result<Vec<_>>>());
+    reply::field("incidents", rows)
 }
 
-pub async fn admin_delete_incident((Admin(app), Path(id)): AdminPath) -> Response {
-    super::changed(app.db.delete_incident(id), Some("事件不存在"))
+#[derive(Deserialize)]
+pub(crate) struct IncidentReview {
+    pub revision: Option<String>,
+}
+
+pub async fn admin_delete_incident((Admin(app), Path(id)): AdminPath, Query(review): Query<IncidentReview>) -> Response {
+    super::changed(app.db.delete_incident(id, review.revision.as_deref()), Some("事件不存在"))
 }
 
 pub async fn admin_save_incident(

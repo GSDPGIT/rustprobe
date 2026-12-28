@@ -102,6 +102,6 @@ export default function StatusPages({ site }: { site: string }) {
     pageDraft && <StatusPageModal {...pageDraft} nodes={nodes} />,
     pageToDelete && <ConfirmDialog title={`删除分身状态页「${pageToDelete.title}」？`} description={`公开路径 /s/${pageToDelete.slug} 与订阅将失效。该页专属公告会归档，重新使用同一路径也不会自动公开。节点不受影响。`} confirmLabel="删除状态页" busy={busy} onClose={() => setPageToDelete(null)} onConfirm={() => void runAction(async () => { await statusPages.remove(pageToDelete.id); setPageToDelete(null) }, `已删除状态页 /s/${pageToDelete.slug}`)} />,
     incidentDraft && <IncidentModal {...incidentDraft} pages={pages ?? []} />,
-    incidentToDelete && <ConfirmDialog title={`删除公告「${incidentToDelete.title}」？`} description="该条故障/维护时间轴记录将从状态页与 RSS 中永久移除。" confirmLabel="确认删除" busy={busy} onClose={() => setIncidentToDelete(null)} onConfirm={() => void runAction(async () => { await incidentApi.remove(incidentToDelete.id); setIncidentToDelete(null) }, "已删除公告记录")} />,
+    incidentToDelete && <ConfirmDialog title={`删除公告「${incidentToDelete.title}」？`} description="该条故障/维护时间轴记录将从状态页与 RSS 中永久移除。" confirmLabel="确认删除" busy={busy} onClose={() => setIncidentToDelete(null)} onConfirm={() => void runAction(async () => { await incidentApi.remove(incidentToDelete); setIncidentToDelete(null) }, "已删除公告记录")} />,
   )
 }

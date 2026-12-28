@@ -552,6 +552,7 @@ editor_input! {
             page_slug: String,
             page_id: Option<i64>,
             base_page_slug: Option<String>,
+            base_revision: Option<String>,
             node_ids: Option<Vec<i64>> [deserialize_with = "deser_id_list"],
         }
     }
@@ -848,6 +849,7 @@ editor_input! {
 read_model! {
     #[derive(Serialize, PartialEq, Eq)]
     IncidentRow from incident (row) {
+        BY_ID: "WHERE id = ?1",
         RECENT: "ORDER BY created_at DESC, id DESC",
         PAGE: "WHERE page_slug = '' OR page_slug = ?1 ORDER BY created_at DESC, id DESC LIMIT 50",
         PUBLIC: "WHERE page_slug = '' AND (status <> 'resolved' OR resolved_at >= ?1)
