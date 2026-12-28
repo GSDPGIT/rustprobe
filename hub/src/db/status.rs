@@ -62,6 +62,12 @@ pub(crate) struct PublishedIncident {
     last_push: i64,
 }
 
+impl StatusPageRow {
+    pub(crate) fn revision(&self) -> Result<String> {
+        Ok(super::schema::sha256_hex(&serde_json::to_string(self)?))
+    }
+}
+
 impl IncidentRow {
     // updated_at alone cannot detect simultaneous edits within one second.
     pub(crate) fn revision(&self) -> Result<String> {
@@ -172,7 +178,8 @@ impl Db {
     pub(crate) fn update_status_page_in(tx: &Connection, id: i64, input: &StatusPageInput) -> Result<bool> {
         let node_csv = input.node_ids.as_deref().map(format_id_csv);
         let domain = input.custom_domain.trim().to_ascii_lowercase();
-        let Some(prev_slug) = Self::page_slug(tx, id)? else { return Ok(false) };
+        let Some(prev_slug) = Self::reviewed_page_slug(tx, id, input.base_revision.as_deref())?
+            else { return Ok(false) };
         Self::ensure_domain_available(tx, &domain, Some(id))?;
         let changed = unique_write(
             tx,
@@ -190,13 +197,17 @@ impl Db {
         Ok(changed)
     }
 
-    fn page_slug(conn: &Connection, id: i64) -> Result<Option<String>> {
-        read_optional(conn, "SELECT slug FROM status_page WHERE id = ?1", [id], |r| r.get(0))
+    fn reviewed_page_slug(conn: &Connection, id: i64, expected: Option<&str>) -> Result<Option<String>> {
+        let page = read_optional(conn, StatusPageRow::BY_ID, [id], StatusPageRow::decode)?;
+        if let (Some(row), Some(revision)) = (&page, expected) {
+            require!(row.revision()? == revision, "状态页设置已变化，请保留草稿并刷新后重新核对");
+        }
+        Ok(page.map(|row| row.slug))
     }
 
-    pub(crate) fn delete_status_page(&self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_status_page(&self, id: i64, expected: Option<&str>) -> Result<bool> {
         self.immediate(|tx| {
-            let Some(slug) = Self::page_slug(tx, id)? else { return Ok(false) };
+            let Some(slug) = Self::reviewed_page_slug(tx, id, expected)? else { return Ok(false) };
             Self::archive_incidents(tx, &slug)?;
             Self::purge_status_subscriptions(tx, &slug)?;
             apply_changed(tx, "DELETE FROM status_page WHERE id = ?1", [id])
@@ -496,6 +507,29 @@ impl Db {
 }
 
 #[cfg(test)]
+storage_case!(old_status_page_editor_cannot_republish_hidden_hardware, |db| {
+    let mut page = StatusPageInput {
+        slug: "team".into(), title: "Status".into(), show_hardware: true, ..Default::default()
+    };
+    let id = db.create_status_page(&page)?;
+    let before = db.status_pages()?.pop().unwrap();
+    let revision = before.revision()?;
+    let stale: StatusPageInput = serde_json::from_value(json!({
+        "slug":"moved", "title":"Edited", "show_hardware":true, "base_revision":revision
+    }))?;
+    page.show_hardware = false;
+    db.update_status_page(id, &page)?;
+    assert!(db.update_status_page(id, &stale).is_err());
+    assert!(db.delete_status_page(id, Some(&revision)).is_err());
+    assert!(!db.status_page_by_slug("team")?.unwrap().show_hardware);
+    page.base_revision = Some(db.status_pages()?[0].revision()?);
+    page.title = "New status".into();
+    assert!(db.update_status_page(id, &page)?);
+    let current = db.status_pages()?[0].revision()?;
+    assert!(db.delete_status_page(id, Some(&current))?);
+});
+
+#[cfg(test)]
 storage_case!(page_rename_moves_incidents_without_leaking_them_to_a_reused_slug, |db| {
     let page = |slug: &str| StatusPageInput { slug: slug.into(), title: "Status".into(), ..Default::default() };
     let id = db.create_status_page(&page("east"))?;
@@ -514,7 +548,7 @@ storage_case!(deleting_a_page_retains_private_history_without_republishing_it, |
     let id = db.create_status_page(&page)?;
     db.save_incident(None, &IncidentInput { title: "Global".into(), ..Default::default() })?;
     db.save_incident(None, &IncidentInput { title: "Scoped".into(), page_slug: "east".into(), ..Default::default() })?;
-    db.delete_status_page(id)?;
+    db.delete_status_page(id, None)?;
     db.create_status_page(&page)?;
     assert_eq!(db.incidents()?.len(), 2);
     let feed = db.public_incidents(Some("east"), 0)?;
@@ -537,7 +571,7 @@ storage_case!(stale_page_choices_cannot_publish_incidents, |db| {
     let page = StatusPageInput { slug: "east".into(), title: "Status".into(), ..Default::default() };
     let id = db.create_status_page(&page)?;
     let event: IncidentInput = serde_json::from_value(json!({"title":"Draft", "page_slug":"east", "page_id":id}))?;
-    db.delete_status_page(id)?;
+    db.delete_status_page(id, None)?;
     assert!(db.save_incident(None, &event).is_err());
     db.create_status_page(&page)?;
     assert!(db.save_incident(None, &event).is_err());
@@ -548,7 +582,7 @@ storage_case!(stale_page_choices_cannot_publish_incidents, |db| {
 storage_case!(registration_cannot_revive_a_removed_page, |db| {
     let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..Default::default() };
     let id = db.create_status_page(&page)?;
-    db.delete_status_page(id)?;
+    db.delete_status_page(id, None)?;
     let saved = db.insert_status_subscriber("edge", Some(id), "webhook", "https://hooks.invalid/a", "");
     assert!(saved.is_err());
     assert!(db.status_subscribers(None)?.is_empty());
@@ -662,7 +696,7 @@ storage_case!(replacement_page_cannot_receive_a_pending_push, |db| {
     let initial = watch()?;
     let event = IncidentInput { title: "Notice".into(), page_slug: "east".into(), ..Default::default() };
     let queued = db.save_incident(None, &event)?.unwrap();
-    db.delete_status_page(original)?;
+    db.delete_status_page(original, None)?;
     db.create_status_page(&page)?;
     assert_ne!(initial, watch()?);
     assert!(queued.devices(&db, "east")?.is_empty());

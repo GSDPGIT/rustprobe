@@ -50,37 +50,46 @@ type PageFields = Pick<Contract.StatusPageItem, "slug" | "title" | "subtitle" | 
 }
 type Announcement = Pick<Contract.IncidentItem, "page_slug" | "title" | "severity" | "status" | "body"> & { page_id?: number }
 
-export const statusPages = crudApi<Contract.StatusPageItem, PageFields & Pick<Contract.StatusPageItem, "groups" | "nodes">>(
+const pageRecords = crudApi<Contract.StatusPageItem, PageFields & Pick<Contract.StatusPageItem, "groups" | "nodes">>(
   "/admin/status-pages", "pages", "status_pages",
 )
 const incidentRecords = crudApi<Contract.IncidentItem, Announcement & Pick<Contract.IncidentItem, "node_ids">>(
   "/admin/incidents", "incidents",
 )
 
-function incidentRevision(item: Partial<Contract.IncidentItem>) {
-  if (!item.revision || !/^[a-f0-9]{64}$/.test(item.revision)) throw Error("公告版本缺失，请确认 Hub 已更新并刷新列表")
+function reviewedVersion(item: { revision?: string }, label: string) {
+  if (typeof item.revision !== "string" || !/^[a-f0-9]{64}$/.test(item.revision)) throw Error(`${label}版本缺失，请确认 Hub 已更新并刷新列表`)
   return item.revision
+}
+
+export const statusPages = {
+  list: pageRecords.list,
+  async remove(item: Contract.StatusPageItem) {
+    await api(`/admin/status-pages/${item.id}?revision=${reviewedVersion(item, "状态页")}`, { method: "DELETE" })
+  },
 }
 
 export const incidents = {
   list: incidentRecords.list,
   async remove(item: Contract.IncidentItem) {
-    await api(`/admin/incidents/${item.id}?revision=${incidentRevision(item)}`, { method: "DELETE" })
+    await api(`/admin/incidents/${item.id}?revision=${reviewedVersion(item, "公告")}`, { method: "DELETE" })
   },
 }
 
 // Both endpoints replace the record. Retain targeting not exposed by the form.
-export async function saveStatusPage({ id, groups }: Partial<Contract.StatusPageItem>, fields: PageFields) {
-  const payload = { ...fields, groups, nodes: fields.node_ids }
-  if (id === undefined) await statusPages.create(payload)
-  else await statusPages.update(id, payload)
+export async function saveStatusPage(initial: Partial<Contract.StatusPageItem>, fields: PageFields) {
+  const { id, groups } = initial
+  const base_revision = id === undefined ? undefined : reviewedVersion(initial, "状态页")
+  const payload = { ...fields, groups, nodes: fields.node_ids, base_revision }
+  if (id === undefined) await pageRecords.create(payload)
+  else await pageRecords.update(id, payload)
 }
 
 export async function saveIncident(initial: Partial<Contract.IncidentItem>, fields: Announcement) {
   const { id, node_ids } = initial
   const { page_slug, page_id, title, severity, status, body } = fields
   const base_page_slug = id === undefined ? undefined : initial.page_slug
-  const base_revision = id === undefined ? undefined : incidentRevision(initial)
+  const base_revision = id === undefined ? undefined : reviewedVersion(initial, "公告")
   const payload = { page_slug, page_id, base_page_slug, base_revision, title, severity, status, body, node_ids }
   if (id === undefined) await incidentRecords.create(payload)
   else await incidentRecords.update(id, payload)

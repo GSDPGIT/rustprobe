@@ -223,17 +223,29 @@ scenarios! {
                 "slug": "demo", "title": "Before", "groups": "one", "node_ids": []
             })).await?;
             let before = page_count(&app).await?;
+            let listing = admin_list_status_pages(Admin(app.clone())).await;
+            assert_eq!(listing.headers()[header::CACHE_CONTROL], "no-store");
+            let pages = response_json(listing, 65536).await?;
+            assert_eq!(pages["pages"][0]["revision"], page.revision()?);
             let updated = save_page(&app, Some(page.id), json!({
+                "base_revision": pages["pages"][0]["revision"],
                 "slug": "demo", "title": "After", "subtitle": "", "logo_url": "", "custom_domain": "",
                 "node_ids": [], "nodes": [], "show_hardware": false, "show_matrix": true
             })).await?;
             let after = page_count(&app).await?;
             assert_eq!((before, after), (1, 1));
             assert_eq!(updated.groups, "one");
+            let stale = Query(status::StatusReview { revision: Some(page.revision()?) });
+            let refused = admin_delete_status_page((Admin(app.clone()), Path(page.id)), stale).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
             save_page(&app, Some(page.id), json!({
                 "slug": "demo", "title": "All public", "groups": [], "node_ids": []
             })).await?;
             assert_eq!(page_count(&app).await?, 2);
+            let current = app.db.status_page_by_slug("demo")?.unwrap();
+            let reviewed = Query(status::StatusReview { revision: Some(current.revision()?) });
+            let removed = admin_delete_status_page((Admin(app.clone()), Path(page.id)), reviewed).await;
+            assert!(removed.status().is_success());
         }
 
         custom_host_keeps_the_public_projection_and_cors {
@@ -273,19 +285,21 @@ scenarios! {
                 assert_eq!(incidents.len(), 1);
                 assert_eq!(incidents[0].node_ids, expected);
                 id = Some(incidents[0].id);
-                let listed = response_json(admin_list_incidents(Admin(app.clone())).await, 65536).await?;
+                let listing = admin_list_incidents(Admin(app.clone())).await;
+                assert_eq!(listing.headers()[header::CACHE_CONTROL], "no-store");
+                let listed = response_json(listing, 65536).await?;
                 let current = &listed["incidents"][0];
                 assert_eq!(current["revision"], incidents[0].revision()?);
                 assert_eq!(current["title"], incidents[0].title);
                 assert!(serde_json::to_value(&incidents[0])?.get("revision").is_none());
                 if let Some(revision) = previous {
-                    let request = Query(status::IncidentReview { revision: Some(revision) });
+                    let request = Query(status::StatusReview { revision: Some(revision) });
                     let refused = admin_delete_incident((Admin(app.clone()), Path(incidents[0].id)), request).await;
                     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
                 }
                 previous = Some(incidents[0].revision()?);
             }
-            let request = Query(status::IncidentReview { revision: previous });
+            let request = Query(status::StatusReview { revision: previous });
             let removed = admin_delete_incident((Admin(app.clone()), Path(id.unwrap())), request).await;
             assert!(removed.status().is_success());
             assert!(app.db.incidents()?.is_empty());
@@ -390,7 +404,7 @@ scenarios! {
         delayed_webhook_cannot_join_a_replacement_page {
             let page = StatusPageInput { slug: "edge".into(), title: "Edge".into(), ..Default::default() };
             let old = app.db.create_status_page(&page)?;
-            app.db.delete_status_page(old)?;
+            app.db.delete_status_page(old, None)?;
             app.db.create_status_page(&page)?;
             let peer = ConnectInfo(SocketAddr::from(([192, 0, 2, 12], 40000)));
             let request = serde_json::from_value(json!({

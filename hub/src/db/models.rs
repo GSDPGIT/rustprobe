@@ -778,6 +778,7 @@ pub struct AlertLogInput<'a> {
 
 read_model! {
     exposed StatusPageRow from status_page (row) {
+        BY_ID: "WHERE id = ?1",
         ORDERED: "ORDER BY id",
         BY_SLUG: "WHERE slug = ?1",
         BY_DOMAIN: "WHERE custom_domain = ?1 LIMIT 1",
@@ -837,6 +838,7 @@ editor_input! {
             subtitle: String,
             logo_url: String,
             custom_domain: String,
+            base_revision: Option<String>,
             groups: Option<String> [deserialize_with = "provided_groups"],
             node_ids: Option<Vec<i64>> [deserialize_with = "deser_id_list"],
             show_hardware: bool,

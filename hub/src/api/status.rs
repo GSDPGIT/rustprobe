@@ -233,12 +233,32 @@ pub(crate) fn validate_status_page(mut raw: StatusPageInput) -> Result<StatusPag
     Ok(raw)
 }
 
-pub async fn admin_list_status_pages(Admin(app): Admin) -> Response {
-    reply::field("pages", app.db.status_pages())
+#[derive(Deserialize)]
+pub(crate) struct StatusReview {
+    pub revision: Option<String>,
 }
 
-pub async fn admin_delete_status_page((Admin(app), Path(id)): AdminPath) -> Response {
-    super::changed(app.db.delete_status_page(id), Some("状态页不存在"))
+// Keep the editor's comparison token out of public and feed projections.
+#[derive(Serialize)]
+struct Editable<T> {
+    #[serde(flatten)]
+    item: T,
+    revision: String,
+}
+
+fn reviewed_rows<T>(items: anyhow::Result<Vec<T>>, revision: fn(&T) -> anyhow::Result<String>)
+    -> anyhow::Result<Vec<Editable<T>>>
+{
+    items?.into_iter().map(|item| Ok(Editable { revision: revision(&item)?, item })).collect()
+}
+
+pub async fn admin_list_status_pages(Admin(app): Admin) -> Response {
+    let rows = reviewed_rows(app.db.status_pages(), StatusPageRow::revision);
+    ([(header::CACHE_CONTROL, "no-store")], reply::field("pages", rows)).into_response()
+}
+
+pub async fn admin_delete_status_page((Admin(app), Path(id)): AdminPath, Query(review): Query<StatusReview>) -> Response {
+    super::changed(app.db.delete_status_page(id, review.revision.as_deref()), Some("状态页不存在"))
 }
 
 pub async fn admin_save_status_page(
@@ -293,24 +313,11 @@ fn validate_incident(mut raw: IncidentInput) -> Result<IncidentInput, &'static s
 }
 
 pub async fn admin_list_incidents(Admin(app): Admin) -> Response {
-    #[derive(Serialize)]
-    struct EditableIncident {
-        #[serde(flatten)]
-        item: IncidentRow,
-        revision: String,
-    }
-    let rows = app.db.incidents().and_then(|items| items.into_iter()
-        .map(|item| Ok(EditableIncident { revision: item.revision()?, item }))
-        .collect::<anyhow::Result<Vec<_>>>());
-    reply::field("incidents", rows)
+    let rows = reviewed_rows(app.db.incidents(), IncidentRow::revision);
+    ([(header::CACHE_CONTROL, "no-store")], reply::field("incidents", rows)).into_response()
 }
 
-#[derive(Deserialize)]
-pub(crate) struct IncidentReview {
-    pub revision: Option<String>,
-}
-
-pub async fn admin_delete_incident((Admin(app), Path(id)): AdminPath, Query(review): Query<IncidentReview>) -> Response {
+pub async fn admin_delete_incident((Admin(app), Path(id)): AdminPath, Query(review): Query<StatusReview>) -> Response {
     super::changed(app.db.delete_incident(id, review.revision.as_deref()), Some("事件不存在"))
 }
 

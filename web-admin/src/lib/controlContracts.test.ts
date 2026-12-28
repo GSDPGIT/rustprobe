@@ -587,7 +587,7 @@ await withFetch(async mock => {
 
   const writes: { url: string; method: string; body: Record<string, unknown> }[] = []
   const captureStatusWrite: typeof fetch = async (url, init) => {
-    if (!init?.method) return jsonRes({ status_pages: [{ id: 7, groups: "one,two" }] })
+    if (!init?.method) return jsonRes({ status_pages: [{ id: 7, groups: "one,two", revision: "b".repeat(64) }] })
     writes.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body ?? "{}")) })
     return new Response(null, { status: 204 })
   }
@@ -601,7 +601,7 @@ await withFetch(async mock => {
   await client.saveStatusPage({}, { ...fields, node_ids: [] })
   deq(writes[0], {
     url: "/api/admin/status-pages/7", method: "PUT",
-    body: { ...fields, groups: "one,two", nodes: [5, 9] },
+    body: { ...fields, groups: "one,two", nodes: [5, 9], base_revision: "b".repeat(64) },
   })
   eq(writes[1].method, "POST")
   deq(writes[1].body.node_ids, [])
@@ -631,6 +631,13 @@ await withFetch(async mock => {
     await assert.rejects(() => client.incidents.remove({ ...event, revision }), /公告版本/)
   }
   eq(writes.length, 5)
+  ok(!("base_revision" in writes[1].body))
+  await client.statusPages.remove(page)
+  eq(writes[5].method, "DELETE")
+  eq(writes[5].url, `/api/admin/status-pages/7?revision=${page.revision}`)
+  await assert.rejects(() => client.saveStatusPage({ id: 7 }, fields), /状态页版本/)
+  await assert.rejects(() => client.statusPages.remove({ ...page, revision: "" }), /状态页版本/)
+  eq(writes.length, 6)
 
   eq(client.computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
   ok(client.computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)
