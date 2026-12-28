@@ -165,8 +165,17 @@ export function peekNodeHistory(
   series: "all" | "metrics" | "ping" = "all",
   points = 480,
 ): HistoryResponse | null {
-  const hit = historyStore.get(historyCacheKey(nodeId, hours, series, points))
-  return hit && Date.now() - hit.at < HISTORY_TTL_MS ? hit.data : null
+  const key = historyCacheKey(nodeId, hours, series, points)
+  const hit = historyStore.get(key)
+  if (!hit) return null
+  const age = Date.now() - hit.at
+  if (age < 0 || age >= HISTORY_TTL_MS) {
+    historyStore.delete(key)
+    return null
+  }
+  // A hover can mount in the middle of a manual refresh. Let its reader
+  // join that request, keeping the old entry only as a fallback on error.
+  return historyPending.has(key) ? null : hit.data
 }
 
 export async function fetchNodeHistory(
