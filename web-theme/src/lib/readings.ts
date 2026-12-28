@@ -4,7 +4,9 @@ import type { TargetCurrency } from "@/lib/appearanceSchema"
 
 import { bytes as formatBytes, cachedIntl, duration } from "../../../web-shared/units.ts"
 export { FOREVER, money, pair } from "../../../web-shared/units.ts"
-export { capacityPercent, mountCoverage } from "../../../web-shared/storage.ts"
+import { capacityPercent } from "../../../web-shared/storage.ts"
+export { capacityPercent }
+export { mountCoverage } from "../../../web-shared/storage.ts"
 
 const DAY_MS = 86_400_000
 
@@ -44,7 +46,7 @@ export function nextFleetSort(current: FleetSort, sortBy: FleetOrder): FleetSort
   return { sortBy, asc }
 }
 
-function sortScore(node: Node, field: FleetOrder, currency: TargetCurrency): number {
+function sortScore(node: Node, field: FleetOrder, currency: TargetCurrency): number | undefined {
   const m = liveMetrics(node)
   switch (field) {
     case "expiry": return expiresIn(node) ?? 999999
@@ -52,8 +54,8 @@ function sortScore(node: Node, field: FleetOrder, currency: TargetCurrency): num
     case "load": return m?.load[0] ?? -1
     case "speed": return m ? m.net_rx + m.net_tx : -1
     case "cpu": return m?.cpu ?? -1
-    case "mem": return m ? percent(m.mem_used, m.mem_total) : -1
-    case "disk": return m ? percent(m.disk_used, m.disk_total) : -1
+    case "mem": return m ? capacityPercent(m.mem_used, m.mem_total) : undefined
+    case "disk": return m ? capacityPercent(m.disk_used, m.disk_total) : undefined
     case "traffic": return node.traffic_limit > 0 ? percent(monthUsage(node), node.traffic_limit) : monthUsage(node) / 1e12
     case "sla": return node.sla_30d ?? -1
     case "value": return remainingValue(node, currency) ?? -1
@@ -66,7 +68,11 @@ export function sortFleet(nodes: Node[], field: FleetOrder, direction: number, c
   if (field === "default") return nodes
   if (field === "name") return [...nodes].sort((a, b) => a.name.localeCompare(b.name, "zh-CN") * direction)
   return nodes.map(node => ({ node, score: sortScore(node, field, currency) }))
-    .sort((a, b) => (a.score - b.score) * direction)
+    .sort((a, b) => {
+      if (a.score === undefined) return b.score === undefined ? 0 : 1
+      if (b.score === undefined) return -1
+      return (a.score - b.score) * direction
+    })
     .map(entry => entry.node)
 }
 

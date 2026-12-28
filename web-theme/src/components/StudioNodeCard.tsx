@@ -7,7 +7,7 @@ import type { FocusProbeItem, Node, PublicPushCheck } from "@/lib/fleetClient"
 import type { ProbePlaceholderConfig, TargetCurrency } from "@/lib/appearanceSchema"
 import type { StudioSkinDef } from "@/lib/studioSkins"
 import { CountryFlag, EdgeTelemetryPills, RemarkPills, RouteUnlockPills, TempBadge, WorkloadBadges } from "@/components/NodeSignals"
-import { baseOf, compactBytes, cycleShort, deployed, distroShort, expiresIn, isInMaintenance, money, monthUsage, muteRemainingText, percent, rate, remainingValue, shortMoney, trafficResetCountdown, uptime } from "@/lib/readings"
+import { baseOf, capacityPercent, compactBytes, cycleShort, deployed, distroShort, expiresIn, isInMaintenance, money, monthUsage, muteRemainingText, percent, rate, remainingValue, shortMoney, trafficResetCountdown, uptime } from "@/lib/readings"
 import { IconShare } from "@/components/Glyphs"
 import { useI18n } from "@/lib/i18n"
 import { buildSlaSamples, latencyGradientFor, normalizeLatencySamples, slaBarStyle, type TelemetryBarSample as Sample } from "@/lib/telemetryBars"
@@ -172,7 +172,9 @@ export const StudioNodeCard = memo(function StudioNodeCard(p: Card) {
   const base = baseOf(node), mUsed = monthUsage(node)
   const dimCls = down ? "opacity-35 blur-[2px]" : ""
 
-  const cpu = m ? m.cpu : null, mem = m ? percent(m.mem_used, m.mem_total) : null, disk = m ? percent(m.disk_used, m.disk_total) : null
+  const cpu = m ? m.cpu : null
+  const mem = capacityPercent(m?.mem_used, m?.mem_total ?? 0) ?? null
+  const disk = capacityPercent(m?.disk_used, m?.disk_total ?? 0) ?? null
   const tPct = node.traffic_limit > 0 ? percent(mUsed, node.traffic_limit) : null
   const remPct = node.traffic_limit > 0 && tPct !== null ? clampPct(100 - tPct) : cpu !== null ? clampPct(100 - cpu) : null
 

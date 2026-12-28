@@ -78,15 +78,17 @@ export default function NodeDetail(p: { node: Node; historyDays: number; showBil
       </Stack>
 
       <Stack {...summaryCell}>
-        {summaryTitle(IconServer, t("memCard"), <span className="tnum font-medium text-foreground">{bytes(node.mem_total)}</span>)}
-        <Meter label="物理内存 (含缓存双段)" pct={m ? percent(m.mem_used, m.mem_total) : null} secondaryPct={m?.mem_cached ? percent(m.mem_cached, m.mem_total) : null} foot={m ? `已用 ${bytes(m.mem_used)}${m.mem_cached ? ` · 缓存 ${bytes(m.mem_cached)}` : ""}` : bytes(node.mem_total)} />
+        {summaryTitle(IconServer, t("memCard"), <span className="tnum font-medium text-foreground">{node.mem_total > 0 ? bytes(node.mem_total) : "—"}</span>)}
+        <Meter label="物理内存 (含缓存双段)" pct={capacityPercent(m?.mem_used, m?.mem_total ?? 0) ?? null}
+          secondaryPct={capacityPercent(m?.mem_cached, m?.mem_total ?? 0) ?? null}
+          foot={m ? `已用 ${bytes(m.mem_used)}${m.mem_cached ? ` · 缓存 ${bytes(m.mem_cached)}` : ""}` : node.mem_total > 0 ? bytes(node.mem_total) : "—"} />
         <Stack space={2} className="border-t border-border/60 pt-2.5">
           <Meter label="Swap 交换分区" pct={node.swap_total > 0 && m ? percent(m.swap_used, m.swap_total) : null} empty={node.swap_total > 0 ? "—" : "未启用"} foot={node.swap_total > 0 ? (m ? pair(m.swap_used, node.swap_total) : bytes(node.swap_total)) : "0 B"} />
         </Stack>
       </Stack>
 
       <Stack {...summaryCell}>
-        {summaryTitle(IconHardDrive, t("diskCard"), <span className="tnum font-medium text-foreground">{bytes(node.disk_total)}</span>)}
+        {summaryTitle(IconHardDrive, t("diskCard"), <span className="tnum font-medium text-foreground">{node.disk_total > 0 ? bytes(node.disk_total) : "—"}</span>)}
         <Tiles className="tnum rounded-lg bg-muted/50 px-2.5 py-1.5 text-[11px]">
           <div><span className="text-muted-foreground">读速率 </span><span className="font-semibold text-foreground">{diskRate(m?.disk_read)}</span></div>
           <div><span className="text-muted-foreground">写速率 </span><span className="font-semibold text-foreground">{diskRate(m?.disk_write)}</span></div>

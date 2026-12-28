@@ -279,7 +279,7 @@ const regionNode = (
     <Flow wrap split className="mt-1.5 text-[11px] text-muted-foreground">
       <Flow wrap gap={1.5} className="tnum">
         <span>CPU {metrics ? `${metrics.cpu.toFixed(0)}%` : "—"}</span>
-        <span>MEM {metrics ? `${percent(metrics.mem_used, metrics.mem_total).toFixed(0)}%` : "—"}</span>
+        <span>MEM {metrics && metrics.mem_total > 0 ? `${percent(metrics.mem_used, metrics.mem_total).toFixed(0)}%` : "—"}</span>
         {compactSignals(node)}
       </Flow>
       <Flow gap={1.5} className="tnum font-medium text-foreground">{linkRates(metrics)}</Flow>

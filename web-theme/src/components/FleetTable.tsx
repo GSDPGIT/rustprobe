@@ -141,7 +141,7 @@ function ExpandedFleetDrawer({ node, showBilling, targetCurrency, isEn, isJa, on
 
   const specCells: { label: string; value: string }[] = [
     { label: pick("CPU: ", "CPU：", "CPU 遥测："), value: live ? `${live.cpu.toFixed(1)}%${live.cpu_steal !== undefined ? ` · Steal ${live.cpu_steal.toFixed(1)}%` : ""}${live.cpu_iowait !== undefined ? ` · IOwait ${live.cpu_iowait.toFixed(1)}%` : ""}` : "—" },
-    { label: pick("Memory: ", "メモリ：", "内存 / 缓存："), value: live ? `${pair(live.mem_used, live.mem_total)}${live.mem_cached ? ` (${isEn ? "cache" : "缓存"} ${bytes(live.mem_cached)})` : ""}` : bytes(node.mem_total) },
+    { label: pick("Memory: ", "メモリ：", "内存 / 缓存："), value: live && live.mem_total > 0 ? `${pair(live.mem_used, live.mem_total)}${live.mem_cached ? ` (${isEn ? "cache" : "缓存"} ${bytes(live.mem_cached)})` : ""}` : node.mem_total > 0 ? bytes(node.mem_total) : "—" },
     live && (live.disk_read !== undefined || live.disk_write !== undefined)
       ? { label: pick("Disk I/O: ", "ディスク I/O：", "磁盘读写："), value: `R ${diskRate(live.disk_read)} · W ${diskRate(live.disk_write)}` }
       : { label: pick("Storage: ", "ディスク容量：", "存储空间："), value: live && live.disk_total > 0 ? pair(live.disk_used, live.disk_total) : node.disk_total > 0 ? bytes(node.disk_total) : "—" },

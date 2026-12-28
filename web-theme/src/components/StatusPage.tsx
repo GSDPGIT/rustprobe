@@ -9,7 +9,7 @@ import { nodeHeading, EdgeTelemetryPills, ThemeSwitch, LangSwitcher, RemarkPills
 import { IconAlert, IconArrowDown, IconArrowUp, IconBell, IconCheck, IconDownload, IconLock, IconRss, IconShield, OsIcon } from "@/components/Glyphs"
 import { Meter, nodeUptime } from "@/components/UsageGauge"
 import { cn } from "@/lib/classNames"
-import { liveMetrics, bytes, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair, percent } from "@/lib/readings"
+import { liveMetrics, bytes, capacityPercent, compactRate, cpuName, deployed, distroShort, escapeCsvCell, isInMaintenance, pair } from "@/lib/readings"
 import { useI18n } from "@/lib/i18n"
 
 const summaryText = (content: string) => <p className="tnum text-xs text-muted-foreground">{content}</p>
@@ -403,8 +403,8 @@ export default function StatusPage({ slug, themePref, onThemeChange }: { slug: s
                     showHw && m && (
                       <Tiles columns={3} gap={3} className="pt-1 sm:max-w-lg">
                         <Meter label="CPU" pct={m.cpu} foot={`Load ${m.load[0].toFixed(2)}`} />
-                        <Meter label="内存" pct={percent(m.mem_used, m.mem_total)} foot={pair(m.mem_used, m.mem_total)} />
-                        <Meter label="存储" pct={percent(m.disk_used, m.disk_total)} foot={pair(m.disk_used, m.disk_total)} />
+                        <Meter label="内存" pct={capacityPercent(m.mem_used, m.mem_total) ?? null} foot={m.mem_total > 0 ? pair(m.mem_used, m.mem_total) : "—"} />
+                        <Meter label="存储" pct={capacityPercent(m.disk_used, m.disk_total) ?? null} foot={m.disk_total > 0 ? pair(m.disk_used, m.disk_total) : "—"} />
                       </Tiles>
                     ),
                   )

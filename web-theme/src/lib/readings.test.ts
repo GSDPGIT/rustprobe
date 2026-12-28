@@ -339,6 +339,19 @@ describe("v4.0 incremental WS delta lossless merge & status page helpers", () =>
     expect(diskRate(1024)).toBe("1.0 KB/s")
   })
 
+  it("does not turn unknown capacity into a measured percentage on the next fast frame", () => {
+    const node = makeRichNode(1, "rack")
+    const unknown = { ...node, metrics: { ...node.metrics!, disk_total: 0, mem_total: 0 } }
+    const [current] = applyWsFrame([unknown], fastFrame(123, {
+      ...traffic(5100, 6100, 1100, 2100), day_rx: 180, day_tx: 280,
+      fast: { ...usage(26, 7, 112), uptime: 3602, cpu: 32, mem_used: 4096, net_rx: 800, net_tx: 720,
+        swap_used: 0, disk_used: 1024 },
+    })).nodes
+    expect(current.metrics?.disk_total).toBe(0)
+    expect(current.metrics?.mem_total).toBe(0)
+    expect(current.disk_total).toBe(node.disk_total)
+  })
+
   it("retires a lost temperature sensor on the next fast sample and accepts its return", () => {
     const node = makeRichNode(1, "rack")
     const accounting = { ...traffic(5100, 6100, 1100, 2100), day_rx: 180, day_tx: 280 }

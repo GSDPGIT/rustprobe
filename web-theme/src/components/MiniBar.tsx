@@ -1,6 +1,6 @@
 import { Box } from "@/components/Layout"
 import type { Node } from "@/lib/fleetClient"
-import { baseOf, bytes, compactBytes, FOREVER, monthUsage, percent } from "@/lib/readings"
+import { baseOf, bytes, capacityPercent, compactBytes, FOREVER, monthUsage, percent } from "@/lib/readings"
 
 type Tone = { fill: string; text: string }
 
@@ -42,16 +42,18 @@ export function resourceBars(node: Node, live: Node["metrics"], trafficHint?: st
   const cap = node.traffic_limit
   const limit = cap > 0 ? compactBytes(cap, unitBase) : FOREVER
   const cached = live?.mem_cached ? ` (+${bytes(live.mem_cached)})` : ""
+  const memory = capacityPercent(live?.mem_used, live?.mem_total ?? 0)
+  const disk = capacityPercent(live?.disk_used, live?.disk_total ?? 0)
   const bars = {
     cpu: bar(live?.cpu ?? null, compact ? `CPU (${node.cpu_cores}C)` : undefined),
     memory: bar(
-      live ? percent(live.mem_used, live.mem_total) : null,
-      live ? `${bytes(live.mem_used)}${cached} / ${bytes(live.mem_total)}` : undefined,
-      live?.mem_cached ? percent(live.mem_cached, live.mem_total) : 0,
+      memory ?? null,
+      live && memory !== undefined ? `${bytes(live.mem_used)}${cached} / ${bytes(live.mem_total)}` : undefined,
+      live && memory !== undefined ? capacityPercent(live.mem_cached, live.mem_total) ?? 0 : 0,
     ),
     disk: bar(
-      live ? percent(live.disk_used, live.disk_total) : null,
-      compact && live ? `${bytes(live.disk_used)} / ${bytes(live.disk_total)}` : undefined,
+      disk ?? null,
+      compact && live && disk !== undefined ? `${bytes(live.disk_used)} / ${bytes(live.disk_total)}` : undefined,
     ),
     traffic: bar(cap > 0 ? percent(used, cap) : null, trafficHint, 0,
       `${compactBytes(used, unitBase)}${compact ? "/" : " / "}${limit}`),

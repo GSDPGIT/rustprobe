@@ -132,9 +132,11 @@ function mergeFastMetrics(prev: Node, patch: NodeDelta): Metrics | null {
     // sensor is reporting. Slow fields (load, disks, etc.) remain cached.
     temp: patch.fast.temp,
     load,
-    mem_total: seed.mem_total || prev.mem_total,
+    // A zero denominator means the current capacity is unknown. Keep it
+    // until the next full sample instead of borrowing old hardware totals.
+    mem_total: seed.mem_total ?? prev.mem_total,
     swap_total: seed.swap_total ?? prev.swap_total,
-    disk_total: seed.disk_total || prev.disk_total,
+    disk_total: seed.disk_total ?? prev.disk_total,
     ...counters(seed, patch),
   }
   return merged
