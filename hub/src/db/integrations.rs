@@ -36,10 +36,18 @@ impl Window {
         let (mut points, mut timings) = (Vec::new(), Vec::new());
         let (mut count, mut failures) = (0, 0);
         let mut cursor = conn.prepare_cached(query)?;
-        let mut rows = cursor.query([id, floor, limit])?;
+        // Peek one row beyond a full history window. Don't include it in
+        // the reported totals or classify an exact fit as truncated.
+        let extra = i64::from(matches!(self, Self::History(_)));
+        let mut rows = cursor.query([id, floor, limit + extra])?;
+        let mut truncated = false;
         // Always keep enough bars, but count only the samples inside the
         // statistics window. Avoid decoding old messages outside the chart.
         while let Some(sample) = rows.next()? {
+            if count == limit as usize {
+                truncated = true;
+                break;
+            }
             let ts = sample.get(0)?;
             let visible = points.len() < keep;
             if !visible && ts < since { break }
@@ -55,7 +63,9 @@ impl Window {
             }
         }
         points.reverse();
-        Ok((points, PushStats::from_window(count, failures, &mut timings)))
+        let mut stats = PushStats::from_window(count, failures, &mut timings);
+        stats.truncated = truncated;
+        Ok((points, stats))
     }
 }
 
@@ -405,6 +415,34 @@ scenarios! {
     }
 
     @check(db = crate::db::Db::open(":memory:")?) {
+        push_history_exposes_exact_failures_and_marks_only_truncated_windows {
+            let node = db.seed_node("sample", true, "test");
+            let input = PushCheckInput::linked("path", "group", node, "test", 2);
+            let (id, _) = db.create_push_check(&input)?;
+            let now = 1_770_000_000i64;
+            db.execute_for_test(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<59999)
+                 INSERT INTO push_sample(check_id, ts, ok, ping_ms, msg)
+                 SELECT {id}, {now}-i, i!=1, CASE WHEN i=1 THEN NULL ELSE 10 END, '' FROM n;"
+            ));
+            let full = db.push_check_history(id, 24, now, None)?.unwrap();
+            assert_eq!(full["stats"]["count"], 60_000);
+            assert!(full["samples"].as_array().unwrap().len() <= 720);
+            assert_eq!(full["stats"]["failures"], 1);
+            assert_eq!(full["stats"]["truncated"], false);
+            db.execute_for_test(&format!(
+                "INSERT INTO push_sample(check_id,ts,ok,ping_ms,msg) VALUES({id},{now}-60000,0,NULL,'');"
+            ));
+            let limited = db.push_check_history(id, 24, now, None)?.unwrap();
+            assert_eq!(limited["stats"]["count"], 60_000);
+            assert_eq!(limited["stats"]["failures"], 1);
+            assert_eq!(limited["stats"]["truncated"], true);
+            assert_eq!(limited["stats"]["min_ms"], 10);
+            let empty = db.push_check_history(id, 1, now + 7200, None)?.unwrap();
+            assert_eq!(empty["stats"]["count"], 0);
+            assert_eq!(empty["stats"]["truncated"], false);
+        }
+
         push_check_rebinds_nodes_tracks_streak_and_computes_history_stats {
             let a = db.seed_node("PO0-HK", true, "t-a");
             let b = db.seed_node("PO0-JP", true, "t-b");

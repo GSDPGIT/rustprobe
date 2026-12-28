@@ -1171,6 +1171,8 @@ impl<'a> StrictCursor<'a> {
 #[derive(Default, Serialize)]
 pub(super) struct PushStats {
     count: usize,
+    failures: usize,
+    pub truncated: bool,
     latest_ms: Option<i64>,
     pub avg_ms: Option<f64>,
     pub p99_ms: Option<i64>,
@@ -1183,7 +1185,7 @@ impl PushStats {
     // The cursor is newest first. Keep the most recent valid latency
     // before selection permutes the scratch values. Untimed hits still count.
     pub(super) fn from_window(count: usize, failures: usize, timings: &mut [i64]) -> Self {
-        let mut stats = Self { count, ..Self::default() };
+        let mut stats = Self { count, failures, ..Self::default() };
         if count != 0 {
             stats.fail_rate = (failures as f64 * 1000.0 / count as f64).round() / 10.0;
         }
