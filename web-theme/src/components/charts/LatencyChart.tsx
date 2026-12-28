@@ -4,7 +4,7 @@ import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps, checkDrawing, probeTimeline } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, probeBucketLoss, despike, despikeWindow, gapThreshold, withGaps, checkDrawing, probeTimeline } from "@/lib/plotScales"
 import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -32,6 +32,7 @@ function useLatencyView(data: readonly unknown[], hours: number, fallback: numbe
 }
 
 type MillisScale = ReturnType<typeof computeMsScale>
+const failureLabel = (kind: string) => kind === "http" ? "请求失败" : "超时"
 
 function useMillisPlot<T extends { ts: number }>(
   window: TimeWindow<T>, width: number, height: number, scale: MillisScale, capture = false,
@@ -214,7 +215,10 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                   <span className="truncate text-xs font-semibold text-foreground" title={s.name}>{s.name}</span>
                   {s.kind && <span className="rounded bg-muted px-1 py-px font-mono text-[9px] uppercase text-muted-foreground">{s.kind}</span>}
                 </Flow>
-                <span className="tnum shrink-0 text-sm font-bold" style={{ color: active && st.latest !== null ? s.color : undefined }}>{formatMs(st.latest)}</span>
+                <span className={cn("tnum shrink-0 text-sm font-bold", st.latestFailed && "text-danger")}
+                  style={{ color: active && st.latest !== null ? s.color : undefined }}>
+                  {st.latestFailed ? failureLabel(s.kind) : formatMs(st.latest)}
+                </span>
               </Flow>,
               <Flow wrap split gap={0} className="tnum gap-x-2 gap-y-1 text-[10.5px] text-muted-foreground">
                 <span>均值 <strong className="font-semibold text-foreground">{formatMs(st.avg)}</strong></span>
@@ -242,8 +246,8 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
                   {markers.map(({ sample: cell, series: s }) => {
                     const tone = !cell ? "text-muted-foreground" : cell.ms == null ? "text-danger" : "text-foreground"
                     return tipLine(s.id, s.name, s.color, <>
-                      {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : s.kind === "http" ? "请求失败" : "超时"}
-                      {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">丢{Math.round(cell.loss)}%</span>}
+                      {!cell ? "—" : cell.ms != null ? `${Math.round(cell.ms)} ms` : failureLabel(s.kind)}
+                      {cell && cell.loss > 0 && <span className="ml-1 text-[10px] text-danger">{s.kind === "http" ? "失败" : "丢"}{probeBucketLoss(cell.ms, cell.loss)}</span>}
                     </>, tone)
                   })}
                 </Stack>

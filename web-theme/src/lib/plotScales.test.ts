@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { MetricPoint } from "./fleetClient"
-import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, probeTimeline, RATE_FLOOR, seriesLossLabel, summarizePushSamples, timeSlice, withGaps } from "./plotScales"
+import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, probeBucketLoss, probeTimeline, RATE_FLOOR, seriesLossLabel, summarizePushSamples, timeSlice, withGaps } from "./plotScales"
 
 function sample(ts: number): MetricPoint {
   return { ts, cpu: 0, mem_used: 0, disk_used: 0, net_rx: 0, net_tx: 8192 }
@@ -95,6 +95,30 @@ it("does not extend a fast probe's last sample into an outage when a slow probe 
   expect(findNearest(timeline, 200000, gapLimit)).toBeNull()
   expect(findNearest(timeline, 860000, gapLimit)).toBeNull()
   expect(findNearest(timeline, 890000, gapLimit)?.ts).toBe(900000)
+})
+
+it("reports the final visible bucket instead of the last success before an outage", () => {
+  const rows = [21, 23, null, null, 0].map((raw, i) => ({ ts: i * 60000, raw, loss: raw === null ? 100 : 0 }))
+  const within = (from: number, to: number) => computeSeriesStats(timeSlice(rows, [from * 60000, to * 60000]))
+  expect(within(0, 1)).toMatchObject({ latest: 23, latestFailed: false, avg: 22 })
+  expect(within(0, 2)).toMatchObject({ latest: null, latestFailed: true, avg: 22, p99: 23 })
+  expect(within(0, 3)).toMatchObject({ latest: null, latestFailed: true, min: 21, max: 23, jitter: 2, loss: 50 })
+  expect(within(2, 3)).toMatchObject({ latest: null, latestFailed: true, avg: null, loss: 100 })
+  expect(within(3, 4)).toMatchObject({ latest: 0, latestFailed: false, avg: 0 })
+  expect(within(5, 6)).toMatchObject({ latest: null, latestFailed: false, loss: null })
+})
+
+it("keeps a real reply when a partial loss bucket was rounded up to 100 percent", () => {
+  // 100 failures and one zero-ms reply. The hub rounds bucket loss up.
+  const mixed = [{ ts: 1000, raw: 0, loss: 100 }]
+  const stats = computeSeriesStats(mixed)
+  expect(stats).toMatchObject({ latest: 0, latestFailed: false, min: 0, p99: 0 })
+  expect(seriesLossLabel(stats)).toBe(">99%")
+  expect(probeBucketLoss(0, 100)).toBe(">99%")
+  expect(probeBucketLoss(null, 100)).toBe("100%")
+  expect(probeBucketLoss(20, 35)).toBe("35%")
+  expect(seriesLossLabel(computeSeriesStats(mixed, 10000 / 101))).toBe("99.0%")
+  expect(seriesLossLabel(computeSeriesStats([{ ts: 1000, raw: null, loss: 100 }]))).toBe("≈100.0%")
 })
 
 it("uses the server's sample-weighted loss instead of averaging unequal buckets", () => {

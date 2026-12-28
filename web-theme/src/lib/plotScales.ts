@@ -399,7 +399,10 @@ export function computeSeriesStats(
 
   const count = points.length
   const n = valid.length
-  const latest = valid.at(-1) ?? null
+  // The final visible bucket may have no answer. Earlier successes are
+  // still useful for the averages, but cannot stand in for this bucket.
+  const last = points.at(-1)
+  const latest = validLatency(last?.raw) ? last.raw : null
   // This buffer is private. One sort supplies p99 and both extrema.
   const p99 = ranked(valid, 0.99)
   // Only the hub knows the sample counts behind each rounded bucket.
@@ -407,6 +410,7 @@ export function computeSeriesStats(
   const loss = !count ? null : weighted ? windowLoss : lossSum / count
   const summary = {
     latest,
+    latestFailed: last?.raw === null,
     avg: n ? sum / n : null,
     p99,
     min: n ? valid[0] : null,
@@ -421,11 +425,18 @@ export function computeSeriesStats(
   return summary
 }
 
-export function seriesLossLabel({ loss, estimatedLoss }: ReturnType<typeof computeSeriesStats>) {
+export function seriesLossLabel({ loss, estimatedLoss, min }: ReturnType<typeof computeSeriesStats>) {
   if (loss === null) return "—"
+  // The hub rounds each nonzero bucket up. At least one reply precludes
+  // complete loss even when every visible bucket rounded to 100.
+  if (estimatedLoss && loss === 100 && min !== null) return ">99%"
   if (loss > 0 && loss < 0.1) return "<0.1%"
   if (loss > 99.9 && loss < 100) return ">99.9%"
   return `${estimatedLoss ? "≈" : ""}${loss.toFixed(1)}%`
+}
+
+export function probeBucketLoss(ms: number | null, loss: number) {
+  return loss === 100 && ms !== null ? ">99%" : Math.round(loss) + "%"
 }
 
 export function clampZoomRange(a: number, b: number, minTs: number, maxTs: number): [number, number] | null {
