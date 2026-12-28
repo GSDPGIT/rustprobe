@@ -30,7 +30,7 @@ function probeSeries(input: PingPoint[] | undefined, damaged: Set<number>): Ping
     if (!Number.isSafeInteger(row?.task_id) || row.task_id <= 0) return null
     if (damaged.has(row.task_id)) continue
     if (!isSecond(row.ts) ||
-        (row.latency === null ? row.loss === 0 : !validLatency(row.latency)) ||
+        (row.latency === null ? row.loss !== undefined && row.loss !== 100 : !validLatency(row.latency)) ||
         (row.loss !== undefined && telemetryPercent(row.loss) === null)) {
       damaged.add(row.task_id)
       continue
@@ -45,8 +45,17 @@ function probeSeries(input: PingPoint[] | undefined, damaged: Set<number>): Ping
     }
     seen.add(row.ts)
     const band = row.band
+    // A bucket without a single reply is a timeout. A missing loss field
+    // must not turn it into zero loss in the timeline and the tooltip.
+    if (row.latency === null) {
+      if (row.loss === undefined || band !== undefined) {
+        if (rows === input) rows = input.slice()
+        rows[i] = { ...row, loss: 100, band: undefined }
+      }
+      continue
+    }
     if (band !== undefined && (!Array.isArray(band) || band.length !== 2 ||
-        !validLatency(band[0]) || !validLatency(band[1]) || row.latency === null ||
+        !validLatency(band[0]) || !validLatency(band[1]) ||
         band[0] > row.latency || band[1] < row.latency)) {
       if (rows === input) rows = input.slice()
       rows[i] = { ...row, band: undefined }

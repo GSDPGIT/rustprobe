@@ -97,6 +97,19 @@ it("discards unusable probe annotations without losing a valid reply or an expli
     expect((await reading).loss?.[2]).toBeUndefined()
   }))
 
+it("keeps legacy timeouts consistent with loss bars and rejects contradictory partial timeouts", () =>
+  withHistory(async replies => {
+    const failed = {ts: 60, task_id:1, latency:null}
+    const ok = {...failed, ts:120, latency:0}
+    const read = fetchNodeHistory(115, 6, "ping")
+    replies[0]({ping:[failed,ok,{...failed,ts:180,band:[0,3]}]})
+    expect((await read).ping).toEqual([{...failed,loss:100},ok,{...failed,ts:180,loss:100}])
+    expect(failed).not.toHaveProperty("loss")
+    const partial = fetchNodeHistory(115, 1, "ping")
+    replies[1]({ping:[{...failed,loss:5}, {...ok,task_id:2}]})
+    expect(await partial).toMatchObject({unavailableProbes:[1],ping:[{...ok,task_id:2}]})
+  }))
+
 it("does not expose a superseded result while a forced refresh is pending", () =>
   withHistory(async replies => {
     const initial = fetchNodeHistory(102, 24)
