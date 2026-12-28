@@ -122,7 +122,9 @@ export function timeIndex(rows: Timed[], ts: number, after = false) {
   return left
 }
 
-export function findNearest<T extends Timed>(rows: T[], target: number, gapLimit: number): T | null {
+export type HoverLimit<T> = number | ((row: T) => number)
+
+export function findNearest<T extends Timed>(rows: T[], target: number, gapLimit: HoverLimit<T>): T | null {
   if (!rows.length) return null
   // Lower bound, preferring the newer point for exact midpoint ties.
   const start = timeIndex(rows, target)
@@ -132,7 +134,8 @@ export function findNearest<T extends Timed>(rows: T[], target: number, gapLimit
   const range = rows[rows.length - 1].ts - rows[0].ts
   // Adjacent samples cover an unbroken interval up to gapLimit. Beyond
   // half that distance on either side, leave the cursor in the outage.
-  const radius = Math.min(Math.max(range, 60_000) * 0.08, gapLimit / 2)
+  const limit = typeof gapLimit === "number" ? gapLimit : gapLimit(nearest)
+  const radius = Math.min(Math.max(range, 60_000) * 0.08, limit / 2)
   return Math.abs(nearest.ts - target) <= radius ? nearest : null
 }
 
@@ -168,6 +171,53 @@ export function withGaps<T extends Timed>(series: T[], threshold = gapThreshold(
     result.push(curr)
   }
   return result
+}
+
+type ProbeSlice = { ts: number; gapLimit: number; maxLoss: number; values: Record<number, { ms: number | null; loss: number }> }
+type PlotProbe = {
+  id: number; gapLimit: number
+  visiblePoints: (Timed & {
+    raw: number | null; smooth: number | null; loss: number
+    rawBand: [number, number] | null; smoothBand: [number, number] | null
+  })[]
+}
+
+export function probeTimeline(visible: PlotProbe[], smooth: boolean) {
+  const byTime = new Map<number, ProbeSlice>()
+  const bands = new Map<number, [number, number]>()
+  let min = Infinity, max = -Infinity
+  let fallback = Infinity
+  for (const series of visible) {
+    if (series.visiblePoints.length) fallback = Math.min(fallback, series.gapLimit)
+    let low = Infinity, high = -Infinity
+    for (const point of series.visiblePoints) {
+      const { ts, loss } = point
+      const ms = smooth ? point.smooth : point.raw
+      let row = byTime.get(ts)
+      if (!row) {
+        row = { ts, gapLimit: Infinity, maxLoss: 0, values: {} }
+        byTime.set(ts, row)
+      }
+      // This tooltip shows every reading at the selected time. Limit the
+      // snap distance to the fastest probe actually present at that time.
+      row.gapLimit = Math.min(row.gapLimit, series.gapLimit)
+      row.values[series.id] = { ms, loss }
+      if (loss > row.maxLoss) row.maxLoss = loss
+      if (ms !== null) {
+        min = Math.min(min, ms)
+        max = Math.max(max, ms)
+      }
+      const band = smooth ? point.smoothBand : point.rawBand
+      if (band) {
+        low = Math.min(low, band[0])
+        high = Math.max(high, band[1])
+      }
+    }
+    bands.set(series.id, [low, high])
+  }
+  const timeline = Array.from(byTime.values()).sort((a, b) => a.ts - b.ts)
+  const gapLimit = (row: ProbeSlice) => Number.isFinite(row.gapLimit) ? row.gapLimit : fallback
+  return { timeline, losses: timeline.filter(row => row.maxLoss > 0), min, max, bands, gapLimit }
 }
 
 type CheckRow = Timed & { ok: boolean; val: number | null }

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { MetricPoint } from "./fleetClient"
-import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, RATE_FLOOR, seriesLossLabel, summarizePushSamples, timeSlice, withGaps } from "./plotScales"
+import { clipWindow, computeSeriesStats, findNearest, gapThreshold, prepareResources, probeTimeline, RATE_FLOOR, seriesLossLabel, summarizePushSamples, timeSlice, withGaps } from "./plotScales"
 
 function sample(ts: number): MetricPoint {
   return { ts, cpu: 0, mem_used: 0, disk_used: 0, net_rx: 0, net_tx: 8192 }
@@ -64,6 +64,37 @@ it("keeps ordinary hover targets on offset probes but excludes their shared outa
   expect(findNearest(timeline, 30500, gapLimit)).toBe(a[1])
   expect(findNearest(timeline, 121000, gapLimit)).toBe(b[2])
   expect(findNearest(timeline, 330000, gapLimit)).toBe(null)
+})
+
+it("does not extend a fast probe's last sample into an outage when a slow probe is enabled", () => {
+  const probe = (id: number, seconds: number[]) => {
+    const visiblePoints = seconds.map(ts => ({
+      ts: ts * 1000, raw: 13, smooth: 12, loss: 0, rawBand: null, smoothBand: null,
+    }))
+    return { id, visiblePoints, gapLimit: gapThreshold(visiblePoints) }
+  }
+  const fast = probe(1, [0, 10, 20, 30, 40, 900, 910, 920, 3600])
+  const slow = probe(2, [0, 300, 600, 900, 1200, 3600])
+  for (const visible of [[fast], [fast, slow], [slow, fast]]) {
+    const { timeline, gapLimit } = probeTimeline(visible, true)
+    expect(findNearest(timeline, 45000, gapLimit)?.ts).toBe(40000)
+    expect(findNearest(timeline, 110000, gapLimit)).toBeNull()
+    expect(findNearest(timeline, 840000, gapLimit)).toBeNull()
+    if (visible.length === 2) {
+      expect(findNearest(timeline, 240000, gapLimit)?.values).toEqual({ 2: { ms: 12, loss: 0 } })
+      expect(Object.keys(findNearest(timeline, 900000, gapLimit)!.values)).toHaveLength(2)
+    }
+  }
+  // Zoom may leave only the two endpoints of a long interruption plus
+  // a single reading from a newly enabled probe with unknown cadence.
+  const zoom = (s: typeof fast) => ({ ...s, visiblePoints: timeSlice(s.visiblePoints, [40000, 900000]) })
+  const once = probe(3, [180])
+  const { timeline, gapLimit } = probeTimeline([zoom(slow), once, zoom(fast)], false)
+  expect(findNearest(timeline, 107000, gapLimit)).toBeNull()
+  expect(findNearest(timeline, 180000, gapLimit)?.values).toEqual({ 3: { ms: 13, loss: 0 } })
+  expect(findNearest(timeline, 200000, gapLimit)).toBeNull()
+  expect(findNearest(timeline, 860000, gapLimit)).toBeNull()
+  expect(findNearest(timeline, 890000, gapLimit)?.ts).toBe(900000)
 })
 
 it("uses the server's sample-weighted loss instead of averaging unequal buckets", () => {

@@ -2,7 +2,7 @@ import { observeSize, useEffect, useId, useMemo, useState } from "@/lib/lifetime
 import { cn } from "@/lib/classNames"
 import { Action, Box, Inline, FlexItem, Flow, Stack, flow } from "@/components/Layout"
 import type { ComponentChildren, JSX, Ref } from "preact"
-import { findNearest, clampZoomRange, tickClock, timeTicks } from "@/lib/plotScales"
+import { findNearest, clampZoomRange, tickClock, timeTicks, type HoverLimit } from "@/lib/plotScales"
 
 export const PLOT_PAD = { l: 62, r: 14, t: 12, b: 24 } as const
 export const MIN_ZOOM_DRAG_PX = 12
@@ -339,7 +339,7 @@ export function useChartFrame(data: readonly unknown[], hours: number, fallback:
   return { uid, boxRef, width, view, connectGaps, setConnectGaps }
 }
 
-export type TimeWindow<T> = ReturnType<typeof useChartFrame>["view"] & { rows: T[]; gapLimit: number }
+export type TimeWindow<T> = ReturnType<typeof useChartFrame>["view"] & { rows: T[]; gapLimit: HoverLimit<T> }
 
 // Each panel owns its geometry and drag state; only time is synchronized.
 export function useTimePlot<T extends { ts: number }>(

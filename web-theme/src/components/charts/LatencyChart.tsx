@@ -4,7 +4,7 @@ import { Action, Box, Flow, Columns, Stack, Tiles, type ComponentChildren, stack
 import { bucketBy, type PingPoint, type ProbeMeta, type PushCheckSample } from "@/lib/fleetClient"
 import { IconRefresh } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
-import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps, checkDrawing } from "@/lib/plotScales"
+import { timeSlice, clipWindow, computeSeriesStats, seriesLossLabel, despike, despikeWindow, gapThreshold, withGaps, checkDrawing, probeTimeline } from "@/lib/plotScales"
 import { chartTitle, popover, AreaGradient, buildBand, buildCurveAndArea, formatMs, timeCaption, PLOT_PAD, PlotAxes, PlotOverlays, probeColor, Plot, PlotTip, tipLine, useChartFrame, PlotBox, ToggleChip, useTimePlot, type TimeWindow } from "./plotKit"
 
 function computeMsScale(lo: number, hi: number, fallbackHi: number, padMin: number, quantum: number) {
@@ -44,8 +44,6 @@ function useMillisPlot<T extends { ts: number }>(
   const axes = <PlotAxes {...{ width, height, xTicks, fmtX, xOf, yTicks }} />
   return { ...plot, ...plot.controls(), yOf, axes }
 }
-
-type ProbeSlice = { ts: number; maxLoss: number; values: Record<number, { ms: number | null; loss: number }> }
 
 function lossTone(loss: number | null) {
   if (loss === null) return "bg-muted text-muted-foreground"
@@ -111,43 +109,7 @@ export function LatencyChart({ ping, probes, loss, probeMeta, hours, compact = f
   }, [seriesAll, zoomRange, hiddenSet])
 
   const visible = useMemo(() => seriesZoomed.filter((s) => !hiddenSet.has(s.id)), [seriesZoomed, hiddenSet])
-  const { timeline, losses, bands, min, max, gapLimit } = useMemo(() => {
-    const byTime = new Map<number, ProbeSlice>()
-    const bands = new Map<number, [number, number]>()
-    let min = Infinity, max = -Infinity
-    // Offset probes can interleave seconds apart even at a minute cadence.
-    // Allow the slowest known cadence among probes in this view.
-    let gapLimit = 0
-    for (const series of visible) {
-      if (series.visiblePoints.length && Number.isFinite(series.gapLimit)) {
-        gapLimit = Math.max(gapLimit, series.gapLimit)
-      }
-      let low = Infinity, high = -Infinity
-      for (const point of series.visiblePoints) {
-        const { ts, loss } = point
-        const ms = smooth ? point.smooth : point.raw
-        let row = byTime.get(ts)
-        if (!row) {
-          row = { ts, maxLoss: 0, values: {} }
-          byTime.set(ts, row)
-        }
-        row.values[series.id] = { ms, loss }
-        if (loss > row.maxLoss) row.maxLoss = loss
-        if (ms !== null) {
-          min = Math.min(min, ms)
-          max = Math.max(max, ms)
-        }
-        const band = smooth ? point.smoothBand : point.rawBand
-        if (band) {
-          low = Math.min(low, band[0])
-          high = Math.max(high, band[1])
-        }
-      }
-      bands.set(series.id, [low, high])
-    }
-    const timeline = Array.from(byTime.values()).sort((a, b) => a.ts - b.ts)
-    return { timeline, losses: timeline.filter(row => row.maxLoss > 0), min, max, bands, gapLimit: gapLimit || Infinity }
-  }, [visible, smooth])
+  const { timeline, losses, bands, min, max, gapLimit } = useMemo(() => probeTimeline(visible, smooth), [visible, smooth])
 
   // Pointer focus only changes the highlighted envelope, not the underlying sample set.
   const spotlight = visible.length === 1 ? visible[0].id : focusedId
