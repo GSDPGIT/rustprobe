@@ -55,6 +55,10 @@ impl MetricTime {
 struct Latch { streak: u8, since: Option<MetricTime>, pending_limit: i64, active: bool }
 
 impl Latch {
+    fn recovery_floor(limit: i64) -> f64 {
+        if limit > DEADBAND_PCT { (limit - DEADBAND_PCT) as f64 } else { limit as f64 }
+    }
+
     // Unknown is neither another high sample nor evidence of recovery.
     fn interrupt(&mut self) {
         self.streak = 0;
@@ -63,9 +67,8 @@ impl Latch {
 
     fn feed(&mut self, value: f64, limit: i64, required: u8, metric: Option<MetricTime>) -> Option<bool> {
         let was_active = self.active;
-        let floor = if limit > DEADBAND_PCT { limit - DEADBAND_PCT } else { limit };
         match was_active {
-            true if value < floor as f64 => *self = Self::default(),
+            true if value < Self::recovery_floor(limit) => *self = Self::default(),
             false if value >= limit as f64 => {
                 // Earlier readings are only known to exceed the old limit.
                 if limit > self.pending_limit {
@@ -179,9 +182,10 @@ impl Failures {
 #[derive(Default, Debug)]
 struct Health {
     gauges: [Latch; GAUGES.len()],
+    space: DiskSources,
     last_gauge_stamp: Option<(u64, u64)>,
     containers: Failures,
-    disks: HashMap<String, DiskLevel>,
+    disks: HashMap<String, DiskIncident>,
     services: Failures,
     homelab: Failures,
     oom: Option<(String, u64)>,
@@ -646,24 +650,33 @@ fn container_unhealthy(c: &ContainerInfo) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DiskLevel { Warning, Critical }
 
-fn disk_alarm(failures: &mut HashMap<String, DiskLevel>, disk: &SmartInfo) -> Option<String> {
+#[derive(Debug, Clone, Copy)]
+struct DiskIncident {
+    peak: DiskLevel,
+    saw_wear: bool,
+}
+
+fn disk_alarm(failures: &mut HashMap<String, DiskIncident>, disk: &SmartInfo) -> Option<String> {
     let is = |states: &[&str]| states.iter().any(|v| disk.health.trim().eq_ignore_ascii_case(v));
     let wear = disk.wear_pct.filter(|&w| w >= 90);
+    let prior = failures.get(&disk.device).copied();
+    let saw_wear = wear.is_some() || prior.is_some_and(|alert| alert.saw_wear);
     let level = if is(&["crit", "critical", "bad", "failed"]) || wear == Some(100) {
         DiskLevel::Critical
     } else if is(&["warn", "warning"]) || wear.is_some() {
         DiskLevel::Warning
     } else {
-        // Unknown status isn't a clean bill of health.
-        if is(&["ok", "healthy", "passed"]) {
+        // A passing self-test without endurance data cannot resolve known wear.
+        if is(&["ok", "healthy", "passed"]) && (!saw_wear || disk.wear_pct.is_some()) {
             failures.remove(&disk.device);
         }
         return None;
     };
-    if failures.get(&disk.device).is_some_and(|prior| *prior >= level) {
+    if let Some(alert) = failures.get_mut(&disk.device).filter(|alert| alert.peak >= level) {
+        alert.saw_wear = saw_wear;
         return None;
     }
-    failures.insert(disk.device.clone(), level);
+    failures.insert(disk.device.clone(), DiskIncident { peak: level, saw_wear });
     let tag = match disk.model.as_str() {
         "" => disk.device.clone(),
         model => format!("{} ({model})", disk.device),
@@ -870,7 +883,7 @@ impl<'a> Threshold<'a> {
         let reading = match self.gauge {
             Gauge::Cpu => rep.figure("cpu").and_then(serde_json::Number::as_f64).map(|pct| (pct, None)),
             Gauge::Mem => used_pct(rep, "mem_used", "mem_total", node.mem_total).map(|pct| (pct, None)),
-            Gauge::Disk => disk_usage(rep, node.disk_total, self.limit),
+            Gauge::Disk => health.space.read(rep, node.disk_total, self.limit, &mut health.gauges[Gauge::Disk as usize]),
             Gauge::Loss => return, // queried once per fleet below
         };
         if let Some((pct, source)) = reading {
@@ -903,18 +916,51 @@ fn used_pct(rep: &Report, used: &str, total: &str, fallback: i64) -> Option<f64>
     (total > 0.0).then(|| used * 100.0 / total)
 }
 
-fn disk_usage(rep: &Report, fallback: i64, limit: i64) -> Option<(f64, Option<&str>)> {
-    let mut worst = used_pct(rep, "disk_used", "disk_total", fallback).map(|pct| (pct, None));
-    for mount in rep.disks().into_iter().flatten().filter(|m| m.total > 0) {
-        let pct = mount.used as f64 * 100.0 / mount.total as f64;
-        // On a threshold breach prefer a named mount over a tied aggregate.
-        if worst.is_none_or(|(cur, name)| {
-            pct > cur || (name.is_none() && pct >= limit as f64 && (pct - cur).abs() < 1e-6)
-        }) {
-            worst = Some((pct, Some(mount.mount.as_str())));
+// The aggregate includes filesystems outside the visible mount list. Neither
+// a low aggregate nor a partial mount report proves the other has recovered.
+#[derive(Default, Debug)]
+struct DiskSources {
+    aggregate: bool,
+    mounts: HashSet<String>,
+}
+
+impl DiskSources {
+    fn read<'a>(&mut self, rep: &'a Report, fallback: i64, limit: i64, latch: &mut Latch) -> Option<(f64, Option<&'a str>)> {
+        let floor = Latch::recovery_floor(limit);
+        if !latch.active {
+            self.aggregate = false;
+            self.mounts.clear();
+        } else if let Some(list) = rep.disks() {
+            // A removed mount retires silently. An omitted inventory or a
+            // mount with no usable capacity leaves its last breach open.
+            let mut observed = self.aggregate;
+            self.mounts.retain(|name| list.iter().any(|m| {
+                if m.mount != *name { return false; }
+                observed = true;
+                m.total == 0 || m.used as f64 * 100.0 / m.total as f64 >= floor
+            }));
+            if !observed {
+                *latch = Latch::default();
+            }
         }
+        let mut worst = used_pct(rep, "disk_used", "disk_total", fallback).map(|pct| (pct, None));
+        if let Some((pct, _)) = worst {
+            self.aggregate = pct >= limit as f64 || (self.aggregate && pct >= floor);
+        }
+        for mount in rep.disks().into_iter().flatten().filter(|m| m.total > 0) {
+            let pct = mount.used as f64 * 100.0 / mount.total as f64;
+            if pct >= limit as f64 && !self.mounts.contains(&mount.mount) {
+                self.mounts.insert(mount.mount.clone());
+            }
+            // On a threshold breach prefer a named mount over a tied aggregate.
+            if worst.is_none_or(|(cur, name)| {
+                pct > cur || (name.is_none() && pct >= limit as f64 && (pct - cur).abs() < 1e-6)
+            }) {
+                worst = Some((pct, Some(mount.mount.as_str())));
+            }
+        }
+        worst.filter(|(pct, _)| !latch.active || *pct >= floor || (!self.aggregate && self.mounts.is_empty()))
     }
-    worst
 }
 
 struct ItemSweep<'a, 'state> {
@@ -1325,6 +1371,25 @@ scenarios! {
             assert_eq!(smart(180, "warn", 5)?.len(), 1);
         }
 
+        smart_partial_health_does_not_rearm_a_wear_alert {
+            let (app, id) = fixture("flash", &[]);
+            app.db.set("notify_smart", "on")?;
+            let mut read = samples(&app, id, START);
+            let sample = |health: &str, wear: Option<u8>| json!({
+                "smart": [{"device": "nvme0", "health": health, "wear_pct": wear}]
+            });
+            assert_eq!(read(0, sample("warn", Some(93)))?.len(), 1);
+            assert!(read(30, sample("passed", None))?.is_empty());
+            assert!(read(60, sample("warn", Some(93)))?.is_empty(), "missing wear rearmed the alert");
+            assert_eq!(read(90, sample("failed", None))?.len(), 1);
+            assert!(read(120, sample("ok", None))?.is_empty());
+            assert!(read(150, sample("warn", Some(93)))?.is_empty());
+            assert!(read(180, sample("ok", Some(5)))?.is_empty());
+            assert_eq!(read(210, sample("warn", None))?.len(), 1);
+            assert!(read(240, sample("healthy", None))?.is_empty());
+            assert_eq!(read(270, sample("warn", None))?.len(), 1);
+        }
+
         smart_wear_does_not_suppress_a_new_drive_failure {
             let (app, id) = fixture("wear", &[]);
             let mut read = samples(&app, id, START);
@@ -1560,6 +1625,60 @@ scenarios! {
             assert!(check(300)?.is_empty()); // Missing samples cannot indicate recovery.
             report(330, 7)?;
             assert_eq!(check(330)?[0].event, "loss_ok");
+        }
+
+        disk_recovery_requires_a_reading_for_the_original_source {
+            let (app, id) = fixture("volume", &["notify_disk"]);
+            let mut read = samples(&app, id, START);
+            let mount = |used: u64, total: u64| json!({"mount":"/data","fs":"ext4","used":used,"total":total});
+            let high = json!({"disk_total":1000, "disk_used":200, "disks":[mount(95, 100)]});
+            assert!(read(0, high.clone())?.is_empty());
+            assert!(read(30, high.clone())?.is_empty());
+            assert_eq!(read(60, high)?[0].event, "disk");
+            let aggregate = json!({"disk_total":1000, "disk_used":100});
+            assert!(read(90, aggregate.clone())?.is_empty(), "aggregate alone cleared a full mount");
+            assert!(read(120, json!({"disk_total":1000, "disk_used":100, "disks":[mount(0, 0)]}))?.is_empty());
+            assert_eq!(read(150, json!({"disks":[mount(50, 100)]}))?[0].event, "disk_ok");
+            let high = json!({"disk_total":1000, "disk_used":990, "disks":[mount(10, 100)]});
+            assert!(read(180, high.clone())?.is_empty());
+            assert!(read(210, high.clone())?.is_empty());
+            assert_eq!(read(240, high)?[0].event, "disk");
+            assert!(read(270, json!({"disks":[mount(10, 100)]}))?.is_empty(), "mount alone cleared high aggregate");
+            assert_eq!(read(300, aggregate)?[0].event, "disk_ok");
+        }
+
+        disk_uses_worst_reading_for_duplicate_labels_and_retires_removed_mounts {
+            let (app, id) = fixture("same-name", &["notify_disk"]);
+            let mut read = samples(&app, id, START);
+            let row = |used: u64| json!({"mount":"/data","fs":"ext4","used":used,"total":100});
+            let high = json!({"disks":[row(98), row(50)]});
+            for start in [0, 120] {
+                assert!(read(start, high.clone())?.is_empty());
+                assert!(read(start + 30, high.clone())?.is_empty());
+                assert_eq!(read(start + 60, high.clone())?[0].event, "disk");
+                if start == 0 {
+                    let recovered = read(90, json!({"disks":[row(50), row(50)]}))?;
+                    assert_eq!(recovered.len(), 1, "duplicate labels lost a genuine recovery");
+                    assert_eq!(recovered[0].event, "disk_ok");
+                }
+            }
+            assert!(read(210, json!({"disks":[], "disk_total":1000, "disk_used":10}))?.is_empty());
+            assert!(read(240, json!({"disks":[row(10)]}))?.is_empty());
+        }
+
+        disk_all_affected_sources_must_cross_the_recovery_floor {
+            let (app, id) = fixture("many", &["notify_disk"]);
+            let mut read = samples(&app, id, START);
+            let row = |name: &str, used: u64| json!({"mount":name,"fs":"ext4","used":used,"total":100});
+            let high = json!({"disk_total":200, "disk_used":185, "disks":[row("/a", 95), row("/b", 90)]});
+            assert!(read(0, high.clone())?.is_empty());
+            assert!(read(30, high.clone())?.is_empty());
+            assert_eq!(read(60, high)?[0].event, "disk");
+            assert!(read(90, json!({"disks":[row("/a", 40), row("/b", 75)]}))?.is_empty());
+            assert!(read(120, json!({"disk_total":200, "disk_used":100}))?.is_empty());
+            let clear = json!({"disks":[row("/a", 40), row("/b", 74)]});
+            assert_eq!(read(150, clear.clone())?[0].event, "disk_ok");
+            assert!(read(180, clear)?.is_empty());
         }
 
         missing_metric_interrupts_only_its_own_debounce {
