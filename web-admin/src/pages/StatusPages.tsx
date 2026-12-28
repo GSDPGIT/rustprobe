@@ -9,8 +9,10 @@ import { extractPageNodeIds, IncidentModal, SEVERITY_INFO, STATUS_INFO, StatusPa
 export default function StatusPages({ site }: { site: string }) {
   const { nodes } = useStaticNodes()
   const [tab, setTab] = useState<"pages" | "incidents">("pages")
-  const { rows: pages, refresh: reloadPages } = useCollection(statusPages.list)
-  const { rows: incidents, refresh: reloadIncidents } = useCollection(incidentApi.list)
+  const { rows: pages, error: pageError, refresh: reloadPages } = useCollection(statusPages.list, true)
+  const { rows: incidents, error: incidentError, refresh: reloadIncidents } = useCollection(incidentApi.list, true)
+  const failed = pageError || (tab === "incidents" && incidentError)
+  const loading = pages === null || (tab === "incidents" && incidents === null)
   const refresh = () => { void reloadPages(); void reloadIncidents() }
   const [pageDraft, setPageDraft] = useRowEditor<StatusPageItem>(refresh), [pageToDelete, setPageToDelete] = useState<StatusPageItem | null>(null)
   const [incidentDraft, setIncidentDraft] = useRowEditor<IncidentItem>(refresh), [incidentToDelete, setIncidentToDelete] = useState<IncidentItem | null>(null)
@@ -25,12 +27,16 @@ export default function StatusPages({ site }: { site: string }) {
   return stack({},
     <Flow wrap split>
       <Segments label="状态页与公告切换" value={tab} onPick={setTab} options={[
-        { key: "pages", label: <>分身状态页 {pages && <span className="tnum ml-0.5 text-xs opacity-70">{pages.length}</span>}</> },
-        { key: "incidents", label: <>故障与维护时间轴 {ongoingCount > 0 && <span className="tnum ml-1 rounded-full bg-near/20 px-1.5 py-0 text-[11px] text-near">{ongoingCount} 进行中</span>}</> },
+        { key: "pages", label: <>分身状态页 {pages && !pageError && <span className="tnum ml-0.5 text-xs opacity-70">{pages.length}</span>}</> },
+        { key: "incidents", label: <>故障与维护时间轴 {!incidentError && ongoingCount > 0 && <span className="tnum ml-1 rounded-full bg-near/20 px-1.5 py-0 text-[11px] text-near">{ongoingCount} 进行中</span>}</> },
       ]} />
-      {tab === "pages" ? <Button onClick={() => setPageDraft({})}><Plus /> 新建分身状态页</Button>
-        : <Button onClick={() => setIncidentDraft({})}><Megaphone /> 发布故障 / 维护公告</Button>}
+      {tab === "pages" ? <Button disabled={!!failed || loading} onClick={() => setPageDraft({})}><Plus /> 新建分身状态页</Button>
+        : <Button disabled={!!failed || loading} onClick={() => setIncidentDraft({})}><Megaphone /> 发布故障 / 维护公告</Button>}
     </Flow>,
+    failed ? <Flow wrap split>
+      <span role="alert">{pageError ? "状态页读取失败，暂时无法核对展示范围。" : "公告列表读取失败。"}请重新读取后再操作。</span>
+      <Button size="xs" variant="outline" onClick={refresh}>重新读取</Button>
+    </Flow> : loading && <span role="status">正在读取{tab === "pages" ? "状态页" : "状态页和公告"}…</span>,
     tab === "pages" && (
       <Columns gap={3}>
         {(pages ?? []).map((item) => {
@@ -58,12 +64,12 @@ export default function StatusPages({ site }: { site: string }) {
                 <Button size="xs" variant="ghost" title={feedUrl} onClick={() => copy(feedUrl, `已复制 /s/${item.slug} 的 RSS 订阅链接`)}><Rss className="size-3" /> 复制 RSS</Button>
               </Flow>
               <Flow gap={1}>
-                <RowActions edit={["编辑状态页", () => setPageDraft(item)]} remove={["删除状态页", () => setPageToDelete(item)]} />
+                {!pageError && <RowActions edit={["编辑状态页", () => setPageDraft(item)]} remove={["删除状态页", () => setPageToDelete(item)]} />}
               </Flow>
             </Flow>,
           )
         })}
-        {pages && !pages.length && <Card className="col-span-full border-dashed py-12 text-center text-sm text-muted-foreground">还没有创建分身状态页。点击右上角「新建分身状态页」可生成 <code>/s/&lt;slug&gt;</code> 专属客户脱敏面板与 RSS 源。</Card>}
+        {!pageError && pages && !pages.length && <Card className="col-span-full border-dashed py-12 text-center text-sm text-muted-foreground">还没有创建分身状态页。点击右上角「新建分身状态页」可生成 <code>/s/&lt;slug&gt;</code> 专属客户脱敏面板与 RSS 源。</Card>}
       </Columns>
     ),
     tab === "incidents" && (
@@ -84,18 +90,18 @@ export default function StatusPages({ site }: { site: string }) {
                 <div className="tnum text-xs text-muted-foreground">发布于 {formatTs(item.created_at)}{item.updated_at && item.updated_at !== item.created_at ? ` · 更新于 ${formatTs(item.updated_at)}` : ""}</div>
               </Stack>
               <Flow fixed gap={1}>
-                {!archived && item.status !== "resolved" && (
+                {!failed && !loading && !archived && item.status !== "resolved" && (
                   <Button size="xs" variant="outline" disabled={busy || (!!item.page_slug && !owner)} onClick={() => void runAction(() => saveIncident(item, { ...item, page_id: owner?.id, status: "resolved" }), `已将「${item.title}」标记为已恢复`)}>
                     <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" /> 标记已恢复
                   </Button>
                 )}
-                <RowActions edit={["编辑时间轴", () => setIncidentDraft(item)]} remove={["删除公告", () => setIncidentToDelete(item)]} />
+                {!failed && !loading && <RowActions edit={["编辑时间轴", () => setIncidentDraft(item)]} remove={["删除公告", () => setIncidentToDelete(item)]} />}
               </Flow>
             </Flow>,
             item.body && <pre className="rounded-lg border bg-muted/25 px-3.5 py-2.5 font-sans text-xs leading-relaxed whitespace-pre-wrap text-foreground/90">{item.body}</pre>,
           )
         })}
-        {incidents && !incidents.length && <Card className="border-dashed py-12 text-center text-sm text-muted-foreground">暂无故障或计划维护公告记录。发生上游割接或故障时可在此发布实时进展时间轴。</Card>}
+        {!failed && !loading && incidents && !incidents.length && <Card className="border-dashed py-12 text-center text-sm text-muted-foreground">暂无故障或计划维护公告记录。发生上游割接或故障时可在此发布实时进展时间轴。</Card>}
       </Stack>
     ),
     <StatusSubscribersFold />,

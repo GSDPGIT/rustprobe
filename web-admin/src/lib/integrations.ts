@@ -62,15 +62,44 @@ function reviewedVersion(item: { revision?: string }, label: string) {
   return item.revision
 }
 
+// A missing or malformed response is not an empty list of publishing scopes.
+function reviewedList<T extends { id: number }>(path: string, keys: string[], scope: "slug" | "page_slug", label: string) {
+  const required = scope === "slug" ? ["subtitle", "logo_url"] : ["body", "severity", "status"]
+  const flags = scope === "slug" ? ["show_hardware", "show_matrix"] : []
+  return async (): Promise<T[]> => {
+    const data = await api<Record<string, unknown>>(path, { cache: "no-store" })
+    const key = keys.find(key => Array.isArray(data?.[key]))
+    const items = Array.isArray(data) ? data : key && data[key]
+    const ids = new Set<number>()
+    if (!Array.isArray(items)) throw Error(`未收到${label}列表`)
+    for (const item of items) {
+      if (!Number.isSafeInteger(item?.id) || item.id <= 0 || ids.has(item.id) || typeof item.title !== "string" ||
+          typeof item[scope] !== "string" || (scope === "slug" && !item.slug.trim())) {
+        throw Error(`${label}列表数据不完整或编号重复`)
+      }
+      const nodes = item.node_ids === undefined ? item.nodes : item.node_ids
+      // The page editor sends an explicit selection. Missing scope must
+      // never be silently converted into an empty (all public) selection.
+      if (required.some(key => typeof item[key] !== "string") || flags.some(key => typeof item[key] !== "boolean") ||
+          (scope === "slug" && nodes === undefined) ||
+          (nodes !== undefined && (!Array.isArray(nodes) || nodes.some(id => !Number.isSafeInteger(id) || id <= 0)))) {
+        throw Error(`${label}列表缺少有效的内容或展示设置`)
+      }
+      ids.add(item.id)
+    }
+    return items
+  }
+}
+
 export const statusPages = {
-  list: pageRecords.list,
+  list: reviewedList<Contract.StatusPageItem>("/admin/status-pages", ["pages", "status_pages"], "slug", "状态页"),
   async remove(item: Contract.StatusPageItem) {
     await api(`/admin/status-pages/${item.id}?revision=${reviewedVersion(item, "状态页")}`, { method: "DELETE" })
   },
 }
 
 export const incidents = {
-  list: incidentRecords.list,
+  list: reviewedList<Contract.IncidentItem>("/admin/incidents", ["incidents"], "page_slug", "公告"),
   async remove(item: Contract.IncidentItem) {
     await api(`/admin/incidents/${item.id}?revision=${reviewedVersion(item, "公告")}`, { method: "DELETE" })
   },

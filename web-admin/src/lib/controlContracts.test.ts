@@ -593,7 +593,8 @@ await withFetch(async mock => {
 
   const writes: { url: string; method: string; body: Record<string, unknown> }[] = []
   const captureStatusWrite: typeof fetch = async (url, init) => {
-    if (!init?.method) return jsonRes({ status_pages: [{ id: 7, groups: "one,two", revision: "b".repeat(64) }] })
+    if (!init?.method) return jsonRes({ status_pages: [{ id: 7, slug: "vip", title: "Old", groups: "one,two", revision: "b".repeat(64),
+      subtitle: "", logo_url: "", show_hardware: false, show_matrix: true, node_ids: [5, 9] }] })
     writes.push({ url: String(url), method: init.method, body: JSON.parse(String(init.body ?? "{}")) })
     return new Response(null, { status: 204 })
   }
@@ -655,6 +656,22 @@ await withFetch(async mock => {
   const masked = (await client.listStatusSubscribers())[0]
   eq(masked.target_mask, "https://hooks.example.test/••••")
   ok(!("target" in masked))
+  for (const read of [client.statusPages.list, client.incidents.list]) {
+    for (const broken of [{}, { pages: null, incidents: null }, [{}], [page, page], [event, event]]) {
+      mock(async () => jsonRes(broken))
+      await assert.rejects(async () => read(), /列表/)
+    }
+    mock(async () => jsonRes([]))
+    deq(await read(), [])
+  }
+  for (const node_ids of ["bad", undefined, null, [0]]) {
+    mock(async () => jsonRes({ pages: [{ ...page, node_ids }] }))
+    await assert.rejects(client.statusPages.list, /列表/)
+  }
+  mock(async () => jsonRes({ pages: [{ ...page, node_ids: undefined, nodes: [] }] }))
+  deq((await client.statusPages.list())[0].nodes, [])
+  mock(async () => jsonRes({ incidents: [{ ...event, body: undefined }] }))
+  await assert.rejects(client.incidents.list, /列表/)
 
   eq(client.computeAdminNodeHealth(mat.nodes[0].cells, [1, 2])!.score, 100)
   ok(client.computeAdminNodeHealth(mat.nodes[1].cells, [1, 2])!.score < 30)
