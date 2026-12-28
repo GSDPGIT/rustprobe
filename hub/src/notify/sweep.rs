@@ -922,23 +922,33 @@ fn used_pct(rep: &Report, used: &str, total: &str, fallback: i64) -> Option<f64>
 struct DiskSources {
     aggregate: bool,
     mounts: HashSet<String>,
+    overflow: bool,
 }
 
 impl DiskSources {
     fn read<'a>(&mut self, rep: &'a Report, fallback: i64, limit: i64, latch: &mut Latch) -> Option<(f64, Option<&'a str>)> {
+        const MAX: usize = wire_codec::telemetry::MAX_DISKS;
         let floor = Latch::recovery_floor(limit);
         if !latch.active {
             self.aggregate = false;
             self.mounts.clear();
+            self.overflow = false;
         } else if let Some(list) = rep.disks() {
-            // A removed mount retires silently. An omitted inventory or a
-            // mount with no usable capacity leaves its last breach open.
-            let mut observed = self.aggregate;
-            self.mounts.retain(|name| list.iter().any(|m| {
-                if m.mount != *name { return false; }
-                observed = true;
-                m.total == 0 || m.used as f64 * 100.0 / m.total as f64 >= floor
-            }));
+            // At the wire limit, a missing mount may have fallen outside
+            // the visible prefix. Do not retire it until a shorter list.
+            let capped = list.len() == MAX;
+            self.overflow &= capped;
+            let mut observed = self.aggregate || self.overflow;
+            self.mounts.retain(|name| {
+                let mut seen = false;
+                let unresolved = list.iter().any(|m| {
+                    if m.mount != *name { return false; }
+                    seen = true;
+                    m.total == 0 || m.used as f64 * 100.0 / m.total as f64 >= floor
+                });
+                observed |= seen || capped;
+                unresolved || (!seen && capped)
+            });
             if !observed {
                 *latch = Latch::default();
             }
@@ -950,7 +960,12 @@ impl DiskSources {
         for mount in rep.disks().into_iter().flatten().filter(|m| m.total > 0) {
             let pct = mount.used as f64 * 100.0 / mount.total as f64;
             if pct >= limit as f64 && !self.mounts.contains(&mount.mount) {
-                self.mounts.insert(mount.mount.clone());
+                // Bound memory even when every frame has different names.
+                if self.mounts.len() < MAX {
+                    self.mounts.insert(mount.mount.clone());
+                } else {
+                    self.overflow = true;
+                }
             }
             // On a threshold breach prefer a named mount over a tied aggregate.
             if worst.is_none_or(|(cur, name)| {
@@ -959,7 +974,8 @@ impl DiskSources {
                 worst = Some((pct, Some(mount.mount.as_str())));
             }
         }
-        worst.filter(|(pct, _)| !latch.active || *pct >= floor || (!self.aggregate && self.mounts.is_empty()))
+        worst.filter(|(pct, _)| !latch.active || *pct >= floor ||
+            (!self.aggregate && !self.overflow && self.mounts.is_empty()))
     }
 }
 
@@ -1664,6 +1680,44 @@ scenarios! {
             }
             assert!(read(210, json!({"disks":[], "disk_total":1000, "disk_used":10}))?.is_empty());
             assert!(read(240, json!({"disks":[row(10)]}))?.is_empty());
+        }
+
+        disk_visible_prefix_cannot_close_or_rearm_a_hidden_mount {
+            let (app, id) = fixture("many-partitions", &["notify_disk"]);
+            let mut read = samples(&app, id, START);
+            let volume = |name: String, used: u64| json!({"mount":name,"fs":"ext4","used":used,"total":100});
+            let alert = json!({"disks":[volume("/z".into(), 99)]});
+            let prefix: Vec<_> = (0..wire_codec::telemetry::MAX_DISKS)
+                .map(|i| volume(format!("/disk{i:02}"), 1)).collect();
+            assert!(read(0, alert.clone())?.is_empty());
+            assert!(read(30, alert.clone())?.is_empty());
+            assert_eq!(read(60, alert.clone())?[0].event, "disk");
+            assert!(read(90, json!({"disk_total":2000, "disk_used":115, "disks":prefix}))?.is_empty());
+            for time in [120, 150, 180] {
+                assert!(read(time, alert.clone())?.is_empty(), "a hidden partition fired twice");
+            }
+            assert_eq!(read(210, json!({"disks":[volume("/z".into(), 50)]}))?[0].event, "disk_ok");
+        }
+
+        disk_changing_prefix_has_bounded_memory_and_no_spurious_recovery {
+            const MAX: usize = wire_codec::telemetry::MAX_DISKS;
+            let mut space = DiskSources::default();
+            let mut latch = Latch::default();
+            for frame in 0..1_000 {
+                let rows: Vec<_> = (0..MAX).map(|i| json!({
+                    "mount": format!("/{frame}/{i}"), "fs":"xfs", "used":95, "total":100
+                })).collect();
+                let report: Report = serde_json::from_value(json!({"disks":rows}))?;
+                assert_eq!(space.read(&report, 0, 80, &mut latch).unwrap().0, 95.0);
+                if frame == 0 { latch.active = true; }
+                assert!(latch.active && space.mounts.len() <= MAX);
+            }
+            assert!(space.overflow);
+            let omitted: Report = serde_json::from_value(json!({"disk_total":1000,"disk_used":20}))?;
+            assert!(space.read(&omitted, 0, 80, &mut latch).is_none());
+            let retired: Report = serde_json::from_value(json!({"disks":[]}))?;
+            assert!(space.read(&retired, 0, 80, &mut latch).is_none());
+            assert!(!latch.active && space.mounts.is_empty() && !space.overflow);
         }
 
         disk_all_affected_sources_must_cross_the_recovery_floor {
