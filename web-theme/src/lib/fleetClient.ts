@@ -28,12 +28,14 @@ export interface HistoryResponse {
 }
 export interface FocusProbeBar { ts: number; ms: number | null; ok: boolean }
 export interface FocusProbeItem {
+  refreshFailed?: boolean
   source: "ping"; task_id: number; name: string; kind: string; chain: string
   interval: number; latest_ms: number | null; fail_rate: number; bars: FocusProbeBar[]
 }
 export type FocusProbesMap = Record<string, FocusProbeItem[]>
 export interface PushCheckSample { ts: number; ok: boolean; ping_ms: number | null; msg: string }
 export interface PublicPushCheck {
+  refreshFailed?: boolean
   id: number; name: string; group_name: string; node_id: number | null; chain: string
   interval_secs: number; grace_secs: number; last_push_at: number; last_status: string
   last_ping_ms: number | null; last_msg: string; stale: boolean; alert_after: number
@@ -140,7 +142,8 @@ function unwrapArray<T>(raw: unknown, ...keys: string[]): T[] {
   if (Array.isArray(raw)) return raw as T[]
   const obj = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}
   const key = keys.find(name => Array.isArray(obj[name]))
-  return key ? obj[key] as T[] : []
+  if (!key) throw new Error("缺少链路列表")
+  return obj[key] as T[]
 }
 
 const HISTORY_TTL_MS = 90_000
@@ -200,29 +203,45 @@ export async function fetchNodeHistory(
 }
 
 export function normalizeFocusProbes(raw: unknown): FocusProbesMap {
-  if (!raw || typeof raw !== "object") return {}
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("缺少探测数据")
   const record = raw as Record<string, unknown>
-  const nested =
-    record.probes && typeof record.probes === "object" && !Array.isArray(record.probes)
-      ? (record.probes as Record<string, unknown>)
-      : record.nodes && typeof record.nodes === "object" && !Array.isArray(record.nodes)
-        ? (record.nodes as Record<string, unknown>)
-        : record
+  const nested = "probes" in record ? record.probes : "nodes" in record ? record.nodes : record
+  if (!nested || typeof nested !== "object" || Array.isArray(nested)) throw new Error("探测列表无效")
 
   const normalized: FocusProbesMap = {}
   for (const [nodeKey, value] of Object.entries(nested)) {
-    if (Array.isArray(value)) normalized[nodeKey] = value as FocusProbeItem[]
-    else if (value && typeof value === "object" && "bars" in value) {
-      normalized[nodeKey] = [value as FocusProbeItem]
+    const items: FocusProbeItem[] = Array.isArray(value) ? value : [value]
+    if (!/^[1-9]\d*$/.test(nodeKey) || items.some(row => typeof row?.name !== "string" || !validStripSamples(row.bars))) {
+      throw new Error("探测采样无效")
     }
+    normalized[nodeKey] = items
   }
   return normalized
+}
+
+function validStripSamples(samples: unknown) {
+  return Array.isArray(samples) && samples.every(s => Number.isFinite(s?.ts) && typeof s.ok === "boolean")
+}
+
+function readPublicChecks(raw: unknown) {
+  const checks = unwrapArray<PublicPushCheck>(raw, "checks", "items")
+  const ids = new Set<number>()
+  for (const row of checks) {
+    if (!Number.isSafeInteger(row?.id) || row.id <= 0 || ids.has(row.id) ||
+        typeof row.name !== "string" || typeof (row.group_name ?? "") !== "string" ||
+        typeof row.last_status !== "string" || !Number.isFinite(row.last_push_at) ||
+        (row.samples != null && !validStripSamples(row.samples))) throw new Error("链路采样无效")
+    ids.add(row.id)
+  }
+  return checks
 }
 
 // Live strips retain the last good values on a failed request. An empty
 // successful response only uses sample data on the showcase site.
 async function stripSnapshot<T>(path: string, read: (raw: unknown) => T, empty: (values: T) => boolean, fallback: () => T) {
-  const values = await api<unknown>(path).then(read).catch(() => null)
+  // The next poll is the retry. A timeout must not start another six
+  // attempts that outlive their 60-second refresh or a hidden page.
+  const values = await api<unknown>(path, 0).then(read).catch(() => null)
   return (values === null || empty(values)) && demo.isDemoShowcaseHost() ? fallback() : values
 }
 
@@ -232,7 +251,7 @@ export const fetchFocusProbes = (limit = 24) => stripSnapshot(
 )
 
 export const fetchPublicPushChecks = () => stripSnapshot(
-  "/push-checks/public", raw => unwrapArray<PublicPushCheck>(raw, "checks", "items"),
+  "/push-checks/public", readPublicChecks,
   rows => !rows.length, demo.buildDemoPublicPushChecks,
 )
 

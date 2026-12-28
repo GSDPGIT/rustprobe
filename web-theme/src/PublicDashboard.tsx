@@ -1,8 +1,9 @@
-import { lazyWidget, poll, useSearchText, useShortcut, useOnMount, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
+import { lazyWidget, useSearchText, useShortcut, useOnMount, useCallback, useEffect, useMemo, useRef, useState } from "@/lib/lifetime"
 import { onWindow, whileVisible } from "../../web-shared/viewport"
 import { Box, EmptyPanel, Skeleton, Action, Flow, Columns, Stack, Tracks, sectionStack, stack } from "@/components/Layout"
 import type { CSSProperties } from "preact"
-import { api, bucketBy, displayOrder, fetchFocusProbes, fetchPublicPushChecks, isIncidentActive, speedSeriesKey, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
+import { api, bucketBy, displayOrder, isIncidentActive, speedSeriesKey, useNodes, type FocusProbesMap, type MeResponse, type Node, type PublicPushCheck } from "@/lib/fleetClient"
+import { startStripPoll, stripNotice, updateProbes, updateChecks, type Feed } from "@/lib/liveStrips"
 import { hoverHistory, resolveStudioSkin, getStudioSkin, hasAnyHoverSection, isValidWallpaperUrl, loadConfig, sanitizeCustomCss, type LayoutId, type ThemeConfig, type ViewMode } from "@/lib/appearanceSchema"
 import { CountryFlag } from "@/components/NodeSignals"
 import { LinkHealthStrip } from "@/components/LinkHealthStrip"
@@ -125,7 +126,7 @@ const pendingView = (message: string, error = "", retry?: () => void) => (
 )
 
 export const App = () => {
-  const { lang, t } = useI18n()
+  const { lang, t, en, ja } = useI18n()
   const demoMode = useMemo(() => isDemoShowcaseHost(), [])
   const [hideDemoPill, setHideDemoPill] = useState(false)
   const [themePref, setThemePref, isDark] = useThemePreference()
@@ -159,8 +160,10 @@ export const App = () => {
   }, [cfg?.custom_css])
 
   const fxMeta = useLiveRates()
-  const [probes, setProbes] = useState<FocusProbesMap>({})
-  const [pushes, setPushes] = useState<PublicPushCheck[]>([])
+  const [probeFeed, setProbes] = useState<Feed<FocusProbesMap>>({ rows: {}, failed: false })
+  const [pushFeed, setPushes] = useState<Feed<PublicPushCheck[]>>({ rows: [], failed: false })
+  const probes = probeFeed.rows, pushes = pushFeed.rows
+  const stripWarning = stripNotice(pushFeed.failed, probeFeed.failed && nodeId === null, en, ja)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [shareNode, setShareNode] = useState<Node | null | undefined>(undefined)
 
@@ -182,16 +185,10 @@ export const App = () => {
   useEffect(function syncProbesAndChecks() {
     if (slug || closed) return
     void fetchLiveRates()
-    return whileVisible(() => {
-      let stale = false
-      const apply = <T,>(write: (value: T) => void) => (value: T | null) => {
-        if (!stale && value !== null) write(value)
-      }
-      return poll(60_000, () => {
-        void fetchFocusProbes(stripBars).then(apply(setProbes))
-        void fetchPublicPushChecks().then(apply(setPushes))
-      }, () => { stale = true })
-    }).dispose
+    return whileVisible(() => startStripPoll(stripBars,
+      rows => setProbes(previous => updateProbes(previous, rows)),
+      rows => setPushes(previous => updateChecks(previous, rows)),
+    )).dispose
   }, [slug, closed, stripBars])
 
   const [savedView, pickView] = usePreference<ViewMode | null>("view_mode", value =>
@@ -340,6 +337,7 @@ export const App = () => {
         <AppHeader brandSiteName={siteBrand} selectedNodeName={current?.name} inDetail={nodeId !== null} activeView={view} activeLayout={activeLayout} themePref={themePref} isDarkTheme={isDark} skinDrawerOpen={drawerOpen} me={me} onHome={goHome} onSelectView={pickView} onWarmViews={warmExtra} onOpenShare={() => openShare(null)} onToggleSkinDrawer={() => setDrawerOpen((v) => !v)} onThemeToggle={setThemePref} />
         <main className="relative z-10 mx-auto w-full max-w-[1440px] flex-1 space-y-4 px-4 pt-4 sm:px-6">
           <SystemBanners hasNodes={nodes !== null} syncDegraded={syncDegraded} error={error} lastSyncedAt={lastSyncedAt} onRetry={retryNow} activeIncidents={liveInc} activeIncKey={incKey} dismissedIncKey={mutedInc} onDismissIncidents={() => setMutedInc(incKey)} notice={cfg?.notice} showNotice={Boolean(cfg?.notice && cfg.notice !== mutedNotice)} onDismissNotice={() => { if (cfg) setMutedNotice(cfg.notice) }} />
+          {stripWarning && <p role="status" className="text-xs text-warn">{stripWarning}</p>}
           {nodeId !== null ? (
             !nodes || !cfg ? <Stack><Skeleton height="h-20" /><Skeleton height="h-80" /></Stack>
               : current ? (DetailView ? <DetailView node={current} historyDays={me.history_days ?? 30} showBilling={cfg.show_billing} targetCurrency={cfg.target_currency} publicPushChecks={pushes} selection={detailSelection} onSelectionChange={setDetailSelection} onBack={() => openNode(null)} onShare={openShare} /> : <Stack><Skeleton height="h-24" /><div className="grid gap-4 lg:grid-cols-2"><Skeleton height="h-52" /><Skeleton height="h-52" /></div></Stack>)

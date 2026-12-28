@@ -1,0 +1,132 @@
+import { afterEach, expect, it, vi } from "vitest"
+import { formatPushClock } from "../components/LinkHealthStrip"
+import { startStripPoll, stripNotice, updateChecks, updateProbes } from "./liveStrips"
+import { latestPushReading } from "./pushHistory"
+import { focusReading, pushReading } from "./telemetryBars"
+
+const push = {
+  id: 7, name: "A", group_name: "", node_id: 1, chain: "", last_push_at: 1770000000,
+  last_status: "ok", last_ping_ms: 18, last_msg: "", stale: false, samples: [],
+  fail_rate_1h: 0, avg_ms_1h: 18, p99_ms_1h: 18, interval_secs: 30, grace_secs: 30, alert_after: 2,
+}
+const probe = {
+  task_id: 9, name: "B", source: "ping" as const, chain: "", kind: "http", interval: 20,
+  latest_ms: 2, fail_rate: 0, bars: [{ ts: 1770000000, ms: 2, ok: true }],
+}
+const checks = { checks: [push] }
+const probes = { probes: { "1": probe } }
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+function monitor() {
+  vi.useFakeTimers()
+  vi.stubGlobal("window", { setInterval, clearInterval })
+  const pending: ((body: unknown) => void)[] = []
+  vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve, reject) => {
+    pending.push(body => {
+      if (body instanceof Error) reject(body)
+      else resolve({ ok: true, json: async () => body })
+    })
+  })))
+  const onProbes = vi.fn(), onChecks = vi.fn()
+  const stop = startStripPoll(24, onProbes, onChecks)
+  return { pending, stop, onProbes, onChecks }
+}
+
+it("keeps two feeds independent and reports failed updates before accepting an empty recovery", async () => {
+  const { pending, stop, onProbes, onChecks } = monitor()
+  pending[0](probes)
+  pending[1](checks)
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(onProbes).toHaveBeenCalledWith({ "1": [probe] })
+  expect(onChecks).toHaveBeenCalledWith([push])
+  pending[2](new Error("offline"))
+  pending[3]({ items: [push] })
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(onProbes).toHaveBeenLastCalledWith(null)
+  expect(onChecks).toHaveBeenCalledTimes(2)
+  pending[4]({ probes: {} })
+  pending[5]([])
+  await vi.advanceTimersByTimeAsync(1)
+  expect(onProbes).toHaveBeenLastCalledWith({})
+  expect(onChecks).toHaveBeenLastCalledWith([])
+  stop()
+})
+
+it("drops late successes and failures from both a prior poll and a hidden dashboard", async () => {
+  const { pending, stop, onProbes, onChecks } = monitor()
+  await vi.advanceTimersByTimeAsync(60000)
+  pending[2](probes)
+  pending[3](checks)
+  await vi.advanceTimersByTimeAsync(1)
+  pending[0](new Error("late"))
+  pending[1]({ checks: [] })
+  await vi.advanceTimersByTimeAsync(60000)
+  stop()
+  pending[4](probes)
+  pending[5](checks)
+  await vi.advanceTimersByTimeAsync(60000)
+  expect(pending).toHaveLength(6)
+  expect(onProbes).toHaveBeenCalledExactlyOnceWith({ "1": [probe] })
+  expect(onChecks).toHaveBeenCalledExactlyOnceWith([push])
+})
+
+it("does not replay requests until the next tick or mistake a broken response for an empty list", async () => {
+  const { pending, stop, onProbes, onChecks } = monitor()
+  pending[0](Object.assign(new Error("timeout"), { name: "TimeoutError" }))
+  pending[1]({ checks: null })
+  await vi.advanceTimersByTimeAsync(59999)
+  expect(pending).toHaveLength(2)
+  expect(onProbes).toHaveBeenLastCalledWith(null)
+  expect(onChecks).toHaveBeenLastCalledWith(null)
+  await vi.advanceTimersByTimeAsync(1)
+  pending[2]({ probes: { "1": { ...probe, bars: [null] } } })
+  pending[3]({ checks: [{ ...push, samples: [null] }] })
+  await vi.advanceTimersByTimeAsync(1)
+  expect(onProbes.mock.calls).toEqual([[null], [null]])
+  expect(onChecks.mock.calls).toEqual([[null], [null]])
+  stop()
+})
+
+it("does not advertise cached latency or failure rates as current after a failed refresh", () => {
+  const missed = { ...push, refreshFailed: true }
+  expect(pushReading(missed, false, false)).toEqual({ tone: "warn", text: "更新失败" })
+  expect(focusReading({ ...probe, refreshFailed: true }, true, false))
+    .toEqual({ tone: "warn", text: "Update failed", rate: null })
+  expect(pushReading(push, true, false).text).toBe("18 ms")
+})
+
+it("does not throw or turn invalid link timestamps into a green reading", () => {
+  expect(formatPushClock(push.last_push_at)).toEqual(formatPushClock(push.last_push_at * 1000))
+  for (const ts of [NaN, Infinity, 1e24, -1, 0]) {
+    expect(formatPushClock(ts)).toBe("")
+    expect(pushReading({ ...push, last_push_at: ts }, true, false).tone).toBe("warn")
+  }
+})
+
+it("retains the selected history while masking current rates and accepts a new success", () => {
+  const stale = updateChecks({ rows: [push], failed: false }, null)
+  expect(stale.rows[0].samples).toBe(push.samples)
+  expect(stale.rows[0].fail_rate_1h).toBeNull()
+  expect(push.fail_rate_1h).toBe(0)
+  expect(latestPushReading(stale.rows[0], push).text).toBe("更新失败")
+  expect(updateChecks(stale, null)).toBe(stale)
+  expect(updateChecks(stale, []).rows).toEqual([])
+  expect(updateChecks(stale, [push])).toEqual({ rows: [push], failed: false })
+  const cached = updateProbes({ rows: { "1": [probe] }, failed: false }, null)
+  expect(cached.rows["1"][0].bars).toBe(probe.bars)
+  expect(focusReading(cached.rows["1"][0], false, true)).toEqual({ tone: "warn", text: "更新失敗", rate: null })
+  expect(updateProbes(cached, null)).toBe(cached)
+  expect(updateProbes(cached, {})).toEqual({ rows: {}, failed: false })
+})
+
+it("distinguishes individual feed outages, including the first read with no previous rows", () => {
+  expect(stripNotice(false, false, false, false)).toBe("")
+  expect(stripNotice(true, true, false, false)).toContain("链路与探测")
+  expect(stripNotice(false, true, true, false)).toContain("Probe")
+  expect(stripNotice(true, false, false, true)).toContain("リンク")
+  expect(updateChecks({ rows: [], failed: false }, null).failed).toBe(true)
+})

@@ -4,10 +4,13 @@ import type { PublicPushCheck } from "@/lib/fleetClient"
 import { IconActivity, IconChevronRight } from "@/components/Glyphs"
 import { cn } from "@/lib/classNames"
 import { useI18n } from "@/lib/i18n"
-import { pushReading } from "@/lib/telemetryBars"
+import { pushReading, pushTimeMs } from "@/lib/telemetryBars"
 
 const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
-const formatPushClock = (ts: number) => ts > 0 ? clock.format(ts < 1e12 ? ts * 1000 : ts) : ""
+export function formatPushClock(ts: number) {
+  const ms = pushTimeMs(ts)
+  return ms === null ? "" : clock.format(ms)
+}
 
 const tones = {
   fail: ["bg-danger", "border-danger/35 bg-danger/[0.06] text-danger", "text-danger"],
